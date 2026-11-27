@@ -1,0 +1,13 @@
+node_modules/
+dist/
+.dev.vars
+.env
+.env.*
+!.env.example
+*.log
+.DS_Store
+.wrangler/
+backups/
+*.tar.gz
+*.bak
+*.backup

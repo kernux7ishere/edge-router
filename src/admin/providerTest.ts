@@ -1,0 +1,240 @@
+import { getAdminConfig } from "./store";
+import { executeOpenAICompatible } from "@/adapters/openai-compatible";
+import { executeCloudflareAI } from "@/adapters/cloudflare-ai";
+import { normalizeProviderId } from "@/config/providerAliases";
+import type { ChatCompletionRequest } from "@/types/openai";
+import type { EnvBindings } from "@/types/provider";
+
+export type TestClassification =
+  | "ok"
+  | "model_not_found"
+  | "no_access"
+  | "quota_exceeded"
+  | "payment_required"
+  | "timeout"
+  | "other_error";
+
+export interface DirectTestResult {
+  provider: string;
+  model: string;
+  status: number;
+  latency_ms: number;
+  success: boolean;
+  output?: string;
+  empty?: boolean;
+  error?: string;
+  classification: TestClassification;
+}
+
+export function classifyError(status: number, errText?: string): TestClassification {
+  if (status >= 200 && status < 300) return "ok";
+  const err = (errText || "").toLowerCase();
+  if (status === 408 || status === 504 || err.includes("timeout") || err.includes("abort")) return "timeout";
+  if (status === 404 || err.includes("not found") || err.includes("does not exist") || err.includes("invalid model")) {
+    return "model_not_found";
+  }
+  if (status === 401 || status === 403 || err.includes("unauthorized") || err.includes("invalid api key") || err.includes("auth")) {
+    return "no_access";
+  }
+  if (status === 429 || err.includes("quota") || err.includes("rate limit") || err.includes("queue full") || err.includes("exhausted")) {
+    return "quota_exceeded";
+  }
+  if (status === 402 || err.includes("billing") || err.includes("balance") || err.includes("credit") || err.includes("payment")) {
+    return "payment_required";
+  }
+  return "other_error";
+}
+
+export async function executeDirectProviderTest(
+  env: EnvBindings,
+  providerId: string,
+  apiKey: string,
+  model: string,
+  timeoutMs = 30000,
+  overrideBaseUrl?: string
+): Promise<DirectTestResult> {
+  providerId = normalizeProviderId(providerId);
+
+  const isReasoningOrNewOpenAI =
+    model.includes("o1") ||
+    model.includes("o3") ||
+    model.includes("gpt-5") ||
+    model.startsWith("o");
+
+  const needsHigherTestBudget =
+    model.startsWith("gemma-") ||
+    model.includes("sonar") ||
+    model.includes("thinking") ||
+    model.includes("hydrogen") ||
+    model.includes("gemini-4") ||
+    model.includes("3.8");
+
+  const testMaxTokens = needsHigherTestBudget ? 128 : 64;
+
+  const testReq: ChatCompletionRequest = {
+    model,
+    messages: [{ role: "user" as const, content: "Respond with OK" }],
+    max_tokens: isReasoningOrNewOpenAI ? undefined : testMaxTokens,
+    max_completion_tokens: isReasoningOrNewOpenAI ? 64 : undefined,
+    temperature: isReasoningOrNewOpenAI ? 1 : 0,
+    stream: false,
+  };
+
+  const start = Date.now();
+  const controller = new AbortController();
+  const timers: ReturnType<typeof setTimeout>[] = [];
+  const armDeadline = (reject: (e: Error) => void) => {
+    timers.push(
+      setTimeout(() => {
+        controller.abort();
+        reject(new Error("Timeout " + timeoutMs + "ms"));
+      }, timeoutMs)
+    );
+  };
+
+  try {
+    let resPromise: Promise<Response>;
+
+    if (providerId === "cloudflare-ai") {
+      if (!env.AI) {
+        return {
+          provider: providerId,
+          model,
+          status: 503,
+          latency_ms: 0,
+          success: false,
+          error: "Cloudflare Workers AI (env.AI) is not enabled in this environment",
+          classification: "other_error",
+        };
+      }
+      resPromise = executeCloudflareAI(testReq, env.AI, model);
+    } else if (providerId === "antigravity") {
+      const { getValidAntigravityAccessToken } = await import("@/oauth/antigravity");
+      const { executeAntigravityRequest } = await import("@/adapters/antigravity");
+      const antigravResult = await getValidAntigravityAccessToken(env, apiKey ? { apiKey } : undefined);
+      if (!antigravResult?.accessToken) {
+        return {
+          provider: providerId,
+          model,
+          status: 401,
+          latency_ms: 0,
+          success: false,
+          error: "Antigravity: No valid access token. Complete OAuth login in the dashboard.",
+          classification: "no_access",
+        };
+      }
+      resPromise = executeAntigravityRequest(
+        testReq,
+        antigravResult.accessToken,
+        antigravResult.projectId || "",
+        model,
+        overrideBaseUrl,
+        controller.signal
+      );
+    } else {
+      if (!apiKey && providerId !== "pollinations" && providerId !== "freeapikey") {
+        return {
+          provider: providerId,
+          model,
+          status: 401,
+          latency_ms: 0,
+          success: false,
+          error: "No API key configured",
+          classification: "no_access",
+        };
+      }
+      const adminCfg = await getAdminConfig(env);
+      const customProtocol = adminCfg.customProviders?.[providerId]?.protocol;
+      resPromise = executeOpenAICompatible(
+        testReq,
+        providerId,
+        apiKey,
+        model,
+        overrideBaseUrl,
+        customProtocol,
+        controller.signal
+      );
+    }
+
+    let res = (await Promise.race([
+      resPromise,
+      new Promise<never>((_, reject) => armDeadline(reject)),
+    ])) as Response;
+
+    if (!res.ok && res.status === 400 && !isReasoningOrNewOpenAI) {
+      const errPeek = await res.clone().text().catch(() => "");
+      if (errPeek.includes("max_completion_tokens") || errPeek.includes("max_tokens")) {
+        const retryReq: ChatCompletionRequest = {
+          ...testReq,
+          max_tokens: undefined,
+          max_completion_tokens: 10,
+          temperature: 1,
+        };
+        const retryPromise = executeOpenAICompatible(retryReq, providerId, apiKey, model, overrideBaseUrl);
+        const retryRes = await Promise.race([
+          retryPromise,
+          new Promise<never>((_, reject) => armDeadline(reject)),
+        ]).catch(() => null);
+        if (retryRes && retryRes.ok) {
+          res = retryRes;
+        }
+      }
+    }
+
+    const latency = Date.now() - start;
+    for (const t of timers.splice(0)) clearTimeout(t);
+
+    if (res.ok) {
+      let text = "";
+      let hasToolCall = false;
+      try {
+        const j = (await res.json()) as any;
+        hasToolCall = Boolean(j.choices?.[0]?.message?.tool_calls?.length);
+        if (j.choices?.[0]?.message?.content) {
+          text = j.choices[0].message.content.trim().slice(0, 40);
+        } else if (j.candidates?.[0]?.content?.parts?.[0]?.text) {
+          text = j.candidates[0].content.parts[0].text.trim().slice(0, 40);
+        } else if (j.response || j.output) {
+          text = String(j.response || j.output).trim().slice(0, 40);
+        }
+      } catch {}
+      const empty = !text && !hasToolCall;
+      return {
+        provider: providerId,
+        model,
+        status: res.status,
+        latency_ms: latency,
+        success: true,
+        output: empty ? "(empty response)" : text || "OK",
+        empty,
+        classification: "ok",
+      };
+    }
+
+    const errText = (await res.text().catch(() => "")).slice(0, 240);
+    const classification = classifyError(res.status, errText);
+    return {
+      provider: providerId,
+      model,
+      status: res.status,
+      latency_ms: latency,
+      success: false,
+      error: errText,
+      classification,
+    };
+  } catch (err: unknown) {
+    const msg = err instanceof Error ? err.message : String(err);
+    const classification = msg.includes("Timeout") ? "timeout" : "other_error";
+    return {
+      provider: providerId,
+      model,
+      status: msg.includes("Timeout") ? 504 : 500,
+      latency_ms: Date.now() - start,
+      success: false,
+      error: msg,
+      classification,
+    };
+  } finally {
+    for (const t of timers) clearTimeout(t);
+  }
+}

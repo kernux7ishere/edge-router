@@ -1,0 +1,448 @@
+import { Hono } from "hono";
+import { cors } from "hono/cors";
+import { listAllAvailableModels } from "./config/modelRegistry";
+import { formatAnthropicToOpenAI, createOpenAIToAnthropicTransformStream } from "./adapters/anthropic";
+import { applyContextCompression } from "./compression/pipeline";
+import { applyModalityBridge } from "./modality/bridge";
+import { dispatchWithCascade } from "./routing/cascade";
+import { augmentRequestWithWebSearch, dispatchSearch } from "./search/dispatcher";
+import { fetchWithJinaReader } from "./search/jina";
+import { handleGenerateImages, handleEditImages } from "./adapters/images";
+import { handleAudioSpeech, handleAudioTranscriptions, handleAudioTranslations } from "./adapters/audio";
+import {
+  discoverCompanionProject,
+  exchangeAntigravityCode,
+  fetchGoogleUserEmail,
+  getAntigravityAuthUrl,
+  refreshAntigravityToken,
+  upsertAntigravityAccount,
+} from "./oauth/antigravity";
+import { ANTIGRAVITY_PUBLIC_CONFIG } from "./config/constants";
+import { executeMcpTool, handleMcpSse, MCP_TOOLS_LIST } from "./mcp/server";
+import { adminRouter } from "./admin/routes";
+import { APP_VERSION, APP_COMMIT_SHA } from "./config/version";
+import {
+  extractBearer,
+  resolvePrincipal,
+  unauthorized,
+  forbidden,
+  isModelAllowed,
+} from "./admin/auth";
+import { getAdminConfig, getAntigravityOAuthCredentials } from "./admin/store";
+import type { AnthropicMessagesRequest } from "./types/anthropic";
+import type { ChatCompletionRequest } from "./types/openai";
+import type { EnvBindings } from "./types/provider";
+import type { SearchRequest } from "./types/search";
+
+type Variables = { principal: import("./admin/auth").AuthPrincipal };
+const app = new Hono<{ Bindings: EnvBindings; Variables: Variables }>();
+
+// Restrict admin CORS to same-origin
+app.use("/api/admin/*", async (c, next) => {
+  const origin = c.req.header("Origin") || "";
+  const host = c.req.header("Host") || "";
+  const allowed = !origin || origin.includes(host) || origin === "null";
+  if (c.req.method === "OPTIONS") {
+    return new Response(null, {
+      status: 204,
+      headers: {
+        "Access-Control-Allow-Origin": allowed ? origin || "*" : "",
+        "Access-Control-Allow-Methods": "GET, POST, PUT, PATCH, DELETE, OPTIONS",
+        "Access-Control-Allow-Headers": "Authorization, Content-Type",
+        "Access-Control-Max-Age": "86400",
+      },
+    });
+  }
+  await next();
+  if (allowed && origin) {
+    c.header("Access-Control-Allow-Origin", origin);
+  }
+});
+
+// CORS — required for browser clients and IDEs
+app.use(
+  "*",
+  cors({
+    origin: "*",
+    allowMethods: ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
+    allowHeaders: ["*"],
+    exposeHeaders: ["*"],
+  })
+);
+
+// AUTH MIDDLEWARE — /v1/* routes (fail-closed)
+app.use("/v1/*", async (c, next) => {
+  const token = extractBearer(c);
+  const principal = await resolvePrincipal(c, token);
+  if (!principal) return unauthorized();
+  c.set("principal", principal);
+  return next();
+});
+
+// AUTH MIDDLEWARE — /api/oauth/antigravity/* (admin-only)
+app.use("/api/oauth/antigravity/authorize", async (c, next) => {
+  const principal = await resolvePrincipal(c, extractBearer(c));
+  if (!principal || principal.kind !== "master") return unauthorized();
+  return next();
+});
+
+app.use("/api/oauth/antigravity/import", async (c, next) => {
+  const principal = await resolvePrincipal(c, extractBearer(c));
+  if (!principal || principal.kind !== "master") return unauthorized();
+  return next();
+});
+
+// AUTH MIDDLEWARE — /api/mcp/*
+app.use("/api/mcp/*", async (c, next) => {
+  const cfg = await getAdminConfig(c.env);
+  const mcpEnabled = cfg.gatewaySettings?.enableMcpServer ?? c.env.ENABLE_MCP_SERVER === "true";
+  if (!mcpEnabled) {
+    return c.json(
+      { error: { message: "MCP server is disabled. Enable it in Settings or set ENABLE_MCP_SERVER=true." } },
+      404
+    );
+  }
+  const principal = await resolvePrincipal(c, extractBearer(c));
+  if (!principal) return unauthorized();
+  return next();
+});
+
+// VS Code token alias: /api/v1/vscode/:token/* -> /v1/...
+app.all("/api/v1/vscode/:token/*", async (c) => {
+  const path = c.req.path.replace(/^\/api\/v1\/vscode\/[^/]+/, "/v1");
+  const url = new URL(c.req.url);
+  url.pathname = path;
+  const newReq = new Request(url.toString(), c.req.raw);
+  return app.fetch(newReq, c.env, c.executionCtx as any);
+});
+
+// Version headers on API responses
+app.use("*", async (c, next) => {
+  await next();
+  c.header("X-EdgeRouter-Version", APP_VERSION);
+  c.header("X-EdgeRouter-Commit", APP_COMMIT_SHA);
+});
+
+// Health check (public)
+app.get("/health", (c) =>
+  c.json({
+    status: "ok",
+    engine: "edge-router",
+    version: APP_VERSION,
+    commit: APP_COMMIT_SHA,
+    architecture: "Cloudflare Workers Serverless",
+    timestamp: new Date().toISOString(),
+  })
+);
+
+// GET /v1/models
+app.get("/v1/models", async (c) => {
+  const adminCfg = await getAdminConfig(c.env);
+  const comboModels = Object.values(adminCfg.combos)
+    .filter((cb) => cb.enabled)
+    .map((cb) => ({
+      id: cb.id,
+      object: "model",
+      created: 1710000000,
+      owned_by: "edgerouter-combos",
+      description: cb.description,
+    }));
+
+  const activeModels = listAllAvailableModels(adminCfg).map((m) => ({
+    id: m.modelId,
+    object: "model",
+    created: 1710000000,
+    owned_by: m.owned_by || m.providerId,
+    permission: [],
+    root: m.modelId,
+    parent: null,
+    pricing: m.pricing,
+    context_length: m.context_length,
+    capabilities: m.capabilities,
+  }));
+
+  return c.json({ object: "list", data: [...comboModels, ...activeModels] });
+});
+
+// POST /v1/chat/completions
+app.post("/v1/chat/completions", async (c) => {
+  try {
+    let body = (await c.req.json()) as ChatCompletionRequest;
+
+    const principal = c.get("principal") as import("./admin/auth").AuthPrincipal | null | undefined;
+    if (principal && body.model && !isModelAllowed(principal, body.model)) {
+      return forbidden(body.model);
+    }
+
+    const adminCfg = await getAdminConfig(c.env);
+    const gs = adminCfg.gatewaySettings || {};
+    const modalityEnabled = gs.enableModalityBridge ?? c.env.ENABLE_MODALITY_BRIDGE !== "false";
+    const compressionEnabled = gs.enableContextCompression ?? c.env.ENABLE_CONTEXT_COMPRESSION !== "false";
+    const defaultStyle = gs.defaultOutputStyle || c.env.DEFAULT_OUTPUT_STYLE;
+
+    if (modalityEnabled) {
+      body = await applyModalityBridge(body, c.env);
+    }
+    body = await augmentRequestWithWebSearch(body, c.env);
+    if (compressionEnabled && body.compression !== false) {
+      body = applyContextCompression(body, body.output_style || defaultStyle);
+    }
+    return await dispatchWithCascade(body, c.env, c.executionCtx as any, principal as any);
+  } catch (err: unknown) {
+    const msg = err instanceof Error ? err.message : String(err);
+    return new Response(
+      JSON.stringify({ error: { message: msg, type: "internal_error" } }),
+      { status: 500, headers: { "Content-Type": "application/json" } }
+    );
+  }
+});
+
+// POST /v1/messages (Anthropic native)
+app.post("/v1/messages", async (c) => {
+  try {
+    const body = (await c.req.json()) as AnthropicMessagesRequest;
+    const principal = c.get("principal") as import("./admin/auth").AuthPrincipal | null | undefined;
+    if (principal && body.model && !isModelAllowed(principal, body.model)) {
+      return forbidden(body.model);
+    }
+    const openAIBody = formatAnthropicToOpenAI(body);
+    const stream = body.stream ?? false;
+    const response = await dispatchWithCascade(openAIBody, c.env, c.executionCtx as any, principal as any);
+    if (stream) {
+      const transformer = createOpenAIToAnthropicTransformStream(body.model);
+      const outStream = response.body ? response.body.pipeThrough(transformer) : null;
+      return new Response(outStream, {
+        headers: { "Content-Type": "text/event-stream", "Cache-Control": "no-cache" },
+      });
+    }
+    const data = (await response.json()) as Record<string, unknown>;
+    return c.json(data, response.status as any);
+  } catch (err: unknown) {
+    const msg = err instanceof Error ? err.message : String(err);
+    return c.json({ type: "error", error: { type: "api_error", message: msg } }, 500);
+  }
+});
+
+// POST /v1/responses (OpenAI Responses API compatibility)
+app.post("/v1/responses", async (c) => {
+  const body = (await c.req.json()) as Record<string, unknown>;
+  const principal = c.get("principal") as import("./admin/auth").AuthPrincipal | null | undefined;
+  const model = body.model as string;
+  if (principal && model && !isModelAllowed(principal, model)) {
+    return forbidden(model);
+  }
+  const chatReq: ChatCompletionRequest = {
+    model,
+    messages: body.input
+      ? [{ role: "user", content: body.input as string }]
+      : (body.messages as ChatCompletionRequest["messages"]) || [],
+    temperature: body.temperature as number | undefined,
+    max_tokens: (body.max_output_tokens as number | undefined) || (body.max_tokens as number | undefined),
+    stream: body.stream as boolean | undefined,
+  };
+  return dispatchWithCascade(chatReq, c.env, c.executionCtx as any, principal as any);
+});
+
+// POST /v1/search
+app.post("/v1/search", async (c) => {
+  try {
+    const body = (await c.req.json()) as SearchRequest;
+    if (!body.query) return c.json({ error: { message: "Parameter 'query' is required" } }, 400);
+    return c.json(await dispatchSearch(body, c.env));
+  } catch (err: unknown) {
+    return c.json({ error: { message: err instanceof Error ? err.message : String(err) } }, 500);
+  }
+});
+
+// POST /v1/web/fetch
+app.post("/v1/web/fetch", async (c) => {
+  try {
+    const cfg = await getAdminConfig(c.env);
+    const jinaEnabled = cfg.gatewaySettings?.enableJinaReader ?? c.env.ENABLE_JINA_READER !== "false";
+    if (!jinaEnabled) {
+      return c.json({ error: { message: "Web fetch (Jina Reader) is disabled in Settings." } }, 404);
+    }
+    const body = (await c.req.json()) as { url: string };
+    if (!body.url) return c.json({ error: { message: "Parameter 'url' is required" } }, 400);
+    return c.json(await fetchWithJinaReader(body.url));
+  } catch (err: unknown) {
+    return c.json({ error: { message: err instanceof Error ? err.message : String(err) } }, 500);
+  }
+});
+
+// Images & Audio
+app.post("/v1/images/generations", handleGenerateImages);
+app.post("/v1/images/edits", handleEditImages);
+app.post("/v1/audio/speech", handleAudioSpeech);
+app.post("/v1/audio/transcriptions", handleAudioTranscriptions);
+app.post("/v1/audio/translations", handleAudioTranslations);
+
+// OAuth — Antigravity / Google Cloud Code Assist
+app.get("/api/oauth/antigravity/authorize", async (c) => {
+  const redirectUri = "http://127.0.0.1:443/callback";
+  const { clientId } = await getAntigravityOAuthCredentials(c.env);
+
+  const state = crypto.randomUUID();
+  if (c.env.OMNI_KEYS) {
+    await c.env.OMNI_KEYS.put(`oauth_state:${state}`, "1", { expirationTtl: 600 });
+  }
+
+  const authUrl = getAntigravityAuthUrl(redirectUri, state, clientId);
+  return c.redirect(authUrl);
+});
+
+app.get("/api/oauth/antigravity/callback", async (c) => {
+  const code = c.req.query("code");
+  const state = c.req.query("state");
+
+  if (!code) return c.text("Authorization code not provided by Google.", 400);
+
+  if (c.env.OMNI_KEYS) {
+    if (!state) return c.text("Missing state parameter — possible CSRF attempt.", 400);
+    const stored = await c.env.OMNI_KEYS.get(`oauth_state:${state}`);
+    if (!stored) return c.text("Invalid or expired state. Please restart the OAuth flow.", 400);
+    await c.env.OMNI_KEYS.delete(`oauth_state:${state}`);
+  }
+
+  if (!c.env.OMNI_KEYS) {
+    return c.text("OMNI_KEYS KV namespace is not configured — cannot persist OAuth tokens.", 503);
+  }
+
+  const redirectUri = "http://127.0.0.1:443/callback";
+
+  try {
+    const { clientId, clientSecret } = await getAntigravityOAuthCredentials(c.env);
+    const tokens = await exchangeAntigravityCode(code, redirectUri, clientId, clientSecret);
+
+    await upsertAntigravityAccount(c.env, {
+      refreshToken: tokens.refresh_token,
+      projectId: tokens.project_id || "",
+      email: tokens.email || "",
+    });
+
+    return c.html(`<!DOCTYPE html><html><body style="font-family:Inter,system-ui,sans-serif;background:#1a1a1a;color:#ededed;padding:2.5rem;text-align:center">
+      <div style="max-width:440px;margin:0 auto;background:#262626;border:1px solid #333;border-radius:14px;padding:2rem">
+        <h2 style="color:#22c55e;margin:0 0 0.75rem">Google Account Connected</h2>
+        <p style="color:#9ca3af;margin:0 0 1.25rem;font-size:14px">${tokens.email ? `Account: <b style="color:#ededed">${tokens.email}</b> · ` : ""}GCP Project: <code>${tokens.project_id ?? "auto"}</code></p>
+        <a href="/providers" style="display:inline-block;background:#E56A4A;color:#fff;text-decoration:none;padding:0.6rem 1.2rem;border-radius:10px;font-weight:600;font-size:14px">Back to Providers</a>
+      </div>
+    </body></html>`);
+  } catch (err: unknown) {
+    return c.text(`Token exchange error: ${err instanceof Error ? err.message : String(err)}`, 500);
+  }
+});
+
+app.post("/api/oauth/antigravity/import", async (c) => {
+  const body = (await c.req.json()) as { token: string };
+  if (!body.token) return c.json({ ok: false, error: "Empty token" }, 400);
+
+  const inputStr = body.token.trim();
+
+  if (inputStr.includes("code=") || inputStr.startsWith("http")) {
+    try {
+      const url = new URL(inputStr.startsWith("http") ? inputStr : `http://dummy?${inputStr}`);
+      const code = url.searchParams.get("code") || inputStr;
+      const redirectUri = "http://127.0.0.1:443/callback";
+      const { clientId, clientSecret } = await getAntigravityOAuthCredentials(c.env);
+      const tokens = await exchangeAntigravityCode(code, redirectUri, clientId, clientSecret);
+
+      await upsertAntigravityAccount(c.env, {
+        refreshToken: tokens.refresh_token,
+        projectId: tokens.project_id || "",
+        email: tokens.email || "",
+      });
+
+      return c.json({
+        ok: true,
+        message: `Authenticated successfully!${tokens.email ? ` Account: ${tokens.email} ·` : ""} Project: ${tokens.project_id || "auto"}`,
+      });
+    } catch (err: unknown) {
+      return c.json(
+        { ok: false, error: `Code exchange failed: ${err instanceof Error ? err.message : String(err)}` },
+        400
+      );
+    }
+  }
+
+  let refreshToken = inputStr;
+  let projectId = "";
+  let email = "";
+
+  if (refreshToken.startsWith("{")) {
+    try {
+      const parsed = JSON.parse(refreshToken) as Record<string, string>;
+      refreshToken = parsed.refresh_token || parsed.token || "";
+      projectId = parsed.project_id || parsed.cloudaicompanionProject || "";
+      email = parsed.email || "";
+    } catch {}
+  }
+
+  if (!refreshToken) {
+    return c.json({ ok: false, error: "Missing or invalid refresh_token" }, 400);
+  }
+
+  try {
+    const { clientId, clientSecret } = await getAntigravityOAuthCredentials(c.env);
+    const renewed = await refreshAntigravityToken(refreshToken, clientId, clientSecret);
+    if (!projectId) {
+      projectId = await discoverCompanionProject(renewed.access_token).catch(() => "");
+    }
+    if (!email) {
+      email = await fetchGoogleUserEmail(renewed.access_token).catch(() => "");
+    }
+    if (!projectId) {
+      projectId = ANTIGRAVITY_PUBLIC_CONFIG.defaultProjectId;
+    }
+  } catch (err: unknown) {
+    return c.json(
+      { ok: false, error: `Invalid or rejected refresh token: ${err instanceof Error ? err.message : String(err)}` },
+      400
+    );
+  }
+
+  await upsertAntigravityAccount(c.env, { refreshToken, projectId, email });
+
+  return c.json({
+    ok: true,
+    message: `Antigravity credentials validated and saved.${email ? ` Account: ${email} ·` : ""} Project: ${projectId}`,
+  });
+});
+
+// MCP Server
+app.get("/api/mcp/sse", (c) => handleMcpSse(c.env));
+
+app.post("/api/mcp/messages", async (c) => {
+  const body = (await c.req.json()) as {
+    method: string;
+    id: unknown;
+    params?: { name: string; arguments: Record<string, unknown> };
+  };
+  if (body.method === "tools/list") {
+    return c.json({ jsonrpc: "2.0", id: body.id, result: { tools: MCP_TOOLS_LIST } });
+  }
+  if (body.method === "tools/call") {
+    try {
+      const res = await executeMcpTool(body.params!.name, body.params!.arguments, c.env);
+      return c.json({ jsonrpc: "2.0", id: body.id, result: res });
+    } catch (e: unknown) {
+      return c.json({ jsonrpc: "2.0", id: body.id, error: { message: e instanceof Error ? e.message : String(e) } }, 500);
+    }
+  }
+  return c.json({ jsonrpc: "2.0", id: body.id, result: {} });
+});
+
+// Admin API
+app.route("/api/admin", adminRouter);
+
+// Static Assets / SPA fallback
+app.all("*", async (c) => {
+  if (c.req.path.startsWith("/api/") || c.req.path.startsWith("/v1/")) {
+    return c.json({ error: { message: "Not found", type: "not_found" } }, 404);
+  }
+  if (c.env.ASSETS) {
+    return c.env.ASSETS.fetch(c.req.raw);
+  }
+  return c.text("EdgeRouter API", 200);
+});
+
+export default app;

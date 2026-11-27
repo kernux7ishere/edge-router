@@ -1,0 +1,36 @@
+import type { SearchRequest, SearchResultItem } from "@/types/search";
+
+/**
+ * Google Serper Search API driver (https://serper.dev).
+ */
+export async function searchWithSerper(
+  req: SearchRequest,
+  apiKey: string
+): Promise<SearchResultItem[]> {
+  const endpoint = "https://google.serper.dev/search";
+  const num = Math.min(req.limit || 5, 10);
+
+  const res = await fetch(endpoint, {
+    method: "POST",
+    headers: {
+      "X-API-KEY": apiKey.trim(),
+      "Content-Type": "application/json",
+    },
+    body: JSON.stringify({ q: req.query, num }),
+  });
+
+  if (!res.ok) {
+    const errText = await res.text();
+    throw new Error(`Google Serper API failed (${res.status}): ${errText}`);
+  }
+
+  const json = (await res.json()) as any;
+  const organic = json.organic || [];
+
+  return organic.slice(0, num).map((item: any) => ({
+    title: item.title || "Google Result",
+    url: item.link || "",
+    content: item.snippet || "",
+    engine: "serper",
+  }));
+}

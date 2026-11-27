@@ -1,0 +1,446 @@
+import { useEffect, useMemo, useState } from "react";
+import {
+  apiFetch,
+  type AdminConfigResponse,
+  type ComboConfig,
+  type ComboTarget,
+  type ModelTestResult,
+} from "@web/lib/api";
+import { useI18n } from "@web/i18n";
+import { useToast } from "@web/lib/toast";
+import Card from "@web/components/ui/Card";
+import Button from "@web/components/ui/Button";
+import Input from "@web/components/ui/Input";
+import Select from "@web/components/ui/Select";
+import Badge from "@web/components/ui/Badge";
+import Toggle from "@web/components/ui/Toggle";
+import Modal, { ConfirmModal } from "@web/components/ui/Modal";
+import ProviderIcon from "@web/components/ui/ProviderIcon";
+
+const STRATEGY_OPTIONS = [
+  { value: "priority", label: "Priority (Ordered Fallback)" },
+  { value: "round-robin", label: "Round Robin" },
+  { value: "p2c", label: "Power of Two Choices (P2C)" },
+  { value: "lowest-cost", label: "Lowest Cost" },
+  { value: "random", label: "Random" },
+];
+
+export default function CombosPage() {
+  const { t } = useI18n();
+  const { notify } = useToast();
+
+  const [combos, setCombos] = useState<ComboConfig[]>([]);
+  const [providers, setProviders] = useState<AdminConfigResponse["providers"]>([]);
+  const [loading, setLoading] = useState(true);
+
+  // Create / Edit modal
+  const [modalOpen, setModalOpen] = useState(false);
+  const [editingCombo, setEditingCombo] = useState<ComboConfig | null>(null);
+  const [formName, setFormName] = useState("");
+  const [formDesc, setFormDesc] = useState("");
+  const [formStrategy, setFormStrategy] = useState<ComboConfig["strategy"]>("priority");
+  const [formEnabled, setFormEnabled] = useState(true);
+  const [formTargets, setFormTargets] = useState<ComboTarget[]>([]);
+  const [addProvider, setAddProvider] = useState("");
+  const [addModel, setAddModel] = useState("");
+  const [saving, setSaving] = useState(false);
+
+  // Test results per combo
+  const [testingId, setTestingId] = useState<string | null>(null);
+  const [testResults, setTestResults] = useState<Record<string, ModelTestResult[]>>({});
+
+  // Delete confirm
+  const [deleteTarget, setDeleteTarget] = useState<ComboConfig | null>(null);
+  const [deleting, setDeleting] = useState(false);
+
+  const loadData = async () => {
+    try {
+      const [combosRes, cfgRes] = await Promise.all([
+        apiFetch<{ combos: ComboConfig[] }>("/api/admin/combos"),
+        apiFetch<AdminConfigResponse>("/api/admin/config"),
+      ]);
+      setCombos(combosRes.combos || []);
+      setProviders(cfgRes.providers || []);
+      if (!addProvider && cfgRes.providers?.length) {
+        setAddProvider(cfgRes.providers[0].id);
+        setAddModel(cfgRes.providers[0].models?.[0] || "");
+      }
+    } catch (err: any) {
+      notify("error", err.message || "Failed to load combos");
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    loadData();
+  }, []);
+
+  const selectedProviderModels = useMemo(() => {
+    const p = providers.find((item) => item.id === addProvider);
+    return p?.allModels || p?.models || [];
+  }, [providers, addProvider]);
+
+  const openCreate = () => {
+    setEditingCombo(null);
+    setFormName("");
+    setFormDesc("");
+    setFormStrategy("priority");
+    setFormEnabled(true);
+    setFormTargets([]);
+    setModalOpen(true);
+  };
+
+  const openEdit = (combo: ComboConfig) => {
+    setEditingCombo(combo);
+    setFormName(combo.id);
+    setFormDesc(combo.description || "");
+    setFormStrategy(combo.strategy || "priority");
+    setFormEnabled(combo.enabled !== false);
+    setFormTargets([...(combo.targets || [])]);
+    setModalOpen(true);
+  };
+
+  const handleAddTarget = () => {
+    if (!addProvider.trim() || !addModel.trim()) return;
+    const exists = formTargets.some(
+      (t) => t.provider === addProvider.trim() && t.model === addModel.trim()
+    );
+    if (exists) return;
+    setFormTargets((prev) => [
+      ...prev,
+      { provider: addProvider.trim(), model: addModel.trim(), priority: prev.length + 1 },
+    ]);
+  };
+
+  const moveTarget = (idx: number, dir: -1 | 1) => {
+    const nextIdx = idx + dir;
+    if (nextIdx < 0 || nextIdx >= formTargets.length) return;
+    const copy = [...formTargets];
+    [copy[idx], copy[nextIdx]] = [copy[nextIdx], copy[idx]];
+    setFormTargets(copy.map((item, i) => ({ ...item, priority: i + 1 })));
+  };
+
+  const removeTarget = (idx: number) => {
+    setFormTargets((prev) =>
+      prev.filter((_, i) => i !== idx).map((item, i) => ({ ...item, priority: i + 1 }))
+    );
+  };
+
+  const handleSaveCombo = async () => {
+    if (!formName.trim()) return;
+    setSaving(true);
+    try {
+      await apiFetch("/api/admin/combos", {
+        method: "POST",
+        body: JSON.stringify({
+          id: editingCombo ? editingCombo.id : formName.trim(),
+          name: editingCombo ? editingCombo.name : formName.trim(),
+          description: formDesc.trim(),
+          strategy: formStrategy,
+          enabled: formEnabled,
+          targets: formTargets.map((t, i) => ({ ...t, priority: i + 1 })),
+        }),
+      });
+      notify("success", editingCombo ? "Combo updated" : "Combo created");
+      setModalOpen(false);
+      await loadData();
+    } catch (err: any) {
+      notify("error", err.message || "Failed to save combo");
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleToggleCombo = async (combo: ComboConfig, enabled: boolean) => {
+    try {
+      await apiFetch("/api/admin/combos", {
+        method: "POST",
+        body: JSON.stringify({ ...combo, enabled }),
+      });
+      setCombos((prev) => prev.map((c) => (c.id === combo.id ? { ...c, enabled } : c)));
+    } catch (err: any) {
+      notify("error", err.message || "Failed to toggle combo");
+    }
+  };
+
+  const handleTestCombo = async (combo: ComboConfig) => {
+    setTestingId(combo.id);
+    try {
+      const res = await apiFetch<{ results: ModelTestResult[] }>("/api/admin/combos/test", {
+        method: "POST",
+        body: JSON.stringify({ comboId: combo.id, targets: combo.targets }),
+      });
+      setTestResults((prev) => ({ ...prev, [combo.id]: res.results || [] }));
+      const okCount = (res.results || []).filter((r) => r.success).length;
+      notify("info", `${combo.id}: ${okCount}/${res.results?.length || 0} targets healthy`);
+    } catch (err: any) {
+      notify("error", err.message || "Combo test failed");
+    } finally {
+      setTestingId(null);
+    }
+  };
+
+  const handleDeleteCombo = async () => {
+    if (!deleteTarget) return;
+    setDeleting(true);
+    try {
+      await apiFetch(`/api/admin/combos/${encodeURIComponent(deleteTarget.id)}`, {
+        method: "DELETE",
+      });
+      setDeleteTarget(null);
+      notify("success", "Combo deleted");
+      await loadData();
+    } catch (err: any) {
+      notify("error", err.message || "Failed to delete combo");
+    } finally {
+      setDeleting(false);
+    }
+  };
+
+  return (
+    <div className="flex flex-col gap-6">
+      <div className="flex items-center justify-between gap-3">
+        <p className="text-sm text-text-muted">
+          Use any combo ID as the <code className="font-mono text-text-main">model</code> parameter in{" "}
+          <code className="font-mono text-text-main">/v1/chat/completions</code>.
+        </p>
+        <Button size="sm" icon="add" onClick={openCreate}>
+          {t("combos.create")}
+        </Button>
+      </div>
+
+      {loading ? (
+        <div className="py-12 text-center text-sm text-text-muted">{t("common.loading")}</div>
+      ) : combos.length === 0 ? (
+        <Card className="py-10 text-center text-sm text-text-muted">{t("combos.empty")}</Card>
+      ) : (
+        <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+          {combos.map((combo) => {
+            const results = testResults[combo.id];
+            return (
+              <Card key={combo.id} padding="sm" className="flex flex-col gap-4">
+                <div className="flex items-start justify-between gap-3">
+                  <div className="min-w-0">
+                    <div className="flex items-center gap-2 flex-wrap">
+                      <code className="text-sm font-bold font-mono text-text-main">{combo.id}</code>
+                      <Badge variant="primary" size="sm">
+                        {combo.strategy}
+                      </Badge>
+                      <Badge variant={combo.enabled ? "success" : "default"} size="sm" dot>
+                        {combo.enabled ? t("common.active") : t("common.inactive")}
+                      </Badge>
+                    </div>
+                    {combo.description && (
+                      <p className="text-xs text-text-muted mt-1">{combo.description}</p>
+                    )}
+                  </div>
+                  <Toggle
+                    size="sm"
+                    checked={combo.enabled}
+                    onChange={(val) => handleToggleCombo(combo, val)}
+                  />
+                </div>
+
+                <div className="flex flex-col gap-1.5">
+                  {combo.targets.length === 0 ? (
+                    <p className="text-xs text-text-muted italic">No targets configured.</p>
+                  ) : (
+                    combo.targets.map((target, idx) => {
+                      const tr = results?.find(
+                        (r) => r.provider === target.provider && r.model === target.model
+                      );
+                      return (
+                        <div
+                          key={`${target.provider}-${target.model}-${idx}`}
+                          className="flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg bg-bg border border-border-subtle"
+                        >
+                          <div className="flex items-center gap-2 min-w-0">
+                            <span className="text-[11px] font-mono text-text-muted w-4 text-center">
+                              {idx + 1}
+                            </span>
+                            <ProviderIcon providerId={target.provider} size={20} />
+                            <span className="text-xs font-mono text-text-main truncate">
+                              {target.provider}/{target.model}
+                            </span>
+                          </div>
+                          {tr && (
+                            <Badge variant={tr.success ? "success" : "error"} size="sm">
+                              {tr.success ? `${tr.latency_ms}ms` : `${tr.status} ${tr.classification}`}
+                            </Badge>
+                          )}
+                        </div>
+                      );
+                    })
+                  )}
+                </div>
+
+                <div className="flex items-center justify-between pt-2 border-t border-border-subtle">
+                  <Button
+                    size="xs"
+                    variant="secondary"
+                    icon="play_arrow"
+                    loading={testingId === combo.id}
+                    onClick={() => handleTestCombo(combo)}
+                  >
+                    {t("combos.testCombo")}
+                  </Button>
+                  <div className="flex items-center gap-1.5">
+                    <Button size="xs" variant="ghost" icon="edit" onClick={() => openEdit(combo)}>
+                      {t("common.edit")}
+                    </Button>
+                    <Button
+                      size="xs"
+                      variant="ghost"
+                      icon="delete"
+                      className="text-red-500"
+                      onClick={() => setDeleteTarget(combo)}
+                    >
+                      {t("common.delete")}
+                    </Button>
+                  </div>
+                </div>
+              </Card>
+            );
+          })}
+        </div>
+      )}
+
+      {/* Create / Edit Combo Modal */}
+      <Modal
+        isOpen={modalOpen}
+        onClose={() => setModalOpen(false)}
+        title={editingCombo ? t("combos.edit") : t("combos.create")}
+        size="lg"
+        footer={
+          <>
+            <Button variant="ghost" onClick={() => setModalOpen(false)}>
+              {t("common.cancel")}
+            </Button>
+            <Button onClick={handleSaveCombo} loading={saving} disabled={!formName.trim()}>
+              {t("common.save")}
+            </Button>
+          </>
+        }
+      >
+        <div className="flex flex-col gap-4">
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            <Input
+              label={t("combos.name")}
+              placeholder="my-smart-combo"
+              value={formName}
+              disabled={Boolean(editingCombo)}
+              onChange={(e) => setFormName(e.target.value)}
+            />
+            <Select
+              label={t("combos.strategy")}
+              options={STRATEGY_OPTIONS}
+              value={formStrategy}
+              onChange={(e) => setFormStrategy(e.target.value as ComboConfig["strategy"])}
+            />
+          </div>
+
+          <Input
+            label={t("combos.description")}
+            placeholder="Optional description..."
+            value={formDesc}
+            onChange={(e) => setFormDesc(e.target.value)}
+          />
+
+          <Toggle size="sm" checked={formEnabled} onChange={setFormEnabled} label={t("common.enabled")} />
+
+          <div className="border-t border-border-subtle pt-3 flex flex-col gap-2.5">
+            <label className="text-sm font-medium text-text-main">{t("combos.targets")}</label>
+
+            {formTargets.length > 0 && (
+              <div className="flex flex-col gap-1.5 max-h-52 overflow-y-auto custom-scrollbar">
+                {formTargets.map((target, idx) => (
+                  <div
+                    key={`${target.provider}-${target.model}-${idx}`}
+                    className="flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg bg-surface-2"
+                  >
+                    <div className="flex items-center gap-2 min-w-0">
+                      <span className="text-xs font-mono text-text-muted w-4">{idx + 1}</span>
+                      <ProviderIcon providerId={target.provider} size={18} />
+                      <span className="text-xs font-mono text-text-main truncate">
+                        {target.provider}/{target.model}
+                      </span>
+                    </div>
+                    <div className="flex items-center gap-1 shrink-0">
+                      <button
+                        type="button"
+                        disabled={idx === 0}
+                        onClick={() => moveTarget(idx, -1)}
+                        className="p-1 rounded text-text-muted hover:text-text-main disabled:opacity-30"
+                      >
+                        <span className="material-symbols-outlined text-[14px]">arrow_upward</span>
+                      </button>
+                      <button
+                        type="button"
+                        disabled={idx === formTargets.length - 1}
+                        onClick={() => moveTarget(idx, 1)}
+                        className="p-1 rounded text-text-muted hover:text-text-main disabled:opacity-30"
+                      >
+                        <span className="material-symbols-outlined text-[14px]">arrow_downward</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => removeTarget(idx)}
+                        className="p-1 rounded text-text-muted hover:text-red-500"
+                      >
+                        <span className="material-symbols-outlined text-[14px]">close</span>
+                      </button>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
+
+            <div className="grid grid-cols-1 sm:grid-cols-[1fr_1.4fr_auto] gap-2 items-end pt-1">
+              <Select
+                label="Provider"
+                options={providers.map((p) => ({ value: p.id, label: p.name }))}
+                value={addProvider}
+                onChange={(e) => {
+                  const nextId = e.target.value;
+                  setAddProvider(nextId);
+                  const nextProv = providers.find((p) => p.id === nextId);
+                  setAddModel(nextProv?.models?.[0] || "");
+                }}
+              />
+              <div className="flex flex-col gap-1.5">
+                <label className="text-sm font-medium text-text-main">Model</label>
+                <input
+                  list="combo-model-suggestions"
+                  value={addModel}
+                  onChange={(e) => setAddModel(e.target.value)}
+                  placeholder="model-id"
+                  className="w-full py-2.5 px-3 text-sm font-mono text-text-main bg-surface-2 rounded-[10px] border border-transparent focus:outline-none focus:ring-2 focus:ring-brand-500/30"
+                />
+                <datalist id="combo-model-suggestions">
+                  {selectedProviderModels.map((m) => (
+                    <option key={m} value={m} />
+                  ))}
+                </datalist>
+              </div>
+              <Button size="md" icon="add" onClick={handleAddTarget} disabled={!addProvider || !addModel.trim()}>
+                {t("combos.addTarget")}
+              </Button>
+            </div>
+          </div>
+        </div>
+      </Modal>
+
+      <ConfirmModal
+        isOpen={Boolean(deleteTarget)}
+        onClose={() => setDeleteTarget(null)}
+        onConfirm={handleDeleteCombo}
+        title={t("combos.deleteTitle")}
+        message={t("combos.deleteMsg", { name: deleteTarget?.id || "" })}
+        confirmText={t("common.delete")}
+        cancelText={t("common.cancel")}
+        loading={deleting}
+      />
+    </div>
+  );
+}

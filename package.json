@@ -1,0 +1,46 @@
+{
+  "name": "edge-router",
+  "version": "1.0.0",
+  "description": "EdgeRouter: Serverless AI Gateway & Smart Router for Cloudflare Workers",
+  "type": "module",
+  "main": "src/index.ts",
+  "scripts": {
+    "dev": "vite",
+    "dev:worker": "wrangler dev",
+    "build": "vite build && npm run typecheck",
+    "build:web": "vite build",
+    "typecheck": "tsc --noEmit && tsc -p tsconfig.web.json --noEmit",
+    "test": "vitest run",
+    "deploy": "npm run build:web && wrangler deploy"
+  },
+  "keywords": [
+    "edge-router",
+    "cloudflare-workers",
+    "ai-gateway",
+    "llm-router",
+    "openai",
+    "anthropic",
+    "antigravity",
+    "fallback"
+  ],
+  "license": "MIT",
+  "dependencies": {
+    "hono": "^4.7.2",
+    "react": "^19.1.0",
+    "react-dom": "^19.1.0"
+  },
+  "devDependencies": {
+    "@cloudflare/workers-types": "^4.20250224.0",
+    "@tailwindcss/vite": "^4.1.18",
+    "@types/node": "^22.13.0",
+    "@types/react": "^19.1.0",
+    "@types/react-dom": "^19.1.0",
+    "@vitejs/plugin-react": "^4.4.1",
+    "material-symbols": "^0.44.6",
+    "tailwindcss": "^4.1.18",
+    "typescript": "^5.7.3",
+    "vite": "^6.3.5",
+    "vitest": "^3.1.4",
+    "wrangler": "^4.132.0"
+  }
+}

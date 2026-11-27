@@ -1,0 +1,1141 @@
+import { Hono } from "hono";
+import { PROVIDER_REGISTRY, getProviderConfig } from "@/config/providers";
+import {
+  getAdminConfig,
+  mutateAdminConfig,
+  deleteCombo,
+  slugifyProviderId,
+  appendProviderKeys,
+  appendProviderCredentials,
+  setStoredProviderCredentials,
+  removeProviderKeys,
+  removeProviderKeyByIndex,
+  getCustomProviderKeys,
+  setProviderBaseUrl,
+  getAntigravityOAuthCredentials,
+  type CustomProvider,
+  type ComboConfig,
+  type GatewaySettings,
+} from "./store";
+import { extractBearer, resolvePrincipal, unauthorized, maskSecret } from "./auth";
+import { getProviderCredentials, markKeyRateLimited, selectActiveCredential } from "@/routing/keyPool";
+import type { EnvBindings } from "@/types/provider";
+import { getUsageSummary } from "@/routing/costTracker";
+import { getCircuitStatus, resetCircuit } from "@/routing/circuitBreaker";
+import { getStaticCatalog } from "@/config/modelRegistry";
+import { normalizeProviderId } from "@/config/providerAliases";
+import { discoverModels } from "./modelDiscovery";
+import { classifyError, executeDirectProviderTest } from "./providerTest";
+
+export { classifyError, executeDirectProviderTest };
+
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+export const adminRouter = new Hono<{ Bindings: EnvBindings; Variables: any }>();
+
+// Admin auth middleware — fail-closed, requires master AUTH_TOKEN
+adminRouter.use("*", async (c, next) => {
+  const token = extractBearer(c);
+  const principal = await resolvePrincipal(c, token);
+  if (!principal || principal.kind !== "master") {
+    return unauthorized();
+  }
+  return next();
+});
+
+// ---------------------------------------------------------------------------
+// GET /config — API key values masked, never returned in cleartext
+// ---------------------------------------------------------------------------
+adminRouter.get("/config", async (c) => {
+  const cfg = await getAdminConfig(c.env);
+
+  const builtInPromises = Object.entries(PROVIDER_REGISTRY).map(async ([id, staticCfg]) => {
+    const state = cfg.providerStates[id]?.enabled ?? true;
+    const removed = new Set(cfg.removedModels?.[id] || []);
+    const customModels = (cfg.customModels[id] || []).filter((m) => !removed.has(m));
+    const rawBase =
+      staticCfg.models && staticCfg.models.length > 0 ? staticCfg.models : getStaticCatalog(id) || [];
+    const baseModels = rawBase.filter((m) => !removed.has(m));
+    const mergedModels = [...baseModels, ...customModels.filter((m) => !baseModels.includes(m))];
+    const finalModels = mergedModels.filter((m) => cfg.modelStates[id + "/" + m]?.enabled !== false);
+    const keys = await getCustomProviderKeys(c.env, id);
+    const customBaseUrl =
+      cfg.providerBaseUrls?.[id] || (id === "azure" ? c.env.AZURE_OPENAI_ENDPOINT : undefined);
+    const effectiveBaseUrl = customBaseUrl || staticCfg.baseUrl || "";
+    return {
+      id,
+      name: staticCfg.name,
+      isBuiltIn: true,
+      enabled: state,
+      baseUrl: effectiveBaseUrl,
+      defaultBaseUrl: staticCfg.baseUrl || "",
+      hasCustomEndpoint: Boolean(customBaseUrl),
+      authType: staticCfg.authType,
+      protocol: "openai",
+      models: finalModels,
+      allModels: mergedModels,
+      freeTier: staticCfg.freeTier,
+      supportsStreaming: staticCfg.supportsStreaming,
+      supportsTools: staticCfg.supportsTools,
+      supportsVision: staticCfg.supportsVision,
+      keyCount: keys.length,
+      keys: keys.map(maskSecret),
+    };
+  });
+
+  const customPromises = Object.entries(cfg.customProviders).map(async ([id, cp]) => {
+    const keys = await getCustomProviderKeys(c.env, id);
+    const removed = new Set(cfg.removedModels?.[id] || []);
+    const allModels = (cp.models || []).filter((m) => !removed.has(m));
+    const finalModels = allModels.filter((m) => cfg.modelStates[id + "/" + m]?.enabled !== false);
+    const customBaseUrl = cfg.providerBaseUrls?.[id];
+    return {
+      id,
+      name: cp.name,
+      isBuiltIn: false,
+      enabled: cfg.providerStates[id]?.enabled ?? true,
+      baseUrl: customBaseUrl || cp.baseUrl,
+      defaultBaseUrl: cp.baseUrl,
+      hasCustomEndpoint: Boolean(customBaseUrl),
+      authType: cp.protocol === "anthropic" ? "anthropic" : "bearer",
+      protocol: cp.protocol,
+      models: finalModels,
+      allModels,
+      freeTier: cp.freeTier,
+      supportsStreaming: cp.supportsStreaming,
+      supportsTools: cp.supportsTools,
+      supportsVision: cp.supportsVision,
+      keyCount: keys.length,
+      keys: keys.map(maskSecret),
+    };
+  });
+
+  const [builtInProviders, customProvidersList] = await Promise.all([
+    Promise.all(builtInPromises),
+    Promise.all(customPromises),
+  ]);
+
+  return c.json({
+    providers: [...builtInProviders, ...customProvidersList],
+    hasKV: Boolean(c.env.OMNI_KEYS),
+    hasAI: Boolean(c.env.AI),
+    providerStates: cfg.providerStates,
+    modelStates: cfg.modelStates,
+    customModels: cfg.customModels,
+    removedModels: cfg.removedModels || {},
+    customProviders: Object.fromEntries(
+      Object.entries(cfg.customProviders).map(([id, cp]) => [
+        id,
+        { ...cp, apiKeys: cp.apiKeys.map(maskSecret) },
+      ])
+    ),
+  });
+});
+
+adminRouter.post("/providers/:id/toggle", async (c) => {
+  const id = normalizeProviderId(c.req.param("id"));
+  const body = (await c.req.json().catch(() => ({}))) as { enabled?: boolean };
+  const enabled = typeof body.enabled === "boolean" ? body.enabled : undefined;
+  const cfg = await mutateAdminConfig(c.env, (cfg) => {
+    const current = cfg.providerStates[id]?.enabled ?? (PROVIDER_REGISTRY[id] || cfg.customProviders[id] ? true : false);
+    cfg.providerStates[id] = { enabled: enabled ?? !current };
+  });
+  return c.json({ ok: true, id, providerStates: cfg.providerStates });
+});
+
+adminRouter.post("/providers/:id/endpoint", async (c) => {
+  const id = normalizeProviderId(c.req.param("id"));
+  const body = (await c.req.json().catch(() => ({}))) as { baseUrl?: string };
+  const rawUrl = (body.baseUrl || "").trim();
+  const cfg = await setProviderBaseUrl(c.env, id, rawUrl);
+  const staticCfg = PROVIDER_REGISTRY[id];
+  const effectiveBaseUrl =
+    cfg.providerBaseUrls?.[id] ||
+    (id === "azure" ? c.env.AZURE_OPENAI_ENDPOINT : undefined) ||
+    staticCfg?.baseUrl ||
+    "";
+  return c.json({
+    ok: true,
+    id,
+    baseUrl: effectiveBaseUrl,
+    hasCustomEndpoint: Boolean(cfg.providerBaseUrls?.[id]),
+  });
+});
+
+adminRouter.delete("/providers/:id/endpoint", async (c) => {
+  const id = normalizeProviderId(c.req.param("id"));
+  await setProviderBaseUrl(c.env, id, undefined);
+  const staticCfg = PROVIDER_REGISTRY[id];
+  return c.json({
+    ok: true,
+    id,
+    baseUrl: staticCfg?.baseUrl || "",
+    hasCustomEndpoint: false,
+  });
+});
+
+adminRouter.post("/providers", async (c) => {
+  const body = (await c.req.json()) as Partial<CustomProvider>;
+  const name = body.name?.trim();
+  const baseUrl = body.baseUrl?.trim();
+  if (!name || !baseUrl) {
+    return c.json({ error: { message: "name and baseUrl are required", type: "validation" } }, 400);
+  }
+  const rawId = body.id?.trim() ? slugifyProviderId(body.id.trim()) : slugifyProviderId(name);
+  const id = normalizeProviderId(rawId);
+  const apiKeys = (body.apiKeys || []).map((k) => k.trim()).filter(Boolean);
+
+  if (PROVIDER_REGISTRY[id]) {
+    if (apiKeys.length) {
+      await appendProviderKeys(c.env, id, apiKeys);
+    }
+    const cfg = await mutateAdminConfig(c.env, (cfg) => {
+      if (body.models && Array.isArray(body.models)) {
+        const staticCatalog = new Set([
+          ...(getStaticCatalog(id) || []),
+          ...(PROVIDER_REGISTRY[id]?.models || []),
+        ]);
+        const genuinelyNew = body.models.map((m) => m.trim()).filter((m) => m && !staticCatalog.has(m));
+        if (genuinelyNew.length > 0) {
+          cfg.customModels[id] = Array.from(new Set([...(cfg.customModels[id] || []), ...genuinelyNew]));
+        }
+      }
+      if (baseUrl && baseUrl !== PROVIDER_REGISTRY[id].baseUrl) {
+        if (!cfg.providerBaseUrls) cfg.providerBaseUrls = {};
+        cfg.providerBaseUrls[id] = baseUrl;
+      }
+      if (cfg.customProviders[id]) delete cfg.customProviders[id];
+      if (cfg.customProviders[rawId]) delete cfg.customProviders[rawId];
+    });
+    return c.json({
+      ok: true,
+      id,
+      mergedIntoBuiltin: true,
+      message: `Provider "${id}" already exists natively. Credentials and settings were merged without duplication.`,
+      provider: {
+        id,
+        name: PROVIDER_REGISTRY[id].name,
+        baseUrl: cfg.providerBaseUrls?.[id] || PROVIDER_REGISTRY[id].baseUrl,
+        apiKeys: apiKeys.map(maskSecret),
+        models: [
+          ...(PROVIDER_REGISTRY[id].models && PROVIDER_REGISTRY[id].models.length > 0
+            ? PROVIDER_REGISTRY[id].models
+            : getStaticCatalog(id) || []),
+          ...(cfg.customModels[id] || []),
+        ],
+      },
+    });
+  }
+
+  const cfg = await mutateAdminConfig(c.env, (cfg) => {
+    cfg.customProviders[id] = {
+      id,
+      name,
+      baseUrl,
+      apiKeys,
+      protocol: body.protocol || "openai",
+      models: body.models || [],
+      freeTier: body.freeTier ?? false,
+      costPerMillionInput: body.costPerMillionInput ?? 0,
+      costPerMillionOutput: body.costPerMillionOutput ?? 0,
+      supportsStreaming: body.supportsStreaming ?? true,
+      supportsTools: body.supportsTools ?? false,
+      supportsVision: body.supportsVision ?? false,
+    };
+  });
+  if (apiKeys.length) await appendProviderKeys(c.env, id, apiKeys);
+  return c.json({ ok: true, id, provider: { ...cfg.customProviders[id], apiKeys: apiKeys.map(maskSecret) } });
+});
+
+adminRouter.delete("/providers/:id", async (c) => {
+  const id = normalizeProviderId(c.req.param("id"));
+  const existing = (await getAdminConfig(c.env)).customProviders[id];
+  if (!existing) return c.json({ error: { message: "Provider not found", type: "not_found" } }, 404);
+  const cfg = await mutateAdminConfig(c.env, (cfg) => {
+    delete cfg.customProviders[id];
+  });
+  await removeProviderKeys(c.env, id, await getCustomProviderKeys(c.env, id));
+  return c.json({ ok: true, id, customProviders: cfg.customProviders });
+});
+
+adminRouter.post("/providers/:id/keys", async (c) => {
+  const id = normalizeProviderId(c.req.param("id"));
+  const body = (await c.req.json()) as { keys?: string[]; credentials?: Array<{ apiKey?: string }> };
+  const credentials = (body.credentials || []).map((item) => ({ apiKey: item.apiKey?.trim() || "" }));
+  credentials.push(...(body.keys || []).map((apiKey) => ({ apiKey: apiKey.trim() })));
+  const merged = await appendProviderCredentials(
+    c.env,
+    id,
+    credentials.filter((item) => item.apiKey)
+  );
+  return c.json({
+    ok: true,
+    id,
+    keyCount: merged.length,
+    count: merged.length,
+    keys: merged.map((item) => ({ key: maskSecret(item.apiKey) })),
+  });
+});
+
+adminRouter.delete("/providers/:id/keys", async (c) => {
+  const id = normalizeProviderId(c.req.param("id"));
+  const body = (await c.req.json().catch(() => ({}))) as { keys?: string[]; index?: number };
+  let remaining: string[];
+  if (typeof body.index === "number" && Number.isInteger(body.index) && body.index >= 0) {
+    remaining = await removeProviderKeyByIndex(c.env, id, body.index);
+  } else if (!body.keys || body.keys.length === 0) {
+    await setStoredProviderCredentials(c.env, id, []);
+    remaining = [];
+  } else {
+    remaining = await removeProviderKeys(c.env, id, body.keys);
+  }
+  return c.json({
+    ok: true,
+    id,
+    keyCount: remaining.length,
+    count: remaining.length,
+    keys: remaining.map(maskSecret),
+  });
+});
+
+adminRouter.post("/providers/:id/models", async (c) => {
+  const id = normalizeProviderId(c.req.param("id"));
+  const body = (await c.req.json()) as { model?: string; models?: string[] };
+  const rawModelsToAdd = (body.models && Array.isArray(body.models) ? body.models : [body.model])
+    .map((m) => m?.trim())
+    .filter((m): m is string => Boolean(m));
+  if (rawModelsToAdd.length === 0) {
+    return c.json({ error: { message: "Model name is required", type: "validation" } }, 400);
+  }
+
+  const staticModels = new Set([
+    ...(getStaticCatalog(id) || []),
+    ...(PROVIDER_REGISTRY[id]?.models || []),
+  ]);
+  const modelsToAdd = rawModelsToAdd.filter((m) => !staticModels.has(m));
+
+  const cfg = await mutateAdminConfig(c.env, (cfg) => {
+    if (!cfg.removedModels) cfg.removedModels = {};
+    if (cfg.removedModels[id]) {
+      cfg.removedModels[id] = cfg.removedModels[id].filter((m) => !rawModelsToAdd.includes(m));
+    }
+    if (modelsToAdd.length > 0) {
+      if (cfg.customProviders[id]) {
+        const list = cfg.customProviders[id].models;
+        for (const model of modelsToAdd) {
+          if (!list.includes(model)) list.push(model);
+        }
+      } else {
+        cfg.customModels[id] = Array.from(new Set([...(cfg.customModels[id] || []), ...modelsToAdd]));
+      }
+    }
+    for (const model of rawModelsToAdd) {
+      const mk = id + "/" + model;
+      cfg.modelStates[mk] = { enabled: true };
+    }
+  });
+  return c.json({
+    ok: true,
+    id,
+    models: modelsToAdd,
+    ignoredStaticModelsCount: rawModelsToAdd.length - modelsToAdd.length,
+    customModels: cfg.customModels,
+    customProviders: cfg.customProviders,
+  });
+});
+
+adminRouter.post("/providers/:id/fetch-models", async (c) => {
+  const id = normalizeProviderId(c.req.param("id"));
+  const body = (await c.req.json().catch(() => ({}))) as { apiKey?: string; baseUrl?: string };
+  const cfg = await getAdminConfig(c.env);
+  const prov = cfg.customProviders[id] || PROVIDER_REGISTRY[id];
+
+  let apiKey = body.apiKey?.trim() || "";
+  if (!apiKey) {
+    apiKey = (await selectActiveCredential(c.env, id)).apiKey;
+  }
+
+  const customBaseUrl =
+    body.baseUrl?.trim() ||
+    cfg.providerBaseUrls?.[id] ||
+    (id === "azure" ? c.env.AZURE_OPENAI_ENDPOINT : undefined);
+  const baseUrl = customBaseUrl || prov?.baseUrl || "";
+  const authType: string =
+    (prov && "authType" in prov && typeof (prov as any).authType === "string"
+      ? (prov as any).authType
+      : undefined) || "bearer";
+  const headerName: string =
+    prov && "headerName" in prov && typeof (prov as any).headerName === "string"
+      ? (prov as any).headerName
+      : "api-key";
+  const protocol = (prov as any)?.protocol;
+
+  const discovery = await discoverModels(id, {
+    apiKey,
+    baseUrl,
+    authType,
+    headerName,
+    protocol,
+    env: c.env,
+  });
+
+  const upstreamModels = discovery.models;
+  const upstreamFromApi = discovery.source === "upstream";
+  const fetchError = discovery.error;
+
+  const activeCustomModels = cfg.customModels[id] || [];
+  const registryModels =
+    prov?.models && prov.models.length > 0 ? prov.models : getStaticCatalog(id) || [];
+  const removedModels = cfg.removedModels?.[id] || [];
+
+  const allAvailable = Array.from(
+    new Set([...upstreamModels, ...registryModels, ...activeCustomModels])
+  ).filter((m) => !removedModels.includes(m));
+
+  return c.json({
+    ok: true,
+    id,
+    models: allAvailable,
+    upstreamCount: upstreamModels.length,
+    hasUpstream: upstreamFromApi,
+    discoverySupported: discovery.discoverySupported,
+    source: discovery.source,
+    fetchError,
+    activeModels: Array.from(new Set([...registryModels, ...activeCustomModels])).filter(
+      (m) => !removedModels.includes(m)
+    ),
+  });
+});
+
+adminRouter.post("/providers/:id/test-models", async (c) => {
+  const id = normalizeProviderId(c.req.param("id"));
+  const body = (await c.req.json().catch(() => ({}))) as {
+    apiKey?: string;
+    baseUrl?: string;
+    models?: string[];
+  };
+  const cfg = await getAdminConfig(c.env);
+  const prov = cfg.customProviders[id] || PROVIDER_REGISTRY[id];
+  const activeCustomModels = cfg.customModels[id] || [];
+  const registryModels =
+    prov?.models && prov.models.length > 0 ? prov.models : getStaticCatalog(id) || [];
+  const removedModels = cfg.removedModels?.[id] || [];
+
+  const discovered = Array.from(new Set([...registryModels, ...activeCustomModels])).filter(
+    (m) => !removedModels.includes(m)
+  );
+
+  const targetModels =
+    Array.isArray(body.models) && body.models.length > 0
+      ? body.models.slice(0, 12)
+      : discovered.slice(0, 12);
+
+  if (targetModels.length === 0) {
+    return c.json({ ok: false, results: [], message: "No models registered to test" });
+  }
+
+  const explicitKey = body.apiKey?.trim() || "";
+  const providerCredentials = explicitKey
+    ? [{ apiKey: explicitKey }]
+    : await getProviderCredentials(c.env, id);
+  const apiKey = providerCredentials[0]?.apiKey || "";
+  if (!apiKey && id !== "cloudflare-ai" && id !== "antigravity" && id !== "pollinations" && id !== "freeapikey") {
+    return c.json({ error: { message: "No API key configured to test this provider", type: "auth" } }, 401);
+  }
+
+  const effectiveBaseUrl =
+    body.baseUrl?.trim() ||
+    cfg.providerBaseUrls?.[id] ||
+    (id === "azure" ? c.env.AZURE_OPENAI_ENDPOINT : undefined) ||
+    prov?.baseUrl;
+
+  const providerTestTimeoutMs =
+    id === "antigravity" || id === "gemini" || id === "nvidia" || id === "cheaperinference"
+      ? 30000
+      : 12000;
+  const results: Awaited<ReturnType<typeof executeDirectProviderTest>>[] = [];
+  let usableCredentials = providerCredentials;
+
+  for (const model of targetModels) {
+    let result: Awaited<ReturnType<typeof executeDirectProviderTest>> | undefined;
+    let limitedKey = "";
+    for (let keyIndex = 0; keyIndex < Math.max(usableCredentials.length, 1); keyIndex++) {
+      const currentKey = usableCredentials[keyIndex]?.apiKey || apiKey;
+      result = await executeDirectProviderTest(
+        c.env,
+        id,
+        currentKey,
+        model,
+        providerTestTimeoutMs,
+        effectiveBaseUrl
+      );
+      const isTransientRetryable =
+        result.status === 429 ||
+        result.status === 500 ||
+        result.status === 502 ||
+        result.status === 503 ||
+        result.status === 504;
+      const shouldTryNextKey = isTransientRetryable || result.status === 403;
+      if (!shouldTryNextKey) break;
+      if (result.status === 429) {
+        limitedKey = currentKey;
+        if (currentKey) await markKeyRateLimited(c.env, currentKey, 60);
+      }
+      if (keyIndex + 1 < usableCredentials.length) continue;
+      if (!isTransientRetryable) break;
+      await new Promise((resolve) => setTimeout(resolve, id === "pollinations" ? 2500 : 1000));
+      result = await executeDirectProviderTest(
+        c.env,
+        id,
+        currentKey,
+        model,
+        providerTestTimeoutMs,
+        effectiveBaseUrl
+      );
+    }
+    if (result?.status === 429 && limitedKey && usableCredentials.length > 1) {
+      usableCredentials = usableCredentials.filter((entry) => entry.apiKey !== limitedKey);
+    }
+    results.push(result!);
+  }
+
+  return c.json({ ok: true, results });
+});
+
+adminRouter.delete("/providers/:id/models", async (c) => {
+  const id = normalizeProviderId(c.req.param("id"));
+  const body = (await c.req.json()) as { model: string };
+  const model = body.model?.trim();
+  if (!model) return c.json({ error: { message: "Model name is required", type: "validation" } }, 400);
+  const cfg = await mutateAdminConfig(c.env, (cfg) => {
+    if (!cfg.removedModels) cfg.removedModels = {};
+    if (!cfg.removedModels[id]) cfg.removedModels[id] = [];
+    if (!cfg.removedModels[id].includes(model)) {
+      cfg.removedModels[id].push(model);
+    }
+    if (cfg.customProviders[id]) {
+      cfg.customProviders[id].models = cfg.customProviders[id].models.filter((m) => m !== model);
+    }
+    if (cfg.customModels[id]) {
+      cfg.customModels[id] = (cfg.customModels[id] || []).filter((m) => m !== model);
+    }
+    cfg.modelStates[id + "/" + model] = { enabled: false };
+  });
+  return c.json({
+    ok: true,
+    id,
+    model,
+    removedModels: cfg.removedModels,
+    customModels: cfg.customModels,
+    customProviders: cfg.customProviders,
+  });
+});
+
+adminRouter.get("/models", async (c) => {
+  const q = (c.req.query("q") || "").toLowerCase();
+  const cfg = await getAdminConfig(c.env);
+  const allModels: Array<{ id: string; provider: string; enabled: boolean }> = [];
+  for (const [pid, p] of Object.entries(PROVIDER_REGISTRY)) {
+    const enabled = cfg.providerStates[pid]?.enabled ?? true;
+    const removed = new Set(cfg.removedModels?.[pid] || []);
+    const baseList = p.models && p.models.length > 0 ? p.models : getStaticCatalog(pid) || [];
+    for (const m of baseList) {
+      if (removed.has(m)) continue;
+      allModels.push({
+        id: m,
+        provider: pid,
+        enabled: enabled && (cfg.modelStates[pid + "/" + m]?.enabled ?? true),
+      });
+    }
+    for (const m of cfg.customModels[pid] || []) {
+      if (removed.has(m)) continue;
+      allModels.push({
+        id: m,
+        provider: pid,
+        enabled: enabled && (cfg.modelStates[pid + "/" + m]?.enabled ?? true),
+      });
+    }
+  }
+  for (const [pid, cp] of Object.entries(cfg.customProviders)) {
+    const removed = new Set(cfg.removedModels?.[pid] || []);
+    for (const m of cp.models || []) {
+      if (removed.has(m)) continue;
+      allModels.push({
+        id: m,
+        provider: pid,
+        enabled: (cfg.providerStates[pid]?.enabled ?? true) && (cfg.modelStates[pid + "/" + m]?.enabled ?? true),
+      });
+    }
+  }
+  const filtered = q
+    ? allModels.filter((m) => m.id.toLowerCase().includes(q) || m.provider.toLowerCase().includes(q))
+    : allModels;
+  return c.json({ models: filtered.slice(0, 200), total: filtered.length });
+});
+
+adminRouter.post("/models", async (c) => {
+  const body = (await c.req.json()) as { provider: string; model: string };
+  const model = body.model?.trim();
+  const provider = body.provider?.trim();
+  if (!model || !provider) {
+    return c.json({ error: { message: "provider and model are required", type: "validation" } }, 400);
+  }
+  const cfg = await mutateAdminConfig(c.env, (cfg) => {
+    if (!cfg.removedModels) cfg.removedModels = {};
+    if (cfg.removedModels[provider]) {
+      cfg.removedModels[provider] = cfg.removedModels[provider].filter((m) => m !== model);
+    }
+    cfg.customModels[provider] = Array.from(new Set([...(cfg.customModels[provider] || []), model]));
+    const mk = provider + "/" + model;
+    if (cfg.modelStates[mk]) delete cfg.modelStates[mk];
+  });
+  return c.json({ ok: true, provider, model, customModels: cfg.customModels });
+});
+
+adminRouter.post("/models/toggle", async (c) => {
+  const body = (await c.req.json()) as { provider: string; model: string; enabled?: boolean };
+  const provider = normalizeProviderId(body.provider?.trim() || "");
+  const model = body.model?.trim();
+  if (!provider || !model) {
+    return c.json({ error: { message: "provider and model are required", type: "validation" } }, 400);
+  }
+  const mk = `${provider}/${model}`;
+  const cfg = await mutateAdminConfig(c.env, (cfg) => {
+    const current = cfg.modelStates[mk]?.enabled ?? true;
+    cfg.modelStates[mk] = { enabled: typeof body.enabled === "boolean" ? body.enabled : !current };
+  });
+  return c.json({ ok: true, provider, model, enabled: cfg.modelStates[mk].enabled });
+});
+
+// ---------------------------------------------------------------------------
+// Search config — API keys masked in GET response; masked values ignored on POST
+// ---------------------------------------------------------------------------
+function resolveUpdatedSecret(incoming: string | undefined, existing: string | undefined): string | undefined {
+  if (incoming === undefined) return existing;
+  const trimmed = incoming.trim();
+  if (trimmed.includes("****")) return existing;
+  return trimmed;
+}
+
+adminRouter.get("/search", async (c) => {
+  const cfg = await getAdminConfig(c.env);
+  const sc = cfg.searchConfig;
+  return c.json({
+    ok: true,
+    searchConfig: {
+      engine: sc.activeProvider || "auto",
+      activeProvider: sc.activeProvider || "auto",
+      searxngUrl: sc.searxngUrl || "",
+      serperApiKey: maskSecret(sc.serperApiKey),
+      braveApiKey: maskSecret(sc.braveApiKey),
+      tavilyApiKey: maskSecret(sc.tavilyApiKey),
+      firecrawlApiKey: maskSecret(sc.firecrawlApiKey),
+      exaApiKey: maskSecret(sc.exaApiKey),
+      context7ApiKey: maskSecret(sc.context7ApiKey),
+      linkupApiKey: maskSecret(sc.linkupApiKey),
+      searchapiApiKey: maskSecret(sc.searchapiApiKey),
+      ydcApiKey: maskSecret(sc.ydcApiKey),
+    },
+    envSearx: c.env.SEARXNG_URL || "",
+    hasTavilyEnv: Boolean(c.env.TAVILY_API_KEYS),
+  });
+});
+
+adminRouter.post("/search", async (c) => {
+  const body = (await c.req.json()) as Record<string, string>;
+  const activeProvider = body.engine || body.activeProvider;
+  const cfg = await mutateAdminConfig(c.env, (cfg) => {
+    const prev = cfg.searchConfig;
+    cfg.searchConfig = {
+      activeProvider: (activeProvider || prev.activeProvider || "auto") as any,
+      searxngUrl: body.searxngUrl !== undefined ? body.searxngUrl.trim() : prev.searxngUrl,
+      tavilyApiKey: resolveUpdatedSecret(body.tavilyApiKey, prev.tavilyApiKey),
+      serperApiKey: resolveUpdatedSecret(body.serperApiKey, prev.serperApiKey),
+      braveApiKey: resolveUpdatedSecret(body.braveApiKey, prev.braveApiKey),
+      firecrawlApiKey: resolveUpdatedSecret(body.firecrawlApiKey, prev.firecrawlApiKey),
+      exaApiKey: resolveUpdatedSecret(body.exaApiKey, prev.exaApiKey),
+      context7ApiKey: resolveUpdatedSecret(body.context7ApiKey, prev.context7ApiKey),
+      linkupApiKey: resolveUpdatedSecret(body.linkupApiKey, prev.linkupApiKey),
+      searchapiApiKey: resolveUpdatedSecret(body.searchapiApiKey, prev.searchapiApiKey),
+      ydcApiKey: resolveUpdatedSecret(body.ydcApiKey, prev.ydcApiKey),
+    };
+  });
+  const sc = cfg.searchConfig;
+  return c.json({
+    ok: true,
+    searchConfig: {
+      activeProvider: sc.activeProvider,
+      searxngUrl: sc.searxngUrl,
+      tavilyApiKey: maskSecret(sc.tavilyApiKey),
+      serperApiKey: maskSecret(sc.serperApiKey),
+      braveApiKey: maskSecret(sc.braveApiKey),
+      firecrawlApiKey: maskSecret(sc.firecrawlApiKey),
+      exaApiKey: maskSecret(sc.exaApiKey),
+      context7ApiKey: maskSecret(sc.context7ApiKey),
+      linkupApiKey: maskSecret(sc.linkupApiKey),
+      searchapiApiKey: maskSecret(sc.searchapiApiKey),
+      ydcApiKey: maskSecret(sc.ydcApiKey),
+    },
+  });
+});
+
+adminRouter.post("/search/test", async (c) => {
+  const { dispatchSearch } = await import("@/search/dispatcher");
+  const body = (await c.req.json()) as { query: string; provider?: string };
+  if (!body.query) return c.json({ error: "query is required" }, 400);
+  try {
+    const rr = await dispatchSearch({ query: body.query, provider: body.provider as any }, c.env);
+    return c.json({ ok: true, engine: rr.provider, took_ms: rr.took_ms, results: rr.results || [], total_results: rr.total_results });
+  } catch (err: unknown) {
+    return c.json({ ok: false, error: err instanceof Error ? err.message : String(err) }, 500);
+  }
+});
+
+// ---------------------------------------------------------------------------
+// Virtual keys — token returned ONCE on creation, masked on GET
+// ---------------------------------------------------------------------------
+adminRouter.get("/virtual-keys", async (c) => {
+  const cfg = await getAdminConfig(c.env);
+  return c.json({
+    keys: Object.values(cfg.virtualKeys || {}).map((vk) => ({
+      id: vk.id,
+      name: vk.name,
+      keyPreview: maskSecret(vk.id),
+      createdAt: vk.createdAt,
+      requestsCount: vk.totalRequests || 0,
+      lastUsedAt: vk.lastUsedAt,
+      allowedModels: vk.allowedModels,
+      rpmLimit: vk.rpmLimit,
+      dailyBudgetUsd: vk.dailyBudgetUsd,
+      monthlyBudgetUsd: vk.monthlyBudgetUsd,
+      enabled: vk.enabled,
+    })),
+  });
+});
+
+adminRouter.post("/virtual-keys", async (c) => {
+  const body = (await c.req.json()) as {
+    name?: string;
+    allowedModels?: string[];
+    rpmLimit?: number;
+    dailyBudgetUsd?: number;
+    monthlyBudgetUsd?: number;
+  };
+  const name = body.name?.trim() || "EdgeRouter Client";
+  const keyId = "sk-vr-" + crypto.randomUUID().replace(/-/g, "").slice(0, 24);
+  const allowed = body.allowedModels?.length ? body.allowedModels : ["*"];
+  const createdAt = new Date().toISOString();
+  await mutateAdminConfig(c.env, (cfg) => {
+    cfg.virtualKeys[keyId] = {
+      id: keyId,
+      name,
+      createdAt,
+      allowedModels: allowed,
+      rpmLimit: body.rpmLimit,
+      dailyBudgetUsd: body.dailyBudgetUsd,
+      monthlyBudgetUsd: body.monthlyBudgetUsd,
+      totalRequests: 0,
+      enabled: true,
+    };
+  });
+  return c.json({
+    ok: true,
+    key: {
+      id: keyId,
+      name,
+      key: keyId,
+      keyPreview: maskSecret(keyId),
+      createdAt,
+      requestsCount: 0,
+      allowedModels: allowed,
+      rpmLimit: body.rpmLimit,
+      dailyBudgetUsd: body.dailyBudgetUsd,
+      monthlyBudgetUsd: body.monthlyBudgetUsd,
+      enabled: true,
+    },
+  });
+});
+
+adminRouter.patch("/virtual-keys/:id", async (c) => {
+  const id = c.req.param("id");
+  const body = (await c.req.json()) as {
+    name?: string;
+    enabled?: boolean;
+    allowedModels?: string[];
+    rpmLimit?: number | null;
+    dailyBudgetUsd?: number | null;
+    monthlyBudgetUsd?: number | null;
+  };
+  const cfg = await mutateAdminConfig(c.env, (cfg) => {
+    const v = cfg.virtualKeys[id];
+    if (!v) return;
+    if (typeof body.name === "string" && body.name.trim()) v.name = body.name.trim();
+    if (typeof body.enabled === "boolean") v.enabled = body.enabled;
+    if (body.allowedModels) v.allowedModels = body.allowedModels;
+    if (body.rpmLimit !== undefined) v.rpmLimit = body.rpmLimit ?? undefined;
+    if (body.dailyBudgetUsd !== undefined) v.dailyBudgetUsd = body.dailyBudgetUsd ?? undefined;
+    if (body.monthlyBudgetUsd !== undefined) v.monthlyBudgetUsd = body.monthlyBudgetUsd ?? undefined;
+  });
+  const v = cfg.virtualKeys[id];
+  if (!v) return c.json({ error: { message: "Virtual key not found", type: "not_found" } }, 404);
+  return c.json({
+    ok: true,
+    key: {
+      id: v.id,
+      name: v.name,
+      keyPreview: maskSecret(v.id),
+      enabled: v.enabled,
+      allowedModels: v.allowedModels,
+      rpmLimit: v.rpmLimit,
+      dailyBudgetUsd: v.dailyBudgetUsd,
+      monthlyBudgetUsd: v.monthlyBudgetUsd,
+    },
+  });
+});
+
+adminRouter.delete("/virtual-keys/:id", async (c) => {
+  const id = c.req.param("id");
+  const cfg = await mutateAdminConfig(c.env, (cfg) => {
+    delete cfg.virtualKeys[id];
+  });
+  return c.json({ ok: true, id, count: Object.keys(cfg.virtualKeys).length });
+});
+
+// ---------------------------------------------------------------------------
+// Combos
+// ---------------------------------------------------------------------------
+adminRouter.get("/combos", async (c) => {
+  const cfg = await getAdminConfig(c.env);
+  return c.json({ ok: true, combos: Object.values(cfg.combos || {}) });
+});
+
+adminRouter.post("/combos", async (c) => {
+  const body = (await c.req.json()) as Partial<ComboConfig>;
+  const rawId = body.id?.trim() || body.name?.trim();
+  if (!rawId) return c.json({ error: { message: "Combo ID/Name is required", type: "validation" } }, 400);
+  const id = slugifyProviderId(rawId);
+  const cfg = await mutateAdminConfig(c.env, (cfg) => {
+    const existing = cfg.combos[id];
+    cfg.combos[id] = {
+      id,
+      name: body.name?.trim() || id,
+      description: body.description?.trim() || "",
+      strategy: body.strategy || "priority",
+      targets: Array.isArray(body.targets) ? body.targets : [],
+      enabled: body.enabled !== false,
+      createdAt: existing?.createdAt || new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+    };
+    cfg._deletedDefaultCombos = cfg._deletedDefaultCombos.filter((d) => d !== id);
+  });
+  return c.json({ ok: true, combo: cfg.combos[id] });
+});
+
+adminRouter.delete("/combos/:id", async (c) => {
+  const id = c.req.param("id");
+  await deleteCombo(c.env, id);
+  const cfg = await getAdminConfig(c.env);
+  return c.json({ ok: true, id, combos: Object.values(cfg.combos) });
+});
+
+adminRouter.post("/combos/:id/models", async (c) => {
+  const id = c.req.param("id");
+  const body = (await c.req.json()) as { provider: string; model: string; weight?: number; priority?: number };
+  if (!body.provider || !body.model) {
+    return c.json({ error: { message: "provider and model are required", type: "validation" } }, 400);
+  }
+  const cfg = await mutateAdminConfig(c.env, (cfg) => {
+    if (!cfg.combos[id]) return;
+    const already = cfg.combos[id].targets.find((x) => x.provider === body.provider && x.model === body.model);
+    if (!already) {
+      cfg.combos[id].targets.push({
+        provider: body.provider,
+        model: body.model,
+        weight: body.weight,
+        priority: body.priority,
+      });
+    }
+    cfg.combos[id].updatedAt = new Date().toISOString();
+  });
+  return c.json({ ok: true, id, combo: cfg.combos[id] });
+});
+
+adminRouter.delete("/combos/:id/models", async (c) => {
+  const id = c.req.param("id");
+  const body = (await c.req.json()) as { provider: string; model: string };
+  if (!body.provider || !body.model) {
+    return c.json({ error: { message: "provider and model are required", type: "validation" } }, 400);
+  }
+  const cfg = await mutateAdminConfig(c.env, (cfg) => {
+    if (cfg.combos[id]) {
+      cfg.combos[id].targets = cfg.combos[id].targets.filter(
+        (t) => !(t.provider === body.provider && t.model === body.model)
+      );
+      cfg.combos[id].updatedAt = new Date().toISOString();
+    }
+  });
+  return c.json({ ok: true, id, combo: cfg.combos[id] });
+});
+
+adminRouter.post("/combos/test", async (c) => {
+  const body = (await c.req.json().catch(() => ({}))) as {
+    comboId?: string;
+    targets?: Array<{ provider: string; model: string }>;
+  };
+  const cfg = await getAdminConfig(c.env);
+  let targets: Array<{ provider: string; model: string }>;
+
+  if (body.targets && Array.isArray(body.targets) && body.targets.length > 0) {
+    targets = body.targets;
+  } else if (body.comboId && cfg.combos[body.comboId]) {
+    targets = cfg.combos[body.comboId].targets;
+  } else {
+    targets = [
+      { provider: "gemini", model: "gemini-3.8-flash" },
+      { provider: "groq", model: "llama-3.3-70b-versatile" },
+      { provider: "cerebras", model: "llama3.3-70b" },
+      { provider: "cloudflare-ai", model: "@cf/meta/llama-3.3-70b-instruct-fp8-fast" },
+    ];
+  }
+
+  const results: Array<Awaited<ReturnType<typeof executeDirectProviderTest>>> = [];
+  for (const target of targets) {
+    const provCfg = getProviderConfig(target.provider);
+    if (!provCfg) {
+      results.push({
+        provider: target.provider,
+        model: target.model,
+        status: 404,
+        latency_ms: 0,
+        success: false,
+        error: "Provider not found",
+        classification: "model_not_found",
+      });
+      continue;
+    }
+
+    const credential = await selectActiveCredential(c.env, target.provider);
+    const apiKey = credential.apiKey;
+    const customBaseUrl =
+      cfg.providerBaseUrls?.[target.provider] ||
+      (target.provider === "azure" ? c.env.AZURE_OPENAI_ENDPOINT : undefined) ||
+      provCfg.baseUrl;
+
+    const targetTimeoutMs =
+      target.provider === "antigravity" ||
+      target.provider === "gemini" ||
+      target.provider === "nvidia" ||
+      target.provider === "cheaperinference" ||
+      target.model.includes("3.8") ||
+      target.model.includes("r1") ||
+      target.model.includes("o1") ||
+      target.model.includes("o3")
+        ? 35000
+        : 20000;
+
+    const res = await executeDirectProviderTest(
+      c.env,
+      target.provider,
+      apiKey,
+      target.model,
+      targetTimeoutMs,
+      customBaseUrl
+    );
+    results.push(res);
+  }
+
+  return c.json({ ok: true, results });
+});
+
+// ---------------------------------------------------------------------------
+// Antigravity OAuth config
+// ---------------------------------------------------------------------------
+adminRouter.get("/antigravity/status", async (c) => {
+  const { listAntigravityAccounts } = await import("@/oauth/antigravity");
+  const [{ clientId, isConfigured }, accounts] = await Promise.all([
+    getAntigravityOAuthCredentials(c.env),
+    listAntigravityAccounts(c.env),
+  ]);
+  return c.json({
+    ok: true,
+    isConfigured,
+    hasClientId: Boolean(clientId),
+    maskedClientId: maskSecret(clientId),
+    hasTokens: accounts.length > 0,
+    accountCount: accounts.length,
+    accounts,
+  });
+});
+
+adminRouter.delete("/antigravity/accounts", async (c) => {
+  const { removeAntigravityAccounts } = await import("@/oauth/antigravity");
+  const body = (await c.req.json().catch(() => ({}))) as {
+    index?: number;
+    id?: string;
+    all?: boolean;
+  };
+  const qIndex = c.req.query("index");
+  const qId = c.req.query("id");
+  const qAll = c.req.query("all");
+
+  const index =
+    typeof body.index === "number"
+      ? body.index
+      : qIndex !== undefined && qIndex !== "" && !Number.isNaN(Number(qIndex))
+        ? Number(qIndex)
+        : undefined;
+  const id = body.id?.trim() || qId?.trim() || undefined;
+  const all = body.all === true || qAll === "1" || qAll === "true";
+
+  if (!all && index === undefined && !id) {
+    return c.json({ error: { message: "Provide id, index, or all=true", type: "validation" } }, 400);
+  }
+
+  const result = await removeAntigravityAccounts(c.env, { index, id, all });
+  if (!all && result.removed === 0) {
+    return c.json({ error: { message: "Antigravity account not found", type: "not_found" } }, 404);
+  }
+
+  return c.json({
+    ok: true,
+    removed: result.removed,
+    accountCount: result.accounts.length,
+    accounts: result.accounts,
+    message: all ? "All Antigravity accounts removed." : "Antigravity account removed.",
+  });
+});
+
+adminRouter.post("/antigravity/config", async (c) => {
+  const body = (await c.req.json()) as { clientId: string; clientSecret: string };
+  const clientId = body.clientId?.trim();
+  const clientSecret = body.clientSecret?.trim();
+  if (!clientId || !clientSecret) {
+    return c.json({ error: { message: "Client ID and Client Secret are required", type: "validation" } }, 400);
+  }
+  const cfg = await mutateAdminConfig(c.env, (cfg) => {
+    cfg.antigravityConfig = { clientId, clientSecret, updatedAt: new Date().toISOString() };
+  });
+  return c.json({
+    ok: true,
+    message: "Credentials saved to KV OMNI_KEYS.",
+    configuredAt: cfg.antigravityConfig?.updatedAt,
+  });
+});
+
+// ---------------------------------------------------------------------------
+// AUTH_TOKEN persisted in KV
+// ---------------------------------------------------------------------------
+adminRouter.get("/settings/auth-token", async (c) => {
+  const cfg = await getAdminConfig(c.env);
+  const hasCustomToken = Boolean(cfg.authToken && cfg.authToken.trim());
+  return c.json({
+    ok: true,
+    hasCustomToken,
+    preview: hasCustomToken ? maskSecret(cfg.authToken!) : null,
+  });
+});
+
+adminRouter.put("/settings/auth-token", async (c) => {
+  const body = (await c.req.json()) as { token: string };
+  const token = body.token?.trim();
+  if (!token || token.length < 4) {
+    return c.json(
+      { error: { message: "Token must be at least 4 characters long.", type: "validation" } },
+      400
+    );
+  }
+  await mutateAdminConfig(c.env, (cfg) => {
+    cfg.authToken = token;
+  });
+  return c.json({ ok: true, preview: maskSecret(token) });
+});
+
+adminRouter.delete("/settings/auth-token", async (c) => {
+  await mutateAdminConfig(c.env, (cfg) => {
+    delete cfg.authToken;
+  });
+  return c.json({ ok: true, message: "Custom KV token removed. Falling back to Worker env AUTH_TOKEN." });
+});
+
+// ---------------------------------------------------------------------------
+// Gateway runtime settings (routing strategy, output style, pipeline toggles)
+// ---------------------------------------------------------------------------
+adminRouter.get("/settings", async (c) => {
+  const cfg = await getAdminConfig(c.env);
+  const gs = cfg.gatewaySettings || {};
+  return c.json({
+    ok: true,
+    settings: {
+      defaultRoutingStrategy: gs.defaultRoutingStrategy || c.env.DEFAULT_ROUTING_STRATEGY || "priority",
+      defaultOutputStyle: gs.defaultOutputStyle || c.env.DEFAULT_OUTPUT_STYLE || "none",
+      enableModalityBridge: gs.enableModalityBridge ?? c.env.ENABLE_MODALITY_BRIDGE !== "false",
+      enableContextCompression: gs.enableContextCompression ?? c.env.ENABLE_CONTEXT_COMPRESSION !== "false",
+      enableJinaReader: gs.enableJinaReader ?? c.env.ENABLE_JINA_READER !== "false",
+      enableMcpServer: gs.enableMcpServer ?? c.env.ENABLE_MCP_SERVER === "true",
+      enableQuotaSharing: gs.enableQuotaSharing ?? c.env.ENABLE_QUOTA_SHARING === "true",
+    },
+  });
+});
+
+adminRouter.patch("/settings", async (c) => {
+  const body = (await c.req.json()) as Partial<GatewaySettings>;
+  const cfg = await mutateAdminConfig(c.env, (cfg) => {
+    cfg.gatewaySettings = {
+      ...(cfg.gatewaySettings || {}),
+      ...(body.defaultRoutingStrategy !== undefined ? { defaultRoutingStrategy: body.defaultRoutingStrategy } : {}),
+      ...(body.defaultOutputStyle !== undefined ? { defaultOutputStyle: body.defaultOutputStyle } : {}),
+      ...(typeof body.enableModalityBridge === "boolean" ? { enableModalityBridge: body.enableModalityBridge } : {}),
+      ...(typeof body.enableContextCompression === "boolean"
+        ? { enableContextCompression: body.enableContextCompression }
+        : {}),
+      ...(typeof body.enableJinaReader === "boolean" ? { enableJinaReader: body.enableJinaReader } : {}),
+      ...(typeof body.enableMcpServer === "boolean" ? { enableMcpServer: body.enableMcpServer } : {}),
+      ...(typeof body.enableQuotaSharing === "boolean" ? { enableQuotaSharing: body.enableQuotaSharing } : {}),
+    };
+  });
+  return c.json({ ok: true, settings: cfg.gatewaySettings });
+});
+
+// ---------------------------------------------------------------------------
+// Usage & Circuit Breakers
+// ---------------------------------------------------------------------------
+adminRouter.get("/usage", async (c) => {
+  const cfg = await getAdminConfig(c.env);
+  const principals = [
+    { id: "master", name: "Master Token" },
+    ...Object.values(cfg.virtualKeys || {}).map((vk) => ({ id: vk.id, name: vk.name })),
+  ];
+  const summaries = await Promise.all(
+    principals.map(async (p) => ({
+      id: p.id,
+      name: p.name,
+      keyPreview: p.id === "master" ? "master" : maskSecret(p.id),
+      ...(await getUsageSummary(c.env, p.id)),
+    }))
+  );
+  return c.json({ ok: true, summaries });
+});
+
+adminRouter.get("/usage/:keyId", async (c) => {
+  const keyId = c.req.param("keyId");
+  const usage = await getUsageSummary(c.env, keyId);
+  return c.json({ keyId, ...usage });
+});
+
+adminRouter.get("/circuits", async (c) => {
+  const cfg = await getAdminConfig(c.env);
+  const providers = Array.from(
+    new Set([...Object.keys(PROVIDER_REGISTRY), ...Object.keys(cfg.customProviders || {})])
+  );
+  const results = await Promise.all(
+    providers.map(async (p) => ({ provider: p, ...(await getCircuitStatus(c.env, p)) }))
+  );
+  return c.json({ circuits: results });
+});
+
+adminRouter.post("/circuits/:provider/reset", async (c) => {
+  const provider = normalizeProviderId(c.req.param("provider"));
+  await resetCircuit(c.env, provider);
+  return c.json({ ok: true, provider, ...(await getCircuitStatus(c.env, provider)) });
+});
+
+export default adminRouter;

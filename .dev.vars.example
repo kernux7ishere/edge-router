@@ -1,0 +1,4 @@
+# EdgeRouter — local development secret template
+# Configure AUTH_TOKEN before running `npm run dev:worker`.
+# Generate a strong token, for example: openssl rand -hex 32
+AUTH_TOKEN=

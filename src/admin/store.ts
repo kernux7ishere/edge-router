@@ -1,0 +1,799 @@
+import type { EnvBindings } from "@/types/provider";
+import { ANTIGRAVITY_PUBLIC_CONFIG } from "@/config/constants";
+import { normalizeProviderId } from "@/config/providerAliases";
+import { getStaticCatalog, listAllAvailableModels } from "@/config/modelRegistry";
+import { PROVIDER_REGISTRY } from "@/config/providers";
+
+export interface ProviderCredential {
+  apiKey: string;
+}
+
+// =============================================================================
+// EdgeRouter Admin Store (persisted in Cloudflare KV OMNI_KEYS)
+// =============================================================================
+
+export interface CustomProvider {
+  id: string;
+  name: string;
+  baseUrl: string;
+  apiKeys: string[];
+  protocol: "openai" | "anthropic";
+  models: string[];
+  freeTier: boolean;
+  costPerMillionInput: number;
+  costPerMillionOutput: number;
+  supportsStreaming: boolean;
+  supportsTools: boolean;
+  supportsVision: boolean;
+}
+
+export interface AdminSearchConfig {
+  activeProvider:
+    | "auto"
+    | "searxng"
+    | "duckduckgo"
+    | "tavily"
+    | "serper"
+    | "brave"
+    | "firecrawl"
+    | "exa"
+    | "context7"
+    | "linkup"
+    | "searchapi"
+    | "ydc";
+  searxngUrl?: string;
+  tavilyApiKey?: string;
+  serperApiKey?: string;
+  braveApiKey?: string;
+  firecrawlApiKey?: string;
+  exaApiKey?: string;
+  context7ApiKey?: string;
+  linkupApiKey?: string;
+  searchapiApiKey?: string;
+  ydcApiKey?: string;
+}
+
+export interface VirtualApiKey {
+  id: string;
+  name: string;
+  createdAt: string;
+  allowedModels: string[];
+  rpmLimit?: number;
+  dailyBudgetUsd?: number;
+  monthlyBudgetUsd?: number;
+  totalRequests: number;
+  lastUsedAt?: string;
+  enabled: boolean;
+}
+
+export interface ComboTarget {
+  provider: string;
+  model: string;
+  weight?: number;
+  priority?: number;
+}
+
+export interface ComboConfig {
+  id: string;
+  name: string;
+  description?: string;
+  strategy: "priority" | "round-robin" | "p2c" | "lowest-cost" | "random";
+  targets: ComboTarget[];
+  enabled: boolean;
+  createdAt?: string;
+  updatedAt?: string;
+}
+
+export interface AntigravityOAuthConfig {
+  clientId: string;
+  clientSecret: string;
+  updatedAt?: string;
+}
+
+export interface GatewaySettings {
+  defaultRoutingStrategy?: string;
+  defaultOutputStyle?: string;
+  enableModalityBridge?: boolean;
+  enableContextCompression?: boolean;
+  enableJinaReader?: boolean;
+  enableMcpServer?: boolean;
+  enableQuotaSharing?: boolean;
+}
+
+export interface AdminConfig {
+  version: number;
+  /** Monotonic counter incremented on every save — used for optimistic-concurrency retry. */
+  _seq: number;
+  /** IDs of built-in default combos deliberately deleted by the admin — prevents resurrection on merge. */
+  _deletedDefaultCombos: string[];
+  providerStates: Record<string, { enabled: boolean }>;
+  customProviders: Record<string, CustomProvider>;
+  modelStates: Record<string, { enabled: boolean }>;
+  customModels: Record<string, string[]>;
+  removedModels: Record<string, string[]>;
+  searchConfig: AdminSearchConfig;
+  virtualKeys: Record<string, VirtualApiKey>;
+  combos: Record<string, ComboConfig>;
+  antigravityConfig?: AntigravityOAuthConfig;
+  providerBaseUrls?: Record<string, string>;
+  gatewaySettings?: GatewaySettings;
+  /**
+   * AUTH_TOKEN persisted in KV by the admin via the dashboard.
+   * When present, overrides wrangler.toml / env.AUTH_TOKEN and survives redeploys.
+   */
+  authToken?: string;
+}
+
+// ---------------------------------------------------------------------------
+// Built-in default combos
+// ---------------------------------------------------------------------------
+
+const STATIC_COMBO_DEFINITIONS: Record<string, ComboConfig> = {
+  "omni-code": {
+    id: "omni-code",
+    name: "Omni Code Specialist",
+    description: "Smart routing for coding and software engineering tasks",
+    strategy: "priority",
+    targets: [
+      { provider: "gemini", model: "gemini-3.8-flash", priority: 1 },
+      { provider: "groq", model: "qwen-2.5-coder-32b", priority: 2 },
+      { provider: "cloudflare-ai", model: "@cf/qwen/qwen2.5-coder-32b-instruct", priority: 3 },
+    ],
+    enabled: true,
+  },
+  "omni-fast": {
+    id: "omni-fast",
+    name: "Omni Ultra Fast",
+    description: "Minimum latency routing with fast lightweight models",
+    strategy: "priority",
+    targets: [
+      { provider: "groq", model: "llama-3.1-8b-instant", priority: 1 },
+      { provider: "cloudflare-ai", model: "@cf/meta/llama-3.1-8b-instruct", priority: 2 },
+      { provider: "gemini", model: "gemini-3.8-flash", priority: 3 },
+    ],
+    enabled: true,
+  },
+};
+
+const PROVIDER_PRIORITY_FREE = [
+  "antigravity",
+  "gemini",
+  "cloudflare-ai",
+  "groq",
+  "cerebras",
+  "sambanova",
+  "openrouter",
+  "pollinations",
+];
+
+const PROVIDER_PRIORITY_TOOLS = [
+  "gemini",
+  "antigravity",
+  "openai",
+  "alibaba",
+  "groq",
+  "cerebras",
+  "cloudflare-ai",
+  "openrouter",
+];
+
+export function buildDefaultCombos(adminCfg?: Partial<AdminConfig>): Record<string, ComboConfig> {
+  const allModels = listAllAvailableModels(adminCfg as AdminConfig | undefined);
+
+  const sortedFree = allModels
+    .filter((m) => m.pricing?.free_tier === true)
+    .sort((a, b) => {
+      const pa = PROVIDER_PRIORITY_FREE.indexOf(a.providerId);
+      const pb = PROVIDER_PRIORITY_FREE.indexOf(b.providerId);
+      return (pa === -1 ? 999 : pa) - (pb === -1 ? 999 : pb);
+    });
+
+  const freeModels: typeof allModels = [];
+  const freeCounts: Record<string, number> = {};
+  for (const m of sortedFree) {
+    const count = freeCounts[m.providerId] || 0;
+    if (count < 2) {
+      freeModels.push(m);
+      freeCounts[m.providerId] = count + 1;
+      if (freeModels.length >= 6) break;
+    }
+  }
+
+  const freeTargets: ComboTarget[] =
+    freeModels.length > 0
+      ? freeModels.map((m, i) => ({ provider: m.providerId, model: m.modelId, priority: i + 1 }))
+      : [
+          { provider: "gemini", model: "gemini-3.8-flash", priority: 1 },
+          { provider: "cloudflare-ai", model: "@cf/meta/llama-3.3-70b-instruct-fp8-fast", priority: 2 },
+          { provider: "groq", model: "llama-3.3-70b-versatile", priority: 3 },
+        ];
+
+  const sortedTools = allModels
+    .filter(
+      (m) =>
+        m.capabilities?.tools === true &&
+        (m.pricing?.free_tier === true || (m.pricing?.input_per_million ?? 999) <= 1.0),
+    )
+    .sort((a, b) => {
+      const pa = PROVIDER_PRIORITY_TOOLS.indexOf(a.providerId);
+      const pb = PROVIDER_PRIORITY_TOOLS.indexOf(b.providerId);
+      return (pa === -1 ? 999 : pa) - (pb === -1 ? 999 : pb);
+    });
+
+  const toolsModels: typeof allModels = [];
+  const toolsCounts: Record<string, number> = {};
+  for (const m of sortedTools) {
+    const count = toolsCounts[m.providerId] || 0;
+    if (count < 2) {
+      toolsModels.push(m);
+      toolsCounts[m.providerId] = count + 1;
+      if (toolsModels.length >= 6) break;
+    }
+  }
+
+  const toolsTargets: ComboTarget[] =
+    toolsModels.length > 0
+      ? toolsModels.map((m, i) => ({ provider: m.providerId, model: m.modelId, priority: i + 1 }))
+      : [
+          { provider: "gemini", model: "gemini-2.5-flash", priority: 1 },
+          { provider: "groq", model: "llama-3.3-70b-versatile", priority: 2 },
+        ];
+
+  return {
+    "omni-free": {
+      id: "omni-free",
+      name: "Omni Free Tier",
+      description: "Automatic cascade of high-quality free-tier models",
+      strategy: "priority",
+      targets: freeTargets,
+      enabled: true,
+    },
+    "omni-best-tools": {
+      id: "omni-best-tools",
+      name: "Omni Best Tools",
+      description: "Low-cost models with native tool calling support",
+      strategy: "priority",
+      targets: toolsTargets,
+      enabled: true,
+    },
+    ...STATIC_COMBO_DEFINITIONS,
+  };
+}
+
+const DEFAULT_COMBOS: Record<string, ComboConfig> = buildDefaultCombos();
+export { DEFAULT_COMBOS };
+
+const DEFAULT_ADMIN_CONFIG: AdminConfig = {
+  version: 3,
+  _seq: 0,
+  _deletedDefaultCombos: [],
+  providerStates: {},
+  customProviders: {},
+  modelStates: {},
+  customModels: {},
+  removedModels: {},
+  searchConfig: {
+    activeProvider: "auto",
+    searxngUrl: "",
+    tavilyApiKey: "",
+    serperApiKey: "",
+    braveApiKey: "",
+  },
+  virtualKeys: {},
+  combos: {},
+  providerBaseUrls: {},
+  gatewaySettings: {},
+};
+
+const KV_ADMIN_KEY = "admin:config";
+const KV_CUSTOM_KEYS_PREFIX = "keys_";
+
+const CACHE_TTL_MS = 5_000;
+let cache: { data: AdminConfig; ts: number } | null = null;
+
+function cloneConfig(cfg: AdminConfig): AdminConfig {
+  return JSON.parse(JSON.stringify(cfg));
+}
+
+export function invalidateCache(): void {
+  cache = null;
+}
+
+function mergeCombos(p: Partial<AdminConfig>): Record<string, ComboConfig> {
+  const deleted = new Set<string>(p._deletedDefaultCombos ?? []);
+  const dynamicDefaults = buildDefaultCombos(p);
+  const base: Record<string, ComboConfig> = {};
+  for (const [id, cfg] of Object.entries(dynamicDefaults)) {
+    if (!deleted.has(id)) base[id] = cfg;
+  }
+  return { ...base, ...(p.combos ?? {}) };
+}
+
+/**
+ * Idempotent AdminConfig migration to v3.
+ * ARCHITECTURAL CONTRACT:
+ * Called inside getAdminConfig(), which is called inside mutateAdminConfig().
+ * NEVER call mutateAdminConfig(), getAdminConfig(), or any helper that calls them here.
+ * Persist directly via kv.put() to avoid infinite recursion.
+ */
+export async function migrateAdminConfigToV2(
+  env: EnvBindings | undefined,
+  cfg: AdminConfig
+): Promise<boolean> {
+  if (cfg.version && cfg.version >= 3) {
+    return false;
+  }
+
+  cfg.customProviders = cfg.customProviders || {};
+  cfg.customModels = cfg.customModels || {};
+  cfg.removedModels = cfg.removedModels || {};
+  cfg.providerStates = cfg.providerStates || {};
+  cfg.combos = cfg.combos || {};
+  cfg.virtualKeys = cfg.virtualKeys || {};
+  cfg.providerBaseUrls = cfg.providerBaseUrls || {};
+  cfg.modelStates = cfg.modelStates || {};
+
+  const kv = env?.OMNI_KEYS;
+
+  // 1. Consolidate duplicate custom providers into canonical IDs
+  const customProviderEntries = Object.entries(cfg.customProviders);
+  for (const [dupId, dupProv] of customProviderEntries) {
+    const canonicalId = normalizeProviderId(dupId);
+    if (canonicalId !== dupId) {
+      let realKeys: string[] = [];
+
+      if (kv) {
+        const rawCreds = await kv.get("credentials_" + dupId);
+        if (rawCreds) {
+          try {
+            const parsed = JSON.parse(rawCreds);
+            if (Array.isArray(parsed)) {
+              for (const item of parsed) {
+                if (item?.apiKey && typeof item.apiKey === "string" && !item.apiKey.includes("***")) {
+                  realKeys.push(item.apiKey.trim());
+                }
+              }
+            }
+          } catch {}
+        }
+        const legacyKeys = await kv.get(KV_CUSTOM_KEYS_PREFIX + dupId);
+        if (legacyKeys) {
+          for (const k of legacyKeys.split(",")) {
+            const trimmed = k.trim();
+            if (trimmed && !trimmed.includes("***")) {
+              realKeys.push(trimmed);
+            }
+          }
+        }
+      }
+
+      for (const k of dupProv.apiKeys || []) {
+        const trimmed = (k || "").trim();
+        if (trimmed && !trimmed.includes("***")) {
+          realKeys.push(trimmed);
+        }
+      }
+
+      realKeys = Array.from(new Set(realKeys));
+
+      if (realKeys.length > 0) {
+        if (kv) {
+          const existingRaw = await kv.get("credentials_" + canonicalId);
+          let existingCreds: ProviderCredential[] = [];
+          if (existingRaw) {
+            try {
+              const parsed = JSON.parse(existingRaw);
+              if (Array.isArray(parsed)) existingCreds = parsed;
+            } catch {}
+          }
+          const mergedCreds = Array.from(
+            new Map(
+              [...existingCreds, ...realKeys.map((k) => ({ apiKey: k }))]
+                .filter((item) => item && item.apiKey && !item.apiKey.includes("***"))
+                .map((item) => [item.apiKey, item])
+            ).values()
+          );
+          await Promise.all([
+            kv.put("credentials_" + canonicalId, JSON.stringify(mergedCreds)),
+            kv.put(KV_CUSTOM_KEYS_PREFIX + canonicalId, mergedCreds.map((c) => c.apiKey).join(",")),
+          ]);
+        } else {
+          inMemoryCredentials[canonicalId] = Array.from(
+            new Map(
+              [...(inMemoryCredentials[canonicalId] || []), ...realKeys.map((k) => ({ apiKey: k }))]
+                .filter((item) => item && item.apiKey && !item.apiKey.includes("***"))
+                .map((item) => [item.apiKey, item])
+            ).values()
+          );
+        }
+        if (cfg.customProviders[canonicalId]) {
+          const cur = cfg.customProviders[canonicalId].apiKeys || [];
+          cfg.customProviders[canonicalId].apiKeys = Array.from(new Set([...cur, ...realKeys]));
+        }
+      }
+
+      const dupModels = dupProv.models || [];
+      const dupCustomModels = cfg.customModels[dupId] || [];
+      const combinedModels = Array.from(new Set([...dupModels, ...dupCustomModels]));
+      if (combinedModels.length > 0) {
+        cfg.customModels[canonicalId] = Array.from(
+          new Set([...(cfg.customModels[canonicalId] || []), ...combinedModels])
+        );
+      }
+
+      if (cfg.providerStates[dupId]) {
+        if (!cfg.providerStates[canonicalId]) {
+          cfg.providerStates[canonicalId] = cfg.providerStates[dupId];
+        }
+        delete cfg.providerStates[dupId];
+      }
+
+      if (kv) {
+        try {
+          await Promise.all([
+            kv.delete("credentials_" + dupId),
+            kv.delete(KV_CUSTOM_KEYS_PREFIX + dupId),
+          ]);
+        } catch {}
+      }
+
+      delete cfg.customProviders[dupId];
+      delete cfg.customModels[dupId];
+      delete cfg.removedModels[dupId];
+    }
+  }
+
+  // 2. Clean redundant static models from customModels
+  for (const [pId, models] of Object.entries(cfg.customModels || {})) {
+    const canonicalId = normalizeProviderId(pId);
+    if (canonicalId !== pId) {
+      cfg.customModels[canonicalId] = Array.from(
+        new Set([...(cfg.customModels[canonicalId] || []), ...models])
+      );
+      delete cfg.customModels[pId];
+    }
+
+    const targetId = canonicalId;
+    const currentModels = cfg.customModels[targetId] || [];
+    const staticModels = new Set([
+      ...(getStaticCatalog(targetId) || []),
+      ...(PROVIDER_REGISTRY[targetId]?.models || []),
+    ]);
+
+    const cleaned = currentModels.filter((m) => !staticModels.has(m));
+    const uniqueCleaned = Array.from(new Set(cleaned));
+
+    if (uniqueCleaned.length === 0) {
+      delete cfg.customModels[targetId];
+    } else if (uniqueCleaned.length !== currentModels.length) {
+      cfg.customModels[targetId] = uniqueCleaned;
+    }
+  }
+
+  // 3. Normalize combo targets to canonical provider IDs
+  for (const combo of Object.values(cfg.combos || {})) {
+    if (combo.targets && Array.isArray(combo.targets)) {
+      for (const target of combo.targets) {
+        const norm = normalizeProviderId(target.provider);
+        if (norm !== target.provider) {
+          target.provider = norm;
+        }
+      }
+    }
+  }
+
+  // 4. Normalize modelStates and removedModels keys
+  for (const key of Object.keys(cfg.modelStates || {})) {
+    const slashIdx = key.indexOf("/");
+    if (slashIdx === -1) continue;
+    const prefix = key.slice(0, slashIdx);
+    const normalized = normalizeProviderId(prefix);
+    if (normalized !== prefix) {
+      const canonicalKey = normalized + key.slice(slashIdx);
+      if (!cfg.modelStates[canonicalKey]) {
+        cfg.modelStates[canonicalKey] = cfg.modelStates[key];
+      }
+      delete cfg.modelStates[key];
+    }
+  }
+
+  for (const dupId of Object.keys(cfg.removedModels || {})) {
+    const normalized = normalizeProviderId(dupId);
+    if (normalized !== dupId) {
+      const existingRemoved = cfg.removedModels[normalized] || [];
+      cfg.removedModels[normalized] = Array.from(
+        new Set([...existingRemoved, ...(cfg.removedModels[dupId] || [])])
+      );
+      delete cfg.removedModels[dupId];
+    }
+  }
+
+  cfg.version = 3;
+  return true;
+}
+
+export async function getAdminConfig(env: EnvBindings): Promise<AdminConfig> {
+  const now = Date.now();
+  if (cache && now - cache.ts < CACHE_TTL_MS) return cloneConfig(cache.data);
+
+  const kv = env.OMNI_KEYS;
+  if (!kv) {
+    const def = cloneConfig(DEFAULT_ADMIN_CONFIG);
+    cache = { data: def, ts: now };
+    return cloneConfig(def);
+  }
+
+  try {
+    const raw = await kv.get(KV_ADMIN_KEY);
+    if (raw) {
+      const p = JSON.parse(raw) as Partial<AdminConfig>;
+      const merged: AdminConfig = {
+        ...DEFAULT_ADMIN_CONFIG,
+        ...p,
+        _seq: p._seq ?? 0,
+        _deletedDefaultCombos: p._deletedDefaultCombos ?? [],
+        searchConfig: { ...DEFAULT_ADMIN_CONFIG.searchConfig, ...(p.searchConfig ?? {}) },
+        virtualKeys: { ...(p.virtualKeys ?? {}) },
+        providerStates: { ...(p.providerStates ?? {}) },
+        customProviders: { ...(p.customProviders ?? {}) },
+        modelStates: { ...(p.modelStates ?? {}) },
+        customModels: { ...(p.customModels ?? {}) },
+        removedModels: { ...(p.removedModels ?? {}) },
+        combos: mergeCombos(p),
+        antigravityConfig: p.antigravityConfig,
+        providerBaseUrls: { ...(p.providerBaseUrls ?? {}) },
+        gatewaySettings: { ...(p.gatewaySettings ?? {}) },
+      };
+
+      if (!p.version || p.version < 3) {
+        try {
+          const migrated = await migrateAdminConfigToV2(env, merged);
+          if (migrated && kv) {
+            await kv.put(KV_ADMIN_KEY, JSON.stringify(merged));
+          }
+        } catch (mErr) {
+          console.error("[EdgeRouter Store] Error during migrateAdminConfigToV2:", mErr);
+        }
+      }
+
+      cache = { data: merged, ts: now };
+      return cloneConfig(merged);
+    }
+  } catch {
+    // corrupted JSON — fall through to default
+  }
+
+  const def = cloneConfig(DEFAULT_ADMIN_CONFIG);
+  cache = { data: def, ts: now };
+  return cloneConfig(def);
+}
+
+export async function saveAdminConfig(env: EnvBindings, cfg: AdminConfig): Promise<void> {
+  const kv = env.OMNI_KEYS;
+  if (kv) await kv.put(KV_ADMIN_KEY, JSON.stringify(cfg));
+  cache = { data: cloneConfig(cfg), ts: Date.now() };
+}
+
+export async function mutateAdminConfig(
+  env: EnvBindings,
+  mutator: (cfg: AdminConfig) => void,
+  maxRetries = 3
+): Promise<AdminConfig> {
+  for (let attempt = 0; attempt <= maxRetries; attempt++) {
+    invalidateCache();
+    const cfg = await getAdminConfig(env);
+    const seqBefore = cfg._seq;
+    cfg._seq = seqBefore + 1;
+    mutator(cfg);
+
+    if (env.OMNI_KEYS && attempt < maxRetries) {
+      const check = await env.OMNI_KEYS.get(KV_ADMIN_KEY);
+      if (check) {
+        try {
+          const onDisk = (JSON.parse(check) as Partial<AdminConfig>)._seq ?? 0;
+          if (onDisk !== seqBefore) continue;
+        } catch {}
+      }
+    }
+
+    await saveAdminConfig(env, cfg);
+    return cfg;
+  }
+  invalidateCache();
+  const cfg = await getAdminConfig(env);
+  cfg._seq = (cfg._seq ?? 0) + 1;
+  mutator(cfg);
+  await saveAdminConfig(env, cfg);
+  return cfg;
+}
+
+export async function deleteCombo(env: EnvBindings, comboId: string): Promise<void> {
+  await mutateAdminConfig(env, (cfg) => {
+    if (DEFAULT_COMBOS[comboId] !== undefined && !cfg._deletedDefaultCombos.includes(comboId)) {
+      cfg._deletedDefaultCombos.push(comboId);
+    }
+    delete cfg.combos[comboId];
+  });
+}
+
+export async function getAntigravityOAuthCredentials(
+  env: EnvBindings
+): Promise<{ clientId: string; clientSecret: string; isConfigured: boolean }> {
+  const cfg = await getAdminConfig(env);
+  const fromKv = cfg.antigravityConfig;
+
+  const clientId =
+    fromKv?.clientId?.trim() ||
+    (typeof env.ANTIGRAVITY_CLIENT_ID === "string" ? env.ANTIGRAVITY_CLIENT_ID.trim() : "") ||
+    ANTIGRAVITY_PUBLIC_CONFIG.clientId;
+
+  const clientSecret =
+    fromKv?.clientSecret?.trim() ||
+    (typeof env.ANTIGRAVITY_CLIENT_SECRET === "string" ? env.ANTIGRAVITY_CLIENT_SECRET.trim() : "") ||
+    ANTIGRAVITY_PUBLIC_CONFIG.clientSecret;
+
+  const isConfigured = Boolean(clientId && clientSecret);
+  return { clientId, clientSecret, isConfigured };
+}
+
+export function slugifyProviderId(name: string): string {
+  return (
+    name
+      .toLowerCase()
+      .trim()
+      .replace(/[^a-z0-9]+/g, "-")
+      .replace(/^-+|-+$/g, "")
+      .slice(0, 32) || "provider"
+  );
+}
+
+const inMemoryCredentials: Record<string, ProviderCredential[]> = {};
+
+export async function getStoredProviderCredentials(env: EnvBindings, providerId: string): Promise<ProviderCredential[]> {
+  providerId = normalizeProviderId(providerId);
+  const kv = env.OMNI_KEYS;
+  if (!kv) return inMemoryCredentials[providerId] || [];
+  const raw = await kv.get("credentials_" + providerId);
+  if (raw) {
+    try {
+      const parsed = JSON.parse(raw) as ProviderCredential[];
+      if (Array.isArray(parsed)) {
+        return parsed
+          .filter((item) => item && typeof item.apiKey === "string" && item.apiKey.trim())
+          .map((item) => ({ apiKey: item.apiKey.trim() }));
+      }
+    } catch {}
+  }
+  const legacy = await kv.get(KV_CUSTOM_KEYS_PREFIX + providerId);
+  return (legacy || "")
+    .split(",")
+    .map((apiKey) => apiKey.trim())
+    .filter(Boolean)
+    .map((apiKey) => ({ apiKey }));
+}
+
+export async function setStoredProviderCredentials(
+  env: EnvBindings,
+  providerId: string,
+  credentials: ProviderCredential[]
+): Promise<void> {
+  providerId = normalizeProviderId(providerId);
+  const kv = env.OMNI_KEYS;
+  const clean = credentials
+    .map((item) => ({ apiKey: item.apiKey.trim() }))
+    .filter((item) => item.apiKey);
+  const unique = Array.from(new Map(clean.map((item) => [item.apiKey, item])).values());
+  if (!kv) {
+    inMemoryCredentials[providerId] = unique;
+  } else if (unique.length === 0) {
+    inMemoryCredentials[providerId] = [];
+    await Promise.all([kv.delete("credentials_" + providerId), kv.delete(KV_CUSTOM_KEYS_PREFIX + providerId)]);
+  } else {
+    inMemoryCredentials[providerId] = unique;
+    await Promise.all([
+      kv.put("credentials_" + providerId, JSON.stringify(unique)),
+      kv.put(KV_CUSTOM_KEYS_PREFIX + providerId, Array.from(new Set(unique.map((item) => item.apiKey))).join(",")),
+    ]);
+  }
+  const isCustomProvider = Boolean(cache?.data?.customProviders?.[providerId]);
+  if (isCustomProvider) {
+    await mutateAdminConfig(env, (cfg) => {
+      if (cfg.customProviders[providerId]) cfg.customProviders[providerId].apiKeys = unique.map((item) => item.apiKey);
+    });
+  } else {
+    invalidateCache();
+  }
+}
+
+export async function getCustomProviderKeys(env: EnvBindings, providerId: string): Promise<string[]> {
+  return (await getStoredProviderCredentials(env, providerId)).map((item) => item.apiKey);
+}
+
+export async function setCustomProviderKeys(env: EnvBindings, providerId: string, keys: string[]): Promise<void> {
+  await setStoredProviderCredentials(env, providerId, keys.map((apiKey) => ({ apiKey })));
+}
+
+export async function appendProviderCredentials(
+  env: EnvBindings,
+  providerId: string,
+  newCredentials: ProviderCredential[]
+): Promise<ProviderCredential[]> {
+  providerId = normalizeProviderId(providerId);
+  const ownCredentials: ProviderCredential[] = [];
+  const rerouted: Record<string, ProviderCredential[]> = {};
+
+  for (const item of newCredentials) {
+    let key = (item.apiKey || "").trim();
+    if (!key) continue;
+    if (/^Q\.Ab8/i.test(key)) {
+      key = "A" + key;
+    }
+    if (providerId === "gemini" && key.startsWith("gsk_")) {
+      (rerouted["groq"] ||= []).push({ apiKey: key });
+      continue;
+    }
+    if (providerId === "groq" && (/^AQ\./i.test(key) || key.startsWith("AIza"))) {
+      (rerouted["gemini"] ||= []).push({ apiKey: key });
+      continue;
+    }
+    ownCredentials.push({ apiKey: key });
+  }
+
+  for (const [targetProvider, creds] of Object.entries(rerouted)) {
+    await appendProviderCredentials(env, targetProvider, creds);
+  }
+
+  const existing = await getStoredProviderCredentials(env, providerId);
+  if (ownCredentials.length === 0) {
+    return existing;
+  }
+  const merged = Array.from(
+    new Map(
+      [...existing, ...ownCredentials]
+        .map((item) => ({ apiKey: item.apiKey.trim() }))
+        .filter((item) => item.apiKey)
+        .map((item) => [item.apiKey, item])
+    ).values()
+  );
+  await setStoredProviderCredentials(env, providerId, merged);
+  return merged;
+}
+
+export async function appendProviderKeys(env: EnvBindings, providerId: string, newKeys: string[]): Promise<string[]> {
+  return (await appendProviderCredentials(env, providerId, newKeys.map((apiKey) => ({ apiKey })))).map((item) => item.apiKey);
+}
+
+export async function removeProviderKeys(env: EnvBindings, providerId: string, keysToRemove: string[]): Promise<string[]> {
+  providerId = normalizeProviderId(providerId);
+  const removeSet = new Set(keysToRemove.map((key) => key.trim()));
+  const remaining = (await getStoredProviderCredentials(env, providerId)).filter((item) => !removeSet.has(item.apiKey));
+  await setStoredProviderCredentials(env, providerId, remaining);
+  return remaining.map((item) => item.apiKey);
+}
+
+export async function removeProviderKeyByIndex(env: EnvBindings, providerId: string, index: number): Promise<string[]> {
+  providerId = normalizeProviderId(providerId);
+  const existing = await getStoredProviderCredentials(env, providerId);
+  const remaining = existing.filter((_, idx) => idx !== index);
+  await setStoredProviderCredentials(env, providerId, remaining);
+  return remaining.map((item) => item.apiKey);
+}
+
+export async function setProviderBaseUrl(
+  env: EnvBindings,
+  providerId: string,
+  baseUrl?: string
+): Promise<AdminConfig> {
+  return mutateAdminConfig(env, (cfg) => {
+    if (!cfg.providerBaseUrls) cfg.providerBaseUrls = {};
+    const trimmed = (baseUrl || "").trim();
+    if (trimmed) {
+      cfg.providerBaseUrls[providerId] = trimmed;
+    } else {
+      delete cfg.providerBaseUrls[providerId];
+    }
+    if (cfg.customProviders[providerId] && trimmed) {
+      cfg.customProviders[providerId].baseUrl = trimmed;
+    }
+  });
+}

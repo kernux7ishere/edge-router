@@ -1,0 +1,45 @@
+name = "edge-router"
+main = "src/index.ts"
+compatibility_date = "2025-02-24"
+compatibility_flags = ["nodejs_compat"]
+
+# Preserve variables and secrets configured in the Cloudflare Dashboard across deploys.
+keep_vars = true
+
+[assets]
+directory = "./dist/client"
+binding = "ASSETS"
+not_found_handling = "single-page-application"
+run_worker_first = ["/v1/*", "/api/*", "/health"]
+
+[ai]
+binding = "AI"
+
+[vars]
+# AUTH_TOKEN defines the admin dashboard and Admin API password.
+# Do not set a default password here: configure via `npx wrangler secret put AUTH_TOKEN`,
+# Cloudflare Dashboard (Settings -> Variables and Secrets), `.dev.vars` (local), or Admin KV.
+# Without AUTH_TOKEN configured, all protected routes fail closed (HTTP 401).
+SEARXNG_URL = ""
+DEFAULT_ROUTING_STRATEGY = "priority"
+DEFAULT_OUTPUT_STYLE = "none"
+ENABLE_MODALITY_BRIDGE = "true"
+ENABLE_CONTEXT_COMPRESSION = "true"
+ENABLE_JINA_READER = "true"
+ENABLE_MCP_SERVER = "false"
+ENABLE_QUOTA_SHARING = "false"
+MAX_RETRIES = "3"
+RETRY_DELAY_MS = "1000"
+CASCADE_TIMEOUT_MS = "45000"
+CACHE_TTL_SECONDS = "3600"
+QUOTA_MAX_REQUESTS = "1000"
+QUOTA_WINDOW_SECONDS = "60"
+
+[observability]
+enabled = true
+
+[[kv_namespaces]]
+binding = "OMNI_KEYS"
+
+[[kv_namespaces]]
+binding = "OMNI_CACHE"
