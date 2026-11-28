@@ -396,20 +396,75 @@ adminRouter.post("/providers/:id/validate", async (c) => {
       : "api-key";
   const protocol = (prov as any)?.protocol;
 
-  const discovery = await discoverModels(id, {
-    apiKey,
-    baseUrl,
-    authType,
-    headerName,
-    protocol,
-    env: c.env,
-  });
-
-  if (discovery.source === "upstream") {
-    return c.json({ ok: true, valid: true, modelsCount: discovery.models.length });
+  // OpenRouter /models is public; validate against /api/v1/key instead.
+  if (id === "openrouter") {
+    try {
+      const res = await fetch("https://openrouter.ai/api/v1/key", {
+        headers: { Authorization: `Bearer ${apiKey}`, Accept: "application/json" },
+        signal: AbortSignal.timeout(8000),
+      });
+      return c.json({
+        ok: true,
+        valid: res.ok,
+        error: res.ok ? null : `OpenRouter rejected key (HTTP ${res.status})`,
+      });
+    } catch (err: unknown) {
+      return c.json({
+        ok: true,
+        valid: false,
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
   }
-  if (discovery.error && /\b(401|403)\b/.test(discovery.error)) {
-    return c.json({ ok: true, valid: false, error: discovery.error });
+
+  // AWS Bedrock native endpoint uses /model/<id>/converse (not /chat/completions or /models).
+  if (id === "bedrock" && (!baseUrl || baseUrl.includes("amazonaws.com"))) {
+    const cleanBase = (baseUrl || "https://bedrock-runtime.us-east-1.amazonaws.com").replace(/\/+$/, "");
+    const modelId = body.model?.trim() || prov?.models?.[0] || "anthropic.claude-3-5-sonnet-20241022-v2:0";
+    try {
+      const res = await fetch(`${cleanBase}/model/${encodeURIComponent(modelId)}/converse`, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${apiKey}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          messages: [{ role: "user", content: [{ text: "hi" }] }],
+          inferenceConfig: { maxTokens: 1 },
+        }),
+        signal: AbortSignal.timeout(10000),
+      });
+      return c.json({
+        ok: true,
+        valid: res.ok,
+        error: res.ok ? null : `Bedrock rejected credentials (HTTP ${res.status})`,
+      });
+    } catch (err: unknown) {
+      return c.json({
+        ok: true,
+        valid: false,
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
+  }
+
+  // Pollinations /models is public; validate via direct inference when a key is supplied.
+  if (id !== "pollinations") {
+    const discovery = await discoverModels(id, {
+      apiKey,
+      baseUrl,
+      authType,
+      headerName,
+      protocol,
+      env: c.env,
+    });
+
+    if (discovery.source === "upstream") {
+      return c.json({ ok: true, valid: true, modelsCount: discovery.models.length });
+    }
+    if (discovery.error && /\b(400|401|403)\b/.test(discovery.error)) {
+      return c.json({ ok: true, valid: false, error: discovery.error });
+    }
   }
 
   const fallbackModel =
@@ -419,11 +474,11 @@ adminRouter.post("/providers/:id/validate", async (c) => {
     cfg.customModels?.[id]?.[0] ||
     "gpt-4o-mini";
   const testRes = await executeDirectProviderTest(c.env, id, apiKey, fallbackModel, 12000, baseUrl);
-  const valid = testRes.success || (testRes.status !== 401 && testRes.status !== 403 && testRes.status !== 0);
+  const valid = testRes.success;
   return c.json({
     ok: true,
     valid,
-    error: valid ? null : testRes.error || `Validation failed (${testRes.status})`,
+    error: valid ? null : testRes.error || `Validation failed (HTTP ${testRes.status})`,
   });
 });
 

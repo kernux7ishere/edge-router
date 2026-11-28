@@ -40,6 +40,12 @@ export default function ProviderDetailPage({
   // API Keys modals
   const [addKeyModalOpen, setAddKeyModalOpen] = useState(false);
   const [editingConnection, setEditingConnection] = useState<EditableConnection | null>(null);
+  const [deleteConnectionTarget, setDeleteConnectionTarget] = useState<
+    | { kind: "key"; index: number; name: string }
+    | { kind: "agy"; id: string; name: string }
+    | null
+  >(null);
+  const [deletingConnection, setDeletingConnection] = useState(false);
 
   // Antigravity OAuth state
   const [oauthModalOpen, setOauthModalOpen] = useState(false);
@@ -196,42 +202,29 @@ export default function ProviderDetailPage({
     }
   };
 
-  const handleRemoveKeyIndex = async (index: number) => {
-    if (!provider) return;
+  const handleConfirmDeleteConnection = async () => {
+    if (!deleteConnectionTarget || !provider) return;
+    setDeletingConnection(true);
     try {
-      await apiFetch(`/api/admin/providers/${encodeURIComponent(provider.id)}/keys`, {
-        method: "DELETE",
-        body: JSON.stringify({ index }),
-      });
-      notify("success", "Key removed");
+      if (deleteConnectionTarget.kind === "agy") {
+        await apiFetch(
+          `/api/admin/antigravity/accounts?id=${encodeURIComponent(deleteConnectionTarget.id)}`,
+          { method: "DELETE" }
+        );
+        notify("success", "Account removed");
+      } else {
+        await apiFetch(`/api/admin/providers/${encodeURIComponent(provider.id)}/keys`, {
+          method: "DELETE",
+          body: JSON.stringify({ index: deleteConnectionTarget.index }),
+        });
+        notify("success", "Key removed");
+      }
+      setDeleteConnectionTarget(null);
       await loadAll();
     } catch (err: any) {
-      notify("error", err.message || "Failed to remove key");
-    }
-  };
-
-  const handleClearAllKeys = async () => {
-    if (!provider) return;
-    try {
-      await apiFetch(`/api/admin/providers/${encodeURIComponent(provider.id)}/keys`, {
-        method: "DELETE",
-        body: JSON.stringify({}),
-      });
-      notify("success", "All keys cleared");
-      await loadAll();
-    } catch (err: any) {
-      notify("error", err.message || "Failed to clear keys");
-    }
-  };
-
-  const handleRemoveAgyAccount = async (id?: string, all = false) => {
-    try {
-      const query = all ? "?all=true" : `?id=${encodeURIComponent(id || "")}`;
-      await apiFetch(`/api/admin/antigravity/accounts${query}`, { method: "DELETE" });
-      notify("success", all ? "All Antigravity accounts removed" : "Account removed");
-      await loadAll();
-    } catch (err: any) {
-      notify("error", err.message || "Failed to remove account");
+      notify("error", err.message || "Failed to remove connection");
+    } finally {
+      setDeletingConnection(false);
     }
   };
 
@@ -549,36 +542,16 @@ export default function ProviderDetailPage({
                 {t("providers.oauthConfig")}
               </Button>
               {sortedAgyAccounts.length > 0 && (
-                <Button
-                  size="sm"
-                  variant="ghost"
-                  className="text-red-500"
-                  onClick={() => handleRemoveAgyAccount(undefined, true)}
-                >
-                  {t("providers.removeAllAccounts")}
+                <Button size="sm" icon="add" onClick={() => setOauthModalOpen(true)}>
+                  {t("common.add")}
                 </Button>
               )}
-              <Button size="sm" icon="add" onClick={() => setOauthModalOpen(true)}>
-                {t("common.add")}
-              </Button>
             </div>
-          ) : (
-            <div className="flex flex-wrap items-center gap-2">
-              {sortedCredentials.length > 0 && (
-                <Button
-                  size="sm"
-                  variant="ghost"
-                  className="text-red-500"
-                  onClick={handleClearAllKeys}
-                >
-                  {t("providers.clearAllKeys")}
-                </Button>
-              )}
-              <Button size="sm" icon="add" onClick={() => setAddKeyModalOpen(true)}>
-                {t("common.add")}
-              </Button>
-            </div>
-          )
+          ) : (isKeyless || sortedCredentials.length > 0) ? (
+            <Button size="sm" icon="add" onClick={() => setAddKeyModalOpen(true)}>
+              {t("common.add")}
+            </Button>
+          ) : undefined
         }
       >
         {isAntigravity ? (
@@ -695,7 +668,13 @@ export default function ProviderDetailPage({
                         </button>
                         <button
                           type="button"
-                          onClick={() => handleRemoveAgyAccount(acc.id)}
+                          onClick={() =>
+                            setDeleteConnectionTarget({
+                              kind: "agy",
+                              id: acc.id,
+                              name: acc.name || acc.email || `Account #${acc.index + 1}`,
+                            })
+                          }
                           className="p-1.5 rounded-lg text-text-muted hover:text-red-500 hover:bg-red-500/10 transition-colors cursor-pointer"
                           title={t("common.remove")}
                         >
@@ -807,7 +786,13 @@ export default function ProviderDetailPage({
                       </button>
                       <button
                         type="button"
-                        onClick={() => handleRemoveKeyIndex(cred.index)}
+                        onClick={() =>
+                          setDeleteConnectionTarget({
+                            kind: "key",
+                            index: cred.index,
+                            name: cred.name,
+                          })
+                        }
                         className="p-1.5 rounded-lg text-text-muted hover:text-red-500 hover:bg-red-500/10 transition-colors cursor-pointer"
                         title={t("common.remove")}
                       >
@@ -1073,9 +1058,24 @@ export default function ProviderDetailPage({
         isOpen={Boolean(editingConnection)}
         providerId={provider.id}
         isOAuth={isAntigravity}
+        maxPriority={isAntigravity ? sortedAgyAccounts.length : sortedCredentials.length}
         connection={editingConnection}
         onSaved={loadAll}
         onClose={() => setEditingConnection(null)}
+      />
+
+      {/* Delete Connection Confirm */}
+      <ConfirmModal
+        isOpen={Boolean(deleteConnectionTarget)}
+        onClose={() => setDeleteConnectionTarget(null)}
+        onConfirm={handleConfirmDeleteConnection}
+        title={t("providers.deleteConnectionTitle")}
+        message={t("providers.deleteConnectionMsg", {
+          name: deleteConnectionTarget?.name || "",
+        })}
+        confirmText={t("common.confirm")}
+        cancelText={t("common.cancel")}
+        loading={deletingConnection}
       />
 
       {/* Antigravity OAuth Modal */}

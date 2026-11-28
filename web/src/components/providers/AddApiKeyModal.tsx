@@ -253,6 +253,7 @@ export default function AddApiKeyModal({
               label={t("providers.priority")}
               type="number"
               min={1}
+              max={defaultPriority}
               value={priority}
               onChange={(e) => setPriority(e.target.value)}
             />

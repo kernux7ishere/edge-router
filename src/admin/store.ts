@@ -697,10 +697,38 @@ export async function getStoredProviderCredentials(env: EnvBindings, providerId:
     .map((apiKey, idx) => ({ apiKey, priority: idx + 1, enabled: true }));
 }
 
+function normalizeCredentialPriorities(
+  list: ProviderCredential[],
+  preferredIds: Set<string> = new Set()
+): ProviderCredential[] {
+  return list
+    .map((item, idx) => ({
+      item,
+      idx,
+      priority:
+        typeof item.priority === "number" && Number.isFinite(item.priority)
+          ? Math.max(1, Math.floor(item.priority))
+          : idx + 1,
+      preferred: Boolean(
+        (item.id && preferredIds.has(item.id)) || preferredIds.has(item.apiKey)
+      ),
+    }))
+    .sort((a, b) => {
+      if (a.priority !== b.priority) return a.priority - b.priority;
+      if (a.preferred !== b.preferred) return a.preferred ? -1 : 1;
+      return a.idx - b.idx;
+    })
+    .map((entry, idx) => ({
+      ...entry.item,
+      priority: idx + 1,
+    }));
+}
+
 export async function setStoredProviderCredentials(
   env: EnvBindings,
   providerId: string,
-  credentials: ProviderCredential[]
+  credentials: ProviderCredential[],
+  preferredIds: Set<string> = new Set()
 ): Promise<void> {
   providerId = normalizeProviderId(providerId);
   const kv = env.OMNI_KEYS;
@@ -715,7 +743,8 @@ export async function setStoredProviderCredentials(
       };
     })
     .filter((item): item is ProviderCredential => Boolean(item));
-  const unique = Array.from(new Map(clean.map((item) => [item.apiKey, item])).values());
+  const deduped = Array.from(new Map(clean.map((item) => [item.apiKey, item])).values());
+  const unique = normalizeCredentialPriorities(deduped, preferredIds);
   if (!kv) {
     inMemoryCredentials[providerId] = unique;
   } else if (unique.length === 0) {
@@ -795,9 +824,11 @@ export async function appendProviderCredentials(
     });
   });
   let nextPriority = maxPriority + 1;
+  const preferredIds = new Set<string>();
   for (const item of ownCredentials) {
     const prev = byKey.get(item.apiKey);
     if (prev) {
+      if (typeof item.priority === "number") preferredIds.add(prev.id || prev.apiKey);
       byKey.set(item.apiKey, {
         ...prev,
         ...(item.name ? { name: item.name } : {}),
@@ -805,9 +836,11 @@ export async function appendProviderCredentials(
         ...(typeof item.enabled === "boolean" ? { enabled: item.enabled } : {}),
       });
     } else {
+      const id = item.id || crypto.randomUUID().replace(/-/g, "").slice(0, 12);
+      if (typeof item.priority === "number") preferredIds.add(id);
       byKey.set(item.apiKey, {
         ...item,
-        id: item.id || crypto.randomUUID().replace(/-/g, "").slice(0, 12),
+        id,
         priority: typeof item.priority === "number" ? item.priority : nextPriority++,
         enabled: item.enabled !== false,
         createdAt: item.createdAt || new Date().toISOString(),
@@ -815,7 +848,7 @@ export async function appendProviderCredentials(
     }
   }
   const merged = Array.from(byKey.values());
-  await setStoredProviderCredentials(env, providerId, merged);
+  await setStoredProviderCredentials(env, providerId, merged, preferredIds);
   return await getStoredProviderCredentials(env, providerId);
 }
 
@@ -836,6 +869,10 @@ export async function updateProviderCredential(
 
   const current = existing[targetIdx];
   const nextApiKey = typeof patch.apiKey === "string" && patch.apiKey.trim() ? patch.apiKey.trim() : current.apiKey;
+  const preferredIds = new Set<string>();
+  if (typeof patch.priority === "number" && Number.isFinite(patch.priority)) {
+    preferredIds.add(current.id || nextApiKey);
+  }
   const updated = existing.map((item, idx) => {
     if (idx !== targetIdx) return item;
     return {
@@ -848,7 +885,7 @@ export async function updateProviderCredential(
       ...(typeof patch.enabled === "boolean" ? { enabled: patch.enabled } : {}),
     };
   });
-  await setStoredProviderCredentials(env, providerId, updated);
+  await setStoredProviderCredentials(env, providerId, updated, preferredIds);
   return await getStoredProviderCredentials(env, providerId);
 }
 

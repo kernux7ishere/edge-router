@@ -271,6 +271,18 @@ describe("Admin API & SPA Assets Routing", () => {
             headers: { "Content-Type": "application/json" },
           });
         }
+        if (String(url).includes("openrouter.ai/api/v1/key")) {
+          return new Response(JSON.stringify({ error: { message: "Invalid credentials" } }), {
+            status: 401,
+            headers: { "Content-Type": "application/json" },
+          });
+        }
+        if (String(url).includes("bedrock-runtime.us-east-1.amazonaws.com")) {
+          return new Response(JSON.stringify({ message: "Invalid token" }), {
+            status: 403,
+            headers: { "Content-Type": "application/json" },
+          });
+        }
         return new Response("{}", { status: 404 });
       })
     );
@@ -298,9 +310,33 @@ describe("Admin API & SPA Assets Routing", () => {
     );
     expect(badRes.status).toBe(200);
     expect(((await badRes.json()) as { valid: boolean }).valid).toBe(false);
+
+    const badOpenRouter = await app.request(
+      "/api/admin/providers/openrouter/validate",
+      {
+        method: "POST",
+        headers: authHeaders,
+        body: JSON.stringify({ apiKey: "123" }),
+      },
+      env
+    );
+    expect(badOpenRouter.status).toBe(200);
+    expect(((await badOpenRouter.json()) as { valid: boolean }).valid).toBe(false);
+
+    const badBedrock = await app.request(
+      "/api/admin/providers/bedrock/validate",
+      {
+        method: "POST",
+        headers: authHeaders,
+        body: JSON.stringify({ apiKey: "123" }),
+      },
+      env
+    );
+    expect(badBedrock.status).toBe(200);
+    expect(((await badBedrock.json()) as { valid: boolean }).valid).toBe(false);
   });
 
-  it("stores named and prioritized provider keys, reorders them, and respects priority in keyPool", async () => {
+  it("stores named and prioritized provider keys, normalizes contiguous priorities, and respects priority in keyPool", async () => {
     const { env } = createMockEnv();
 
     const addRes = await app.request(
@@ -310,7 +346,7 @@ describe("Admin API & SPA Assets Routing", () => {
         headers: authHeaders,
         body: JSON.stringify({
           credentials: [
-            { name: "Backup Key", apiKey: "gsk_backup_key_1111", priority: 2 },
+            { name: "Backup Key", apiKey: "gsk_backup_key_1111", priority: 5 },
             { name: "Primary Key", apiKey: "gsk_primary_key_2222", priority: 1 },
           ],
         }),
@@ -322,6 +358,7 @@ describe("Admin API & SPA Assets Routing", () => {
       credentials: Array<{ id: string; name: string; priority: number; enabled: boolean }>;
     };
     expect(added.credentials).toHaveLength(2);
+    expect(added.credentials.map((c) => c.priority)).toEqual([1, 2]);
 
     // Priority 1 key should be selected first
     const firstSelected = await selectActiveCredential(env, "groq");

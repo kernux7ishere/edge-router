@@ -16,8 +16,8 @@ import Toggle from "@web/components/ui/Toggle";
 import Modal, { ConfirmModal } from "@web/components/ui/Modal";
 import KeyAccessControls from "@web/components/endpoint/KeyAccessControls";
 
-const GATEWAY_ENDPOINTS: Array<{ label: string; path: string; primary?: boolean }> = [
-  { label: "Base URL", path: "/v1", primary: true },
+const GATEWAY_ENDPOINTS: Array<{ label: string; path: string }> = [
+  { label: "Base URL", path: "/v1" },
   { label: "Chat", path: "/v1/chat/completions" },
   { label: "Messages", path: "/v1/messages" },
   { label: "Responses", path: "/v1/responses" },
@@ -44,7 +44,6 @@ function EndpointRow({
   label,
   path,
   fullUrl,
-  primary,
   copiedId,
   onCopy,
   copyLabel,
@@ -53,7 +52,6 @@ function EndpointRow({
   label: string;
   path: string;
   fullUrl: string;
-  primary?: boolean;
   copiedId: string;
   onCopy: (text: string, id: string) => void;
   copyLabel: string;
@@ -61,18 +59,14 @@ function EndpointRow({
 }) {
   const isCopied = copiedId === path;
   return (
-    <div className="flex items-center justify-between gap-3 px-3 py-2 rounded-[10px] bg-surface-2/70 border border-border-subtle hover:border-brand-500/30 transition-colors">
-      <div className="flex items-center gap-2.5 min-w-0">
-        <span
-          className={`text-xs font-medium px-2 py-0.5 rounded-md shrink-0 min-w-[108px] text-center ${
-            primary
-              ? "bg-brand-500/15 text-brand-600 dark:text-brand-300 font-semibold"
-              : "bg-surface text-text-muted border border-border-subtle"
-          }`}
-        >
+    <div className="flex items-center justify-between gap-2.5 px-3 py-2 rounded-[10px] bg-surface-2/70 border border-border-subtle hover:border-brand-500/30 transition-colors">
+      <div className="flex items-center gap-2.5 min-w-0 flex-1">
+        <span className="text-xs font-medium px-2 py-0.5 rounded-md shrink-0 min-w-[108px] text-center bg-surface text-text-muted border border-border-subtle">
           {label}
         </span>
-        <code className="text-xs sm:text-sm font-mono text-text-main truncate">{path}</code>
+        <code className="text-xs sm:text-sm font-mono text-text-main truncate" title={fullUrl}>
+          {fullUrl}
+        </code>
       </div>
       <button
         type="button"
@@ -314,7 +308,6 @@ export default function EndpointPage() {
               label={ep.label}
               path={ep.path}
               fullUrl={`${origin}${ep.path}`}
-              primary={ep.primary}
               copiedId={copiedId}
               onCopy={handleCopy}
               copyLabel={t("common.copy")}

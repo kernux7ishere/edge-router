@@ -45,11 +45,11 @@ export default function Card({
     >
       {(title || action) && (
         <div className="flex flex-wrap items-center justify-between gap-3 mb-4">
-          <div className="flex items-center gap-3 min-w-0">
+          <div className="flex items-center gap-2.5 min-w-0">
             {icon && (
-              <div className="p-2 rounded-[10px] bg-bg text-text-muted shrink-0">
-                <span className="material-symbols-outlined text-[20px]">{icon}</span>
-              </div>
+              <span className="material-symbols-outlined text-[22px] text-primary shrink-0">
+                {icon}
+              </span>
             )}
             <div className="min-w-0">
               {title && <h3 className="text-text-main font-semibold break-words">{title}</h3>}

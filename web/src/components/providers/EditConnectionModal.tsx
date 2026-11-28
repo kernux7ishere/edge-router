@@ -19,6 +19,7 @@ export default function EditConnectionModal({
   isOpen,
   providerId,
   isOAuth = false,
+  maxPriority,
   connection,
   onSaved,
   onClose,
@@ -26,6 +27,7 @@ export default function EditConnectionModal({
   isOpen: boolean;
   providerId: string;
   isOAuth?: boolean;
+  maxPriority?: number;
   connection: EditableConnection | null;
   onSaved: () => Promise<void> | void;
   onClose: () => void;
@@ -126,6 +128,7 @@ export default function EditConnectionModal({
           label={t("providers.priority")}
           type="number"
           min={1}
+          max={maxPriority}
           value={priority}
           onChange={(e) => setPriority(e.target.value)}
         />

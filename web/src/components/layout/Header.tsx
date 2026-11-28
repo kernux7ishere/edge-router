@@ -38,9 +38,9 @@ export default function Header({
         </button>
 
         <div className="flex items-center gap-2.5 min-w-0">
-          <div className="hidden sm:flex items-center justify-center size-8 rounded-[9px] bg-surface border border-border-subtle text-primary shrink-0">
-            <span className="material-symbols-outlined text-[18px]">{meta.icon}</span>
-          </div>
+          <span className="material-symbols-outlined text-[20px] text-primary shrink-0">
+            {meta.icon}
+          </span>
           <div className="min-w-0">
             <h1 className="text-base sm:text-lg font-semibold text-text-main truncate leading-tight">
               {t(meta.titleKey)}
