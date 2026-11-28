@@ -14,6 +14,7 @@ import AuthGate from "@web/components/layout/AuthGate";
 import type { PageId } from "@web/components/layout/Sidebar";
 import EndpointPage from "@web/pages/EndpointPage";
 import ProvidersPage from "@web/pages/ProvidersPage";
+import ProviderDetailPage from "@web/pages/ProviderDetailPage";
 import CombosPage from "@web/pages/CombosPage";
 import UsagePage from "@web/pages/UsagePage";
 import CliToolsPage from "@web/pages/CliToolsPage";
@@ -21,17 +22,31 @@ import SettingsPage from "@web/pages/SettingsPage";
 
 const VALID_PAGES: PageId[] = ["endpoint", "providers", "combos", "usage", "cli-tools", "settings"];
 
-function pageFromPath(pathname: string): PageId {
-  const clean = pathname.replace(/^\/+|\/+$/g, "").toLowerCase();
-  if (!clean || clean === "dashboard") return "endpoint";
-  const stripped = clean.replace(/^dashboard\//, "");
-  if ((VALID_PAGES as string[]).includes(stripped)) return stripped as PageId;
-  return "endpoint";
+function routeFromPath(pathname: string): { page: PageId; providerId: string | null } {
+  const clean = pathname.replace(/^\/+|\/+$/g, "");
+  if (!clean || clean.toLowerCase() === "dashboard") {
+    return { page: "endpoint", providerId: null };
+  }
+  const stripped = clean.replace(/^dashboard\//i, "");
+  const providerMatch = stripped.match(/^providers\/([^/]+)$/i);
+  if (providerMatch) {
+    return { page: "providers", providerId: decodeURIComponent(providerMatch[1]) };
+  }
+  const lower = stripped.toLowerCase();
+  if ((VALID_PAGES as string[]).includes(lower)) {
+    return { page: lower as PageId, providerId: null };
+  }
+  return { page: "endpoint", providerId: null };
 }
 
 function AppShell() {
-  const [activePage, setActivePage] = useState<PageId>(() =>
-    typeof window !== "undefined" ? pageFromPath(window.location.pathname) : "endpoint"
+  const initialRoute =
+    typeof window !== "undefined"
+      ? routeFromPath(window.location.pathname)
+      : { page: "endpoint" as PageId, providerId: null };
+  const [activePage, setActivePage] = useState<PageId>(initialRoute.page);
+  const [selectedProviderId, setSelectedProviderId] = useState<string | null>(
+    initialRoute.providerId
   );
   const [authState, setAuthState] = useState<"checking" | "authenticated" | "locked">("checking");
   const [hasKV, setHasKV] = useState(false);
@@ -49,7 +64,9 @@ function AppShell() {
 
   useEffect(() => {
     const onPopState = () => {
-      setActivePage(pageFromPath(window.location.pathname));
+      const next = routeFromPath(window.location.pathname);
+      setActivePage(next.page);
+      setSelectedProviderId(next.providerId);
     };
     window.addEventListener("popstate", onPopState);
     return () => window.removeEventListener("popstate", onPopState);
@@ -86,7 +103,17 @@ function AppShell() {
 
   const navigate = (page: PageId) => {
     setActivePage(page);
+    setSelectedProviderId(null);
     const targetPath = page === "endpoint" ? "/" : `/${page}`;
+    if (window.location.pathname !== targetPath) {
+      window.history.pushState({}, "", targetPath);
+    }
+  };
+
+  const navigateToProvider = (providerId: string) => {
+    setActivePage("providers");
+    setSelectedProviderId(providerId);
+    const targetPath = `/providers/${encodeURIComponent(providerId)}`;
     if (window.location.pathname !== targetPath) {
       window.history.pushState({}, "", targetPath);
     }
@@ -113,14 +140,25 @@ function AppShell() {
       onLock={handleLock}
     >
       {activePage === "endpoint" && <EndpointPage />}
-      {activePage === "providers" && (
-        <ProvidersPage
-          onConfigLoaded={(cfg) => {
-            setHasKV(Boolean(cfg.hasKV));
-            setHasAI(Boolean(cfg.hasAI));
-          }}
-        />
-      )}
+      {activePage === "providers" &&
+        (selectedProviderId ? (
+          <ProviderDetailPage
+            providerId={selectedProviderId}
+            onBack={() => navigate("providers")}
+            onConfigLoaded={(cfg) => {
+              setHasKV(Boolean(cfg.hasKV));
+              setHasAI(Boolean(cfg.hasAI));
+            }}
+          />
+        ) : (
+          <ProvidersPage
+            onSelectProvider={navigateToProvider}
+            onConfigLoaded={(cfg) => {
+              setHasKV(Boolean(cfg.hasKV));
+              setHasAI(Boolean(cfg.hasAI));
+            }}
+          />
+        ))}
       {activePage === "combos" && <CombosPage />}
       {activePage === "usage" && <UsagePage />}
       {activePage === "cli-tools" && <CliToolsPage />}

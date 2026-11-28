@@ -57,10 +57,9 @@ export interface VirtualApiKey {
   id: string;
   name: string;
   createdAt: string;
+  restricted?: boolean;
   allowedModels: string[];
   rpmLimit?: number;
-  dailyBudgetUsd?: number;
-  monthlyBudgetUsd?: number;
   totalRequests: number;
   lastUsedAt?: string;
   enabled: boolean;

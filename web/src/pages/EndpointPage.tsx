@@ -1,5 +1,11 @@
 import { useEffect, useState } from "react";
-import { apiFetch, type VirtualKeyItem } from "@web/lib/api";
+import {
+  apiFetch,
+  type AdminConfigResponse,
+  type ComboConfig,
+  type ProviderItem,
+  type VirtualKeyItem,
+} from "@web/lib/api";
 import { useI18n } from "@web/i18n";
 import { useToast } from "@web/lib/toast";
 import Card from "@web/components/ui/Card";
@@ -8,49 +14,71 @@ import Input from "@web/components/ui/Input";
 import Badge from "@web/components/ui/Badge";
 import Toggle from "@web/components/ui/Toggle";
 import Modal, { ConfirmModal } from "@web/components/ui/Modal";
+import KeyAccessControls from "@web/components/endpoint/KeyAccessControls";
+
+const GATEWAY_ENDPOINTS: Array<{ label: string; path: string; primary?: boolean }> = [
+  { label: "Base URL", path: "/v1", primary: true },
+  { label: "Chat", path: "/v1/chat/completions" },
+  { label: "Messages", path: "/v1/messages" },
+  { label: "Responses", path: "/v1/responses" },
+  { label: "Web Search", path: "/v1/search" },
+  { label: "Web Fetch", path: "/v1/web/fetch" },
+  { label: "Images", path: "/v1/images/generations" },
+  { label: "Text-to-Speech", path: "/v1/audio/speech" },
+  { label: "Speech-to-Text", path: "/v1/audio/transcriptions" },
+  { label: "MCP SSE", path: "/api/mcp/sse" },
+];
+
+function maskKey(fullKey: string): string {
+  if (!fullKey || fullKey.length <= 10) return fullKey || "";
+  return fullKey.slice(0, 6) + "•".repeat(Math.min(12, fullKey.length - 10)) + fullKey.slice(-4);
+}
 
 function EndpointRow({
   label,
-  url,
-  badge,
+  path,
+  fullUrl,
+  primary,
   copiedId,
   onCopy,
+  copyLabel,
+  copiedLabel,
 }: {
   label: string;
-  url: string;
-  badge?: string;
+  path: string;
+  fullUrl: string;
+  primary?: boolean;
   copiedId: string;
   onCopy: (text: string, id: string) => void;
+  copyLabel: string;
+  copiedLabel: string;
 }) {
-  const isCopied = copiedId === label;
+  const isCopied = copiedId === path;
   return (
-    <div className="flex flex-col sm:flex-row sm:items-center gap-2">
-      <span
-        className={`text-xs font-mono px-2 py-1 rounded-md shrink-0 sm:min-w-[148px] text-center ${
-          badge === "PRIMARY"
-            ? "bg-brand-500/15 text-brand-600 dark:text-brand-300 font-semibold"
-            : "bg-surface-2 text-text-muted"
-        }`}
-      >
-        {label}
-      </span>
-      <div className="flex items-center gap-2 flex-1 min-w-0">
-        <input
-          value={url}
-          readOnly
-          className="w-full py-2 px-3 text-xs sm:text-sm font-mono text-text-main bg-surface-2 rounded-[10px] border border-transparent focus:outline-none"
-        />
-        <button
-          type="button"
-          onClick={() => onCopy(url, label)}
-          className="p-2 rounded-lg hover:bg-surface-2 text-text-muted hover:text-primary transition-colors shrink-0"
-          title="Copy"
+    <div className="flex items-center justify-between gap-3 px-3 py-2 rounded-[10px] bg-surface-2/70 border border-border-subtle hover:border-brand-500/30 transition-colors">
+      <div className="flex items-center gap-2.5 min-w-0">
+        <span
+          className={`text-xs font-medium px-2 py-0.5 rounded-md shrink-0 min-w-[108px] text-center ${
+            primary
+              ? "bg-brand-500/15 text-brand-600 dark:text-brand-300 font-semibold"
+              : "bg-surface text-text-muted border border-border-subtle"
+          }`}
         >
-          <span className="material-symbols-outlined text-[18px]">
-            {isCopied ? "check" : "content_copy"}
-          </span>
-        </button>
+          {label}
+        </span>
+        <code className="text-xs sm:text-sm font-mono text-text-main truncate">{path}</code>
       </div>
+      <button
+        type="button"
+        onClick={() => onCopy(fullUrl, path)}
+        className="inline-flex items-center gap-1 px-2 py-1 rounded-md text-xs font-medium text-text-muted hover:text-primary hover:bg-surface transition-colors shrink-0 cursor-pointer"
+        title={fullUrl}
+      >
+        <span className="material-symbols-outlined text-[16px]">
+          {isCopied ? "check" : "content_copy"}
+        </span>
+        <span className="hidden sm:inline">{isCopied ? copiedLabel : copyLabel}</span>
+      </button>
     </div>
   );
 }
@@ -61,39 +89,46 @@ export default function EndpointPage() {
   const origin = typeof window !== "undefined" ? window.location.origin : "";
 
   const [keys, setKeys] = useState<VirtualKeyItem[]>([]);
+  const [providers, setProviders] = useState<ProviderItem[]>([]);
+  const [combos, setCombos] = useState<ComboConfig[]>([]);
   const [loading, setLoading] = useState(true);
   const [copiedId, setCopiedId] = useState("");
+  const [visibleKeys, setVisibleKeys] = useState<Set<string>>(new Set());
 
   // Create / Edit modal
   const [modalOpen, setModalOpen] = useState(false);
   const [editingKey, setEditingKey] = useState<VirtualKeyItem | null>(null);
   const [formName, setFormName] = useState("");
-  const [formModels, setFormModels] = useState("*");
   const [formRpm, setFormRpm] = useState("");
-  const [formDailyBudget, setFormDailyBudget] = useState("");
-  const [formMonthlyBudget, setFormMonthlyBudget] = useState("");
   const [saving, setSaving] = useState(false);
 
   // One-time created key reveal
   const [revealedKey, setRevealedKey] = useState<string | null>(null);
 
-  // Delete confirm
+  // Confirm modals
   const [deleteTarget, setDeleteTarget] = useState<VirtualKeyItem | null>(null);
   const [deleting, setDeleting] = useState(false);
+  const [restrictTarget, setRestrictTarget] = useState<VirtualKeyItem | null>(null);
 
-  const loadKeys = async () => {
+  const loadAll = async () => {
     try {
-      const res = await apiFetch<{ keys: VirtualKeyItem[] }>("/api/admin/virtual-keys");
-      setKeys(res.keys || []);
+      const [keysRes, cfgRes, combosRes] = await Promise.all([
+        apiFetch<{ keys: VirtualKeyItem[] }>("/api/admin/virtual-keys"),
+        apiFetch<AdminConfigResponse>("/api/admin/config"),
+        apiFetch<{ combos: ComboConfig[] }>("/api/admin/combos"),
+      ]);
+      setKeys(keysRes.keys || []);
+      setProviders(cfgRes.providers || []);
+      setCombos(combosRes.combos || []);
     } catch (err: any) {
-      notify("error", err.message || "Failed to load virtual keys");
+      notify("error", err.message || "Failed to load API keys");
     } finally {
       setLoading(false);
     }
   };
 
   useEffect(() => {
-    loadKeys();
+    loadAll();
   }, []);
 
   const handleCopy = async (text: string, id: string) => {
@@ -106,35 +141,31 @@ export default function EndpointPage() {
     }
   };
 
+  const toggleKeyVisibility = (keyId: string) => {
+    setVisibleKeys((prev) => {
+      const next = new Set(prev);
+      if (next.has(keyId)) next.delete(keyId);
+      else next.add(keyId);
+      return next;
+    });
+  };
+
   const openCreate = () => {
     setEditingKey(null);
     setFormName("");
-    setFormModels("*");
     setFormRpm("");
-    setFormDailyBudget("");
-    setFormMonthlyBudget("");
     setModalOpen(true);
   };
 
   const openEdit = (vk: VirtualKeyItem) => {
     setEditingKey(vk);
     setFormName(vk.name);
-    setFormModels((vk.allowedModels || ["*"]).join(", "));
     setFormRpm(vk.rpmLimit ? String(vk.rpmLimit) : "");
-    setFormDailyBudget(vk.dailyBudgetUsd ? String(vk.dailyBudgetUsd) : "");
-    setFormMonthlyBudget(vk.monthlyBudgetUsd ? String(vk.monthlyBudgetUsd) : "");
     setModalOpen(true);
   };
 
   const handleSaveKey = async () => {
-    const allowedModels = formModels
-      .split(",")
-      .map((s) => s.trim())
-      .filter(Boolean);
     const rpmLimit = formRpm.trim() ? Number(formRpm) : undefined;
-    const dailyBudgetUsd = formDailyBudget.trim() ? Number(formDailyBudget) : undefined;
-    const monthlyBudgetUsd = formMonthlyBudget.trim() ? Number(formMonthlyBudget) : undefined;
-
     setSaving(true);
     try {
       if (editingKey) {
@@ -142,33 +173,29 @@ export default function EndpointPage() {
           method: "PATCH",
           body: JSON.stringify({
             name: formName.trim() || editingKey.name,
-            allowedModels: allowedModels.length ? allowedModels : ["*"],
             rpmLimit: rpmLimit ?? null,
-            dailyBudgetUsd: dailyBudgetUsd ?? null,
-            monthlyBudgetUsd: monthlyBudgetUsd ?? null,
           }),
         });
-        notify("success", "Virtual key updated");
+        notify("success", "API key updated");
       } else {
         const res = await apiFetch<{ ok: boolean; key: VirtualKeyItem }>("/api/admin/virtual-keys", {
           method: "POST",
           body: JSON.stringify({
             name: formName.trim() || "EdgeRouter Client",
-            allowedModels: allowedModels.length ? allowedModels : ["*"],
+            restricted: false,
+            allowedModels: ["*"],
             rpmLimit,
-            dailyBudgetUsd,
-            monthlyBudgetUsd,
           }),
         });
         if (res.key?.key) {
           setRevealedKey(res.key.key);
         }
-        notify("success", "Virtual key created");
+        notify("success", "API key created");
       }
       setModalOpen(false);
-      await loadKeys();
+      await loadAll();
     } catch (err: any) {
-      notify("error", err.message || "Failed to save virtual key");
+      notify("error", err.message || "Failed to save API key");
     } finally {
       setSaving(false);
     }
@@ -186,6 +213,37 @@ export default function EndpointPage() {
     }
   };
 
+  const handleUpdateKeyAccess = async (
+    vk: VirtualKeyItem,
+    access: { restricted: boolean; allowedModels: string[] }
+  ) => {
+    try {
+      const res = await apiFetch<{ ok: boolean; key: VirtualKeyItem }>(
+        `/api/admin/virtual-keys/${encodeURIComponent(vk.id)}`,
+        {
+          method: "PATCH",
+          body: JSON.stringify({
+            restricted: access.restricted,
+            allowedModels: access.allowedModels,
+          }),
+        }
+      );
+      setKeys((prev) =>
+        prev.map((k) =>
+          k.id === vk.id
+            ? {
+                ...k,
+                restricted: res.key?.restricted ?? access.restricted,
+                allowedModels: res.key?.allowedModels ?? access.allowedModels,
+              }
+            : k
+        )
+      );
+    } catch (err: any) {
+      notify("error", err.message || "Failed to update key access");
+    }
+  };
+
   const handleDeleteKey = async () => {
     if (!deleteTarget) return;
     setDeleting(true);
@@ -193,9 +251,14 @@ export default function EndpointPage() {
       await apiFetch(`/api/admin/virtual-keys/${encodeURIComponent(deleteTarget.id)}`, {
         method: "DELETE",
       });
+      setVisibleKeys((prev) => {
+        const next = new Set(prev);
+        next.delete(deleteTarget.id);
+        return next;
+      });
       setDeleteTarget(null);
-      notify("success", "Virtual key revoked");
-      await loadKeys();
+      notify("success", "API key deleted");
+      await loadAll();
     } catch (err: any) {
       notify("error", err.message || "Failed to delete key");
     } finally {
@@ -205,7 +268,7 @@ export default function EndpointPage() {
 
   return (
     <div className="flex flex-col gap-6">
-      {/* One-time full key reveal banner */}
+      {/* Created key reveal banner */}
       {revealedKey && (
         <Card className="border-green-500/40 bg-green-500/5">
           <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
@@ -241,72 +304,24 @@ export default function EndpointPage() {
         subtitle={t("endpoint.apiEndpointsDesc")}
         icon="api"
       >
-        <div className="flex flex-col gap-2.5">
-          <EndpointRow
-            label="OpenAI Base"
-            url={`${origin}/v1`}
-            badge="PRIMARY"
-            copiedId={copiedId}
-            onCopy={handleCopy}
-          />
-          <EndpointRow
-            label="Chat Completions"
-            url={`${origin}/v1/chat/completions`}
-            copiedId={copiedId}
-            onCopy={handleCopy}
-          />
-          <EndpointRow
-            label="Anthropic Messages"
-            url={`${origin}/v1/messages`}
-            copiedId={copiedId}
-            onCopy={handleCopy}
-          />
-          <EndpointRow
-            label="Responses API"
-            url={`${origin}/v1/responses`}
-            copiedId={copiedId}
-            onCopy={handleCopy}
-          />
-          <EndpointRow
-            label="VS Code Alias"
-            url={`${origin}/api/v1/vscode/<token>/v1`}
-            copiedId={copiedId}
-            onCopy={handleCopy}
-          />
-          <EndpointRow
-            label="Web Search"
-            url={`${origin}/v1/search`}
-            copiedId={copiedId}
-            onCopy={handleCopy}
-          />
-          <EndpointRow
-            label="Web Fetch"
-            url={`${origin}/v1/web/fetch`}
-            copiedId={copiedId}
-            onCopy={handleCopy}
-          />
-          <EndpointRow
-            label="Images"
-            url={`${origin}/v1/images/generations`}
-            copiedId={copiedId}
-            onCopy={handleCopy}
-          />
-          <EndpointRow
-            label="Audio TTS / STT"
-            url={`${origin}/v1/audio/speech`}
-            copiedId={copiedId}
-            onCopy={handleCopy}
-          />
-          <EndpointRow
-            label="MCP SSE"
-            url={`${origin}/api/mcp/sse`}
-            copiedId={copiedId}
-            onCopy={handleCopy}
-          />
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-2">
+          {GATEWAY_ENDPOINTS.map((ep) => (
+            <EndpointRow
+              key={ep.path}
+              label={ep.label}
+              path={ep.path}
+              fullUrl={`${origin}${ep.path}`}
+              primary={ep.primary}
+              copiedId={copiedId}
+              onCopy={handleCopy}
+              copyLabel={t("common.copy")}
+              copiedLabel={t("common.copied")}
+            />
+          ))}
         </div>
       </Card>
 
-      {/* Virtual API Keys */}
+      {/* API Keys */}
       <Card
         title={t("endpoint.virtualKeys")}
         subtitle={t("endpoint.virtualKeysDesc")}
@@ -320,60 +335,117 @@ export default function EndpointPage() {
         {loading ? (
           <div className="py-8 text-center text-sm text-text-muted">{t("common.loading")}</div>
         ) : keys.length === 0 ? (
-          <div className="py-8 text-center border border-dashed border-border rounded-xl text-sm text-text-muted">
-            {t("endpoint.noKeys")}
+          <div className="py-10 text-center border border-dashed border-border rounded-xl">
+            <div className="inline-flex items-center justify-center w-12 h-12 rounded-full bg-primary/10 text-primary mb-3">
+              <span className="material-symbols-outlined text-[24px]">vpn_key</span>
+            </div>
+            <p className="text-sm font-medium text-text-main mb-3">{t("endpoint.noKeys")}</p>
+            <Button size="sm" icon="add" onClick={openCreate}>
+              {t("endpoint.createKey")}
+            </Button>
           </div>
         ) : (
           <div className="divide-y divide-border-subtle">
-            {keys.map((vk) => (
-              <div
-                key={vk.id}
-                className="py-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-3"
-              >
-                <div className="min-w-0 flex-1">
-                  <div className="flex flex-wrap items-center gap-2">
-                    <span className="font-semibold text-sm text-text-main">{vk.name}</span>
-                    <code className="text-xs font-mono px-2 py-0.5 rounded bg-surface-2 text-text-muted">
-                      {vk.keyPreview}
-                    </code>
-                    <Badge variant={vk.enabled ? "success" : "default"} size="sm" dot>
-                      {vk.enabled ? t("common.active") : t("common.inactive")}
-                    </Badge>
-                  </div>
-                  <div className="flex flex-wrap items-center gap-2 mt-1.5 text-xs text-text-muted">
-                    <span>Models: {(vk.allowedModels || ["*"]).join(", ")}</span>
-                    {vk.rpmLimit ? <span>· {vk.rpmLimit} RPM</span> : null}
-                    {vk.dailyBudgetUsd ? <span>· ${vk.dailyBudgetUsd}/day</span> : null}
-                    {vk.monthlyBudgetUsd ? <span>· ${vk.monthlyBudgetUsd}/mo</span> : null}
-                  </div>
-                </div>
+            {keys.map((vk) => {
+              const fullKey = vk.key || vk.id;
+              const isVisible = visibleKeys.has(vk.id);
+              const isKeyCopied = copiedId === `key:${vk.id}`;
+              return (
+                <div
+                  key={vk.id}
+                  className={`py-4 flex items-start justify-between gap-3 ${
+                    vk.enabled ? "" : "opacity-60"
+                  }`}
+                >
+                  <div className="min-w-0 flex-1">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="font-semibold text-sm text-text-main">{vk.name}</span>
+                      {vk.rpmLimit ? (
+                        <Badge variant="default" size="sm">
+                          {vk.rpmLimit} RPM
+                        </Badge>
+                      ) : null}
+                      {!vk.enabled && (
+                        <Badge variant="warning" size="sm">
+                          {t("common.inactive")}
+                        </Badge>
+                      )}
+                    </div>
 
-                <div className="flex items-center gap-2 shrink-0">
-                  <Toggle
-                    size="sm"
-                    checked={vk.enabled}
-                    onChange={(val) => handleToggleKey(vk, val)}
-                  />
-                  <Button size="xs" variant="ghost" icon="edit" onClick={() => openEdit(vk)}>
-                    {t("common.edit")}
-                  </Button>
-                  <Button
-                    size="xs"
-                    variant="ghost"
-                    icon="delete"
-                    className="text-red-500 hover:text-red-600"
-                    onClick={() => setDeleteTarget(vk)}
-                  >
-                    {t("common.delete")}
-                  </Button>
+                    <div className="flex items-center gap-1.5 mt-1.5 flex-wrap">
+                      <code className="text-xs font-mono px-2 py-0.5 rounded bg-surface-2 text-text-muted break-all">
+                        {isVisible ? fullKey : maskKey(fullKey)}
+                      </code>
+                      <button
+                        type="button"
+                        onClick={() => toggleKeyVisibility(vk.id)}
+                        className="p-1 rounded hover:bg-surface-2 text-text-muted hover:text-primary transition-colors cursor-pointer"
+                        title={isVisible ? "Hide key" : "Show key"}
+                        aria-label={isVisible ? "Hide key" : "Show key"}
+                      >
+                        <span className="material-symbols-outlined text-[16px]">
+                          {isVisible ? "visibility_off" : "visibility"}
+                        </span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => handleCopy(fullKey, `key:${vk.id}`)}
+                        className="p-1 rounded hover:bg-surface-2 text-text-muted hover:text-primary transition-colors cursor-pointer"
+                        title={t("common.copy")}
+                        aria-label={t("common.copy")}
+                      >
+                        <span className="material-symbols-outlined text-[16px]">
+                          {isKeyCopied ? "check" : "content_copy"}
+                        </span>
+                      </button>
+                    </div>
+
+                    <p className="text-xs text-text-muted mt-1">
+                      Created {new Date(vk.createdAt).toLocaleDateString()}
+                    </p>
+
+                    <KeyAccessControls
+                      apiKey={vk}
+                      providers={providers}
+                      combos={combos}
+                      onChange={(access) => handleUpdateKeyAccess(vk, access)}
+                      onRequestRestrict={() => setRestrictTarget(vk)}
+                    />
+                  </div>
+
+                  <div className="flex items-center gap-1.5 shrink-0 pt-0.5">
+                    <Toggle
+                      size="sm"
+                      checked={vk.enabled}
+                      onChange={(val) => handleToggleKey(vk, val)}
+                    />
+                    <button
+                      type="button"
+                      onClick={() => openEdit(vk)}
+                      className="p-1.5 rounded-lg text-text-muted hover:text-text-main hover:bg-surface-2 transition-colors cursor-pointer"
+                      title={t("common.edit")}
+                      aria-label={t("common.edit")}
+                    >
+                      <span className="material-symbols-outlined text-[18px]">edit</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setDeleteTarget(vk)}
+                      className="p-1.5 rounded-lg text-red-500 hover:bg-red-500/10 transition-colors cursor-pointer"
+                      title={t("common.delete")}
+                      aria-label={t("common.delete")}
+                    >
+                      <span className="material-symbols-outlined text-[18px]">delete</span>
+                    </button>
+                  </div>
                 </div>
-              </div>
-            ))}
+              );
+            })}
           </div>
         )}
       </Card>
 
-      {/* Create / Edit Virtual Key Modal */}
+      {/* Create / Edit Key Modal */}
       <Modal
         isOpen={modalOpen}
         onClose={() => setModalOpen(false)}
@@ -397,43 +469,35 @@ export default function EndpointPage() {
             onChange={(e) => setFormName(e.target.value)}
           />
           <Input
-            label={t("endpoint.allowedModels")}
-            hint={t("endpoint.allowedModelsHint")}
-            placeholder="*, groq/*, omni-free"
-            value={formModels}
-            onChange={(e) => setFormModels(e.target.value)}
+            label={t("endpoint.rpmLimit")}
+            type="number"
+            min={1}
+            placeholder="60"
+            value={formRpm}
+            onChange={(e) => setFormRpm(e.target.value)}
           />
-          <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
-            <Input
-              label={t("endpoint.rpmLimit")}
-              type="number"
-              min={1}
-              placeholder="60"
-              value={formRpm}
-              onChange={(e) => setFormRpm(e.target.value)}
-            />
-            <Input
-              label={t("endpoint.dailyBudget")}
-              type="number"
-              step="0.01"
-              min={0}
-              placeholder="5.00"
-              value={formDailyBudget}
-              onChange={(e) => setFormDailyBudget(e.target.value)}
-            />
-            <Input
-              label={t("endpoint.monthlyBudget")}
-              type="number"
-              step="0.01"
-              min={0}
-              placeholder="50.00"
-              value={formMonthlyBudget}
-              onChange={(e) => setFormMonthlyBudget(e.target.value)}
-            />
-          </div>
         </div>
       </Modal>
 
+      {/* Restrict Access Confirm Modal */}
+      <ConfirmModal
+        isOpen={Boolean(restrictTarget)}
+        onClose={() => setRestrictTarget(null)}
+        onConfirm={async () => {
+          if (!restrictTarget) return;
+          const target = restrictTarget;
+          setRestrictTarget(null);
+          const existingAllow = (target.allowedModels || []).filter((m) => m && m !== "*");
+          await handleUpdateKeyAccess(target, { restricted: true, allowedModels: existingAllow });
+        }}
+        title={t("endpoint.restrictConfirmTitle")}
+        message={t("endpoint.restrictConfirmMsg", { name: restrictTarget?.name || "" })}
+        confirmText={t("common.confirm")}
+        cancelText={t("common.cancel")}
+        variant="primary"
+      />
+
+      {/* Delete Key Confirm Modal */}
       <ConfirmModal
         isOpen={Boolean(deleteTarget)}
         onClose={() => setDeleteTarget(null)}

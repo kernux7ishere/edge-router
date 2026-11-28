@@ -29,7 +29,6 @@ export default function AddCompatibleModal({
   );
   const [apiKeysText, setApiKeysText] = useState("");
   const [modelsText, setModelsText] = useState("");
-  const [freeTier, setFreeTier] = useState(false);
   const [supportsTools, setSupportsTools] = useState(true);
   const [supportsVision, setSupportsVision] = useState(false);
   const [submitting, setSubmitting] = useState(false);
@@ -56,7 +55,7 @@ export default function AddCompatibleModal({
           protocol: variant,
           apiKeys,
           models,
-          freeTier,
+          freeTier: false,
           supportsStreaming: true,
           supportsTools,
           supportsVision,
@@ -135,7 +134,6 @@ export default function AddCompatibleModal({
           onChange={(e) => setModelsText(e.target.value)}
         />
         <div className="flex flex-wrap gap-4 pt-1">
-          <Toggle size="sm" checked={freeTier} onChange={setFreeTier} label={t("common.freeTier")} />
           <Toggle size="sm" checked={supportsTools} onChange={setSupportsTools} label="Tools" />
           <Toggle size="sm" checked={supportsVision} onChange={setSupportsVision} label="Vision" />
         </div>

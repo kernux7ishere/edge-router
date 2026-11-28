@@ -1,6 +1,7 @@
-import { beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import app from "@/index";
-import { invalidateCache, type AdminConfig, type VirtualApiKey } from "@/admin/store";
+import { getAdminConfig, invalidateCache, type AdminConfig, type VirtualApiKey } from "@/admin/store";
+import { resolveCandidates } from "@/routing/cascade";
 import type { EnvBindings } from "@/types/provider";
 
 interface MockKvOptions {
@@ -327,6 +328,298 @@ describe("Auth Precedence & Fail-Closed Security (KV vs Worker env.AUTH_TOKEN)",
 
       const healthRes = await app.request("/health", {}, env);
       expect(healthRes.status).toBe(200);
+    });
+  });
+
+  describe("Virtual Key Model Visibility (/v1/models) & Access Control (/v1/*)", () => {
+    afterEach(() => {
+      vi.unstubAllGlobals();
+    });
+
+    it("filters /v1/models and enforces /v1/chat/completions for a key restricted to gemini/gemini-3.8-flash", async () => {
+      const geminiOnlyKey: VirtualApiKey = {
+        id: "sk-vr-geminionly000000000001",
+        name: "Gemini Flash Only",
+        createdAt: "2026-11-28T00:00:00.000Z",
+        restricted: true,
+        allowedModels: ["gemini/gemini-3.8-flash"],
+        totalRequests: 0,
+        enabled: true,
+      };
+      const { env } = createTestEnv(
+        {
+          authToken: "master-token-123",
+          virtualKeys: { [geminiOnlyKey.id]: geminiOnlyKey },
+        },
+        undefined
+      );
+
+      const modelsRes = await app.request(
+        "/v1/models",
+        { headers: { Authorization: `Bearer ${geminiOnlyKey.id}` } },
+        env
+      );
+      expect(modelsRes.status).toBe(200);
+      const modelsJson = (await modelsRes.json()) as {
+        data: Array<{ id: string; owned_by: string }>;
+      };
+      expect(modelsJson.data).toHaveLength(1);
+      expect(modelsJson.data[0].id).toBe("gemini-3.8-flash");
+      expect(modelsJson.data[0].owned_by).toBe("Google Gemini (AI Studio)");
+
+      const forbiddenOther = await app.request(
+        "/v1/chat/completions",
+        {
+          method: "POST",
+          headers: {
+            Authorization: `Bearer ${geminiOnlyKey.id}`,
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify({
+            model: "gpt-4o",
+            messages: [{ role: "user", content: "hi" }],
+          }),
+        },
+        env
+      );
+      expect(forbiddenOther.status).toBe(403);
+
+      const forbiddenAgy = await app.request(
+        "/v1/chat/completions",
+        {
+          method: "POST",
+          headers: {
+            Authorization: `Bearer ${geminiOnlyKey.id}`,
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify({
+            model: "antigravity/gemini-3.8-flash",
+            messages: [{ role: "user", content: "hi" }],
+          }),
+        },
+        env
+      );
+      expect(forbiddenAgy.status).toBe(403);
+
+      const forbiddenCombo = await app.request(
+        "/v1/chat/completions",
+        {
+          method: "POST",
+          headers: {
+            Authorization: `Bearer ${geminiOnlyKey.id}`,
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify({
+            model: "omni-free",
+            messages: [{ role: "user", content: "hi" }],
+          }),
+        },
+        env
+      );
+      expect(forbiddenCombo.status).toBe(403);
+
+      // Unprefixed allowed model passes access control and routes to Gemini
+      const calledUrls: string[] = [];
+      vi.stubGlobal(
+        "fetch",
+        vi.fn(async (url: string) => {
+          calledUrls.push(String(url));
+          return new Response(
+            JSON.stringify({
+              candidates: [{ content: { parts: [{ text: "OK" }] }, finishReason: "STOP" }],
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } }
+          );
+        })
+      );
+      const allowedUnprefixed = await app.request(
+        "/v1/chat/completions",
+        {
+          method: "POST",
+          headers: {
+            Authorization: `Bearer ${geminiOnlyKey.id}`,
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify({
+            model: "gemini-3.8-flash",
+            messages: [{ role: "user", content: "hi" }],
+          }),
+        },
+        { ...env, GEMINI_API_KEYS: "AIzaTestKey123" }
+      );
+      expect(allowedUnprefixed.status).toBe(200);
+      expect(calledUrls[0]).toContain("generativelanguage.googleapis.com");
+    });
+
+    it("filters /v1/models by provider wildcard and prevents namespace leakage (openai/* vs groq)", async () => {
+      const openaiWildcardKey: VirtualApiKey = {
+        id: "sk-vr-openaiwildcard00000002",
+        name: "OpenAI Wildcard",
+        createdAt: "2026-11-28T00:00:00.000Z",
+        restricted: true,
+        allowedModels: ["openai/*"],
+        totalRequests: 0,
+        enabled: true,
+      };
+      const { env } = createTestEnv(
+        {
+          authToken: "master-token-123",
+          virtualKeys: { [openaiWildcardKey.id]: openaiWildcardKey },
+        },
+        undefined
+      );
+
+      const modelsRes = await app.request(
+        "/v1/models",
+        { headers: { Authorization: `Bearer ${openaiWildcardKey.id}` } },
+        env
+      );
+      expect(modelsRes.status).toBe(200);
+      const modelsJson = (await modelsRes.json()) as {
+        data: Array<{ id: string; owned_by: string }>;
+      };
+      expect(modelsJson.data.length).toBeGreaterThan(0);
+      expect(modelsJson.data.every((m) => m.owned_by === "OpenAI")).toBe(true);
+      expect(modelsJson.data.some((m) => m.id === "openai/gpt-oss-120b")).toBe(false);
+
+      const groqNamespaceBlocked = await app.request(
+        "/v1/chat/completions",
+        {
+          method: "POST",
+          headers: {
+            Authorization: `Bearer ${openaiWildcardKey.id}`,
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify({
+            model: "openai/gpt-oss-120b",
+            messages: [{ role: "user", content: "hi" }],
+          }),
+        },
+        env
+      );
+      expect(groqNamespaceBlocked.status).toBe(403);
+    });
+
+    it("returns empty /v1/models and 403 on inference when restricted=true with empty allowlist", async () => {
+      const emptyRestrictedKey: VirtualApiKey = {
+        id: "sk-vr-emptyrestricted0000003",
+        name: "Empty Restricted",
+        createdAt: "2026-11-28T00:00:00.000Z",
+        restricted: true,
+        allowedModels: [],
+        totalRequests: 0,
+        enabled: true,
+      };
+      const { env } = createTestEnv(
+        {
+          authToken: "master-token-123",
+          virtualKeys: { [emptyRestrictedKey.id]: emptyRestrictedKey },
+        },
+        undefined
+      );
+
+      const modelsRes = await app.request(
+        "/v1/models",
+        { headers: { Authorization: `Bearer ${emptyRestrictedKey.id}` } },
+        env
+      );
+      expect(modelsRes.status).toBe(200);
+      const modelsJson = (await modelsRes.json()) as { data: unknown[] };
+      expect(modelsJson.data).toEqual([]);
+
+      const chatRes = await app.request(
+        "/v1/chat/completions",
+        {
+          method: "POST",
+          headers: {
+            Authorization: `Bearer ${emptyRestrictedKey.id}`,
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify({
+            model: "gemini-3.8-flash",
+            messages: [{ role: "user", content: "hi" }],
+          }),
+        },
+        env
+      );
+      expect(chatRes.status).toBe(403);
+    });
+
+    it("routes unprefixed shared model name to the provider allowed by the restricted key", async () => {
+      const agyOnlyKey: VirtualApiKey = {
+        id: "sk-vr-agyonly000000000000004",
+        name: "Antigravity Only",
+        createdAt: "2026-11-28T00:00:00.000Z",
+        restricted: true,
+        allowedModels: ["antigravity/gemini-3.8-flash"],
+        totalRequests: 0,
+        enabled: true,
+      };
+      const { env } = createTestEnv(
+        {
+          authToken: "master-token-123",
+          virtualKeys: { [agyOnlyKey.id]: agyOnlyKey },
+        },
+        undefined
+      );
+
+      const modelsRes = await app.request(
+        "/v1/models",
+        { headers: { Authorization: `Bearer ${agyOnlyKey.id}` } },
+        env
+      );
+      const modelsJson = (await modelsRes.json()) as {
+        data: Array<{ id: string; owned_by: string }>;
+      };
+      expect(modelsJson.data).toHaveLength(1);
+      expect(modelsJson.data[0].id).toBe("gemini-3.8-flash");
+      expect(modelsJson.data[0].owned_by).toBe("Antigravity (Google Cloud Code Assist)");
+
+      const cfg = await getAdminConfig(env);
+      const plan = resolveCandidates(
+        { model: "gemini-3.8-flash", messages: [{ role: "user", content: "hi" }] },
+        cfg,
+        {
+          kind: "virtual",
+          id: agyOnlyKey.id,
+          name: agyOnlyKey.name,
+          restricted: true,
+          allowedModels: agyOnlyKey.allowedModels,
+        }
+      );
+      expect(plan.candidates).toHaveLength(1);
+      expect(plan.candidates[0].provider).toBe("antigravity");
+    });
+
+    it("allows combo visibility and blocks non-listed models when restricted to a combo", async () => {
+      const comboOnlyKey: VirtualApiKey = {
+        id: "sk-vr-comboonly0000000000005",
+        name: "Combo Only",
+        createdAt: "2026-11-28T00:00:00.000Z",
+        restricted: true,
+        allowedModels: ["omni-free"],
+        totalRequests: 0,
+        enabled: true,
+      };
+      const { env } = createTestEnv(
+        {
+          authToken: "master-token-123",
+          virtualKeys: { [comboOnlyKey.id]: comboOnlyKey },
+        },
+        undefined
+      );
+
+      const modelsRes = await app.request(
+        "/v1/models",
+        { headers: { Authorization: `Bearer ${comboOnlyKey.id}` } },
+        env
+      );
+      const modelsJson = (await modelsRes.json()) as {
+        data: Array<{ id: string; owned_by: string }>;
+      };
+      expect(modelsJson.data).toHaveLength(1);
+      expect(modelsJson.data[0].id).toBe("omni-free");
+      expect(modelsJson.data[0].owned_by).toBe("edgerouter-combos");
     });
   });
 });

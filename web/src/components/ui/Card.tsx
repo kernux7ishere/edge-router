@@ -44,7 +44,7 @@ export default function Card({
       {...props}
     >
       {(title || action) && (
-        <div className="flex items-center justify-between gap-3 mb-4">
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 mb-4">
           <div className="flex items-center gap-3 min-w-0">
             {icon && (
               <div className="p-2 rounded-[10px] bg-bg text-text-muted shrink-0">
@@ -56,7 +56,7 @@ export default function Card({
               {subtitle && <p className="text-sm text-text-muted">{subtitle}</p>}
             </div>
           </div>
-          {action && <div className="shrink-0">{action}</div>}
+          {action && <div className="shrink-0 flex flex-wrap items-center gap-2">{action}</div>}
         </div>
       )}
       {children}

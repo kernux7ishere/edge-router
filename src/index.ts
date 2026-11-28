@@ -4,7 +4,8 @@ import { listAllAvailableModels } from "./config/modelRegistry";
 import { formatAnthropicToOpenAI, createOpenAIToAnthropicTransformStream } from "./adapters/anthropic";
 import { applyContextCompression } from "./compression/pipeline";
 import { applyModalityBridge } from "./modality/bridge";
-import { dispatchWithCascade } from "./routing/cascade";
+import { dispatchWithCascade, isRequestModelAllowed } from "./routing/cascade";
+import { registerCustomProvider } from "./config/providers";
 import { augmentRequestWithWebSearch, dispatchSearch } from "./search/dispatcher";
 import { fetchWithJinaReader } from "./search/jina";
 import { handleGenerateImages, handleEditImages } from "./adapters/images";
@@ -36,6 +37,14 @@ import type { SearchRequest } from "./types/search";
 
 type Variables = { principal: import("./admin/auth").AuthPrincipal };
 const app = new Hono<{ Bindings: EnvBindings; Variables: Variables }>();
+
+function safeExecutionCtx(c: any): ExecutionContext | undefined {
+  try {
+    return c.executionCtx as ExecutionContext;
+  } catch {
+    return undefined;
+  }
+}
 
 // Restrict admin CORS to same-origin
 app.use("/api/admin/*", async (c, next) => {
@@ -86,6 +95,12 @@ app.use("/api/oauth/antigravity/authorize", async (c, next) => {
   return next();
 });
 
+app.use("/api/oauth/antigravity/authorize-url", async (c, next) => {
+  const principal = await resolvePrincipal(c, extractBearer(c));
+  if (!principal || principal.kind !== "master") return unauthorized();
+  return next();
+});
+
 app.use("/api/oauth/antigravity/import", async (c, next) => {
   const principal = await resolvePrincipal(c, extractBearer(c));
   if (!principal || principal.kind !== "master") return unauthorized();
@@ -113,7 +128,7 @@ app.all("/api/v1/vscode/:token/*", async (c) => {
   const url = new URL(c.req.url);
   url.pathname = path;
   const newReq = new Request(url.toString(), c.req.raw);
-  return app.fetch(newReq, c.env, c.executionCtx as any);
+  return app.fetch(newReq, c.env, safeExecutionCtx(c) as any);
 });
 
 // Version headers on API responses
@@ -138,8 +153,11 @@ app.get("/health", (c) =>
 // GET /v1/models
 app.get("/v1/models", async (c) => {
   const adminCfg = await getAdminConfig(c.env);
+  const principal = c.get("principal") as import("./admin/auth").AuthPrincipal | null | undefined;
+
   const comboModels = Object.values(adminCfg.combos)
     .filter((cb) => cb.enabled)
+    .filter((cb) => !principal || isModelAllowed(principal, cb.id))
     .map((cb) => ({
       id: cb.id,
       object: "model",
@@ -148,18 +166,20 @@ app.get("/v1/models", async (c) => {
       description: cb.description,
     }));
 
-  const activeModels = listAllAvailableModels(adminCfg).map((m) => ({
-    id: m.modelId,
-    object: "model",
-    created: 1710000000,
-    owned_by: m.owned_by || m.providerId,
-    permission: [],
-    root: m.modelId,
-    parent: null,
-    pricing: m.pricing,
-    context_length: m.context_length,
-    capabilities: m.capabilities,
-  }));
+  const activeModels = listAllAvailableModels(adminCfg)
+    .filter((m) => !principal || isModelAllowed(principal, m.modelId, m.providerId))
+    .map((m) => ({
+      id: m.modelId,
+      object: "model",
+      created: 1710000000,
+      owned_by: m.owned_by || m.providerId,
+      permission: [],
+      root: m.modelId,
+      parent: null,
+      pricing: m.pricing,
+      context_length: m.context_length,
+      capabilities: m.capabilities,
+    }));
 
   return c.json({ object: "list", data: [...comboModels, ...activeModels] });
 });
@@ -170,11 +190,16 @@ app.post("/v1/chat/completions", async (c) => {
     let body = (await c.req.json()) as ChatCompletionRequest;
 
     const principal = c.get("principal") as import("./admin/auth").AuthPrincipal | null | undefined;
-    if (principal && body.model && !isModelAllowed(principal, body.model)) {
+    const adminCfg = await getAdminConfig(c.env);
+    if (adminCfg.customProviders) {
+      for (const cp of Object.values(adminCfg.customProviders)) {
+        registerCustomProvider(cp.id, cp as any);
+      }
+    }
+    if (principal && body.model && !isRequestModelAllowed(body.model, adminCfg, principal)) {
       return forbidden(body.model);
     }
 
-    const adminCfg = await getAdminConfig(c.env);
     const gs = adminCfg.gatewaySettings || {};
     const modalityEnabled = gs.enableModalityBridge ?? c.env.ENABLE_MODALITY_BRIDGE !== "false";
     const compressionEnabled = gs.enableContextCompression ?? c.env.ENABLE_CONTEXT_COMPRESSION !== "false";
@@ -187,7 +212,7 @@ app.post("/v1/chat/completions", async (c) => {
     if (compressionEnabled && body.compression !== false) {
       body = applyContextCompression(body, body.output_style || defaultStyle);
     }
-    return await dispatchWithCascade(body, c.env, c.executionCtx as any, principal as any);
+    return await dispatchWithCascade(body, c.env, safeExecutionCtx(c) as any, principal as any);
   } catch (err: unknown) {
     const msg = err instanceof Error ? err.message : String(err);
     return new Response(
@@ -202,12 +227,21 @@ app.post("/v1/messages", async (c) => {
   try {
     const body = (await c.req.json()) as AnthropicMessagesRequest;
     const principal = c.get("principal") as import("./admin/auth").AuthPrincipal | null | undefined;
-    if (principal && body.model && !isModelAllowed(principal, body.model)) {
+    const adminCfg = await getAdminConfig(c.env);
+    if (adminCfg.customProviders) {
+      for (const cp of Object.values(adminCfg.customProviders)) {
+        registerCustomProvider(cp.id, cp as any);
+      }
+    }
+    if (principal && body.model && !isRequestModelAllowed(body.model, adminCfg, principal)) {
       return forbidden(body.model);
     }
     const openAIBody = formatAnthropicToOpenAI(body);
     const stream = body.stream ?? false;
-    const response = await dispatchWithCascade(openAIBody, c.env, c.executionCtx as any, principal as any);
+    const response = await dispatchWithCascade(openAIBody, c.env, safeExecutionCtx(c) as any, principal as any);
+    if (!response.ok && response.status === 403) {
+      return response;
+    }
     if (stream) {
       const transformer = createOpenAIToAnthropicTransformStream(body.model);
       const outStream = response.body ? response.body.pipeThrough(transformer) : null;
@@ -228,7 +262,13 @@ app.post("/v1/responses", async (c) => {
   const body = (await c.req.json()) as Record<string, unknown>;
   const principal = c.get("principal") as import("./admin/auth").AuthPrincipal | null | undefined;
   const model = body.model as string;
-  if (principal && model && !isModelAllowed(principal, model)) {
+  const adminCfg = await getAdminConfig(c.env);
+  if (adminCfg.customProviders) {
+    for (const cp of Object.values(adminCfg.customProviders)) {
+      registerCustomProvider(cp.id, cp as any);
+    }
+  }
+  if (principal && model && !isRequestModelAllowed(model, adminCfg, principal)) {
     return forbidden(model);
   }
   const chatReq: ChatCompletionRequest = {
@@ -240,7 +280,7 @@ app.post("/v1/responses", async (c) => {
     max_tokens: (body.max_output_tokens as number | undefined) || (body.max_tokens as number | undefined),
     stream: body.stream as boolean | undefined,
   };
-  return dispatchWithCascade(chatReq, c.env, c.executionCtx as any, principal as any);
+  return dispatchWithCascade(chatReq, c.env, safeExecutionCtx(c) as any, principal as any);
 });
 
 // POST /v1/search
@@ -278,6 +318,19 @@ app.post("/v1/audio/transcriptions", handleAudioTranscriptions);
 app.post("/v1/audio/translations", handleAudioTranslations);
 
 // OAuth — Antigravity / Google Cloud Code Assist
+app.get("/api/oauth/antigravity/authorize-url", async (c) => {
+  const redirectUri = "http://127.0.0.1:443/callback";
+  const { clientId } = await getAntigravityOAuthCredentials(c.env);
+
+  const state = crypto.randomUUID();
+  if (c.env.OMNI_KEYS) {
+    await c.env.OMNI_KEYS.put(`oauth_state:${state}`, "1", { expirationTtl: 600 });
+  }
+
+  const authUrl = getAntigravityAuthUrl(redirectUri, state, clientId);
+  return c.json({ ok: true, authUrl, state, redirectUri });
+});
+
 app.get("/api/oauth/antigravity/authorize", async (c) => {
   const redirectUri = "http://127.0.0.1:443/callback";
   const { clientId } = await getAntigravityOAuthCredentials(c.env);
@@ -324,8 +377,9 @@ app.get("/api/oauth/antigravity/callback", async (c) => {
       <div style="max-width:440px;margin:0 auto;background:#262626;border:1px solid #333;border-radius:14px;padding:2rem">
         <h2 style="color:#22c55e;margin:0 0 0.75rem">Google Account Connected</h2>
         <p style="color:#9ca3af;margin:0 0 1.25rem;font-size:14px">${tokens.email ? `Account: <b style="color:#ededed">${tokens.email}</b> · ` : ""}GCP Project: <code>${tokens.project_id ?? "auto"}</code></p>
-        <a href="/providers" style="display:inline-block;background:#E56A4A;color:#fff;text-decoration:none;padding:0.6rem 1.2rem;border-radius:10px;font-weight:600;font-size:14px">Back to Providers</a>
+        <a href="/providers/antigravity" style="display:inline-block;background:#E56A4A;color:#fff;text-decoration:none;padding:0.6rem 1.2rem;border-radius:10px;font-weight:600;font-size:14px">Back to Antigravity</a>
       </div>
+      <script>try{window.opener&&window.opener.postMessage({type:"antigravity_oauth_success"},"*")}catch(e){}</script>
     </body></html>`);
   } catch (err: unknown) {
     return c.text(`Token exchange error: ${err instanceof Error ? err.message : String(err)}`, 500);
@@ -342,6 +396,10 @@ app.post("/api/oauth/antigravity/import", async (c) => {
     try {
       const url = new URL(inputStr.startsWith("http") ? inputStr : `http://dummy?${inputStr}`);
       const code = url.searchParams.get("code") || inputStr;
+      const state = url.searchParams.get("state");
+      if (state && c.env.OMNI_KEYS) {
+        await c.env.OMNI_KEYS.delete(`oauth_state:${state}`).catch(() => {});
+      }
       const redirectUri = "http://127.0.0.1:443/callback";
       const { clientId, clientSecret } = await getAntigravityOAuthCredentials(c.env);
       const tokens = await exchangeAntigravityCode(code, redirectUri, clientId, clientSecret);

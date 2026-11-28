@@ -1,5 +1,6 @@
 import type { Context } from "hono";
 import { getAdminConfig } from "./store";
+import { normalizeProviderId } from "@/config/providerAliases";
 import type { EnvBindings } from "@/types/provider";
 
 // AUTH_TOKEN resolution order:
@@ -9,7 +10,14 @@ import type { EnvBindings } from "@/types/provider";
 
 export type AuthPrincipal =
   | { kind: "master"; id: "master" }
-  | { kind: "virtual"; id: string; name: string; allowedModels: string[]; rpmLimit?: number };
+  | {
+      kind: "virtual";
+      id: string;
+      name: string;
+      restricted?: boolean;
+      allowedModels: string[];
+      rpmLimit?: number;
+    };
 
 type AnyCtx = Context<{ Bindings: EnvBindings; Variables: any }>;
 
@@ -42,6 +50,7 @@ export async function resolvePrincipal(
         kind: "virtual",
         id: vk.id,
         name: vk.name,
+        restricted: vk.restricted,
         allowedModels: vk.allowedModels || [],
         rpmLimit: vk.rpmLimit,
       };
@@ -65,15 +74,75 @@ export function forbidden(reason = "Access denied"): Response {
   );
 }
 
-export function isModelAllowed(principal: AuthPrincipal, model: string): boolean {
-  if (principal.kind === "master") return true;
-  if (!principal.allowedModels || principal.allowedModels.length === 0) return true;
-  return principal.allowedModels.some((pattern) => {
+export function isPrincipalRestricted(principal?: AuthPrincipal | null): boolean {
+  if (!principal || principal.kind === "master") return false;
+  if (principal.restricted === true) return true;
+  if (principal.restricted === false) return false;
+  const list = principal.allowedModels || [];
+  if (list.length === 0 || list.includes("*")) return false;
+  return true;
+}
+
+export function isModelAllowed(
+  principal: AuthPrincipal,
+  model: string,
+  providerId?: string
+): boolean {
+  if (!isPrincipalRestricted(principal)) return true;
+  const list = principal.kind === "virtual" ? principal.allowedModels || [] : [];
+  if (list.length === 0) return false;
+
+  const rawModel = (model || "").trim();
+  const normProvider = providerId ? normalizeProviderId(providerId).toLowerCase() : "";
+  const cleanSubModel =
+    normProvider && rawModel.toLowerCase().startsWith(`${normProvider}/`)
+      ? rawModel.slice(normProvider.length + 1)
+      : rawModel;
+
+  return list.some((rawPattern) => {
+    const pattern = (rawPattern || "").trim();
+    if (!pattern) return false;
     if (pattern === "*") return true;
+
     if (pattern.endsWith("/*")) {
-      return model.startsWith(pattern.slice(0, -1));
+      const rawPrefix = pattern.slice(0, -2);
+      const normPrefix = normalizeProviderId(rawPrefix).toLowerCase();
+      if (normProvider) {
+        return normProvider === normPrefix;
+      }
+      const lowerModel = rawModel.toLowerCase();
+      return (
+        lowerModel.startsWith(`${rawPrefix.toLowerCase()}/`) ||
+        lowerModel.startsWith(`${normPrefix}/`)
+      );
     }
-    return model === pattern;
+
+    const lowerPattern = pattern.toLowerCase();
+    const lowerModel = rawModel.toLowerCase();
+    if (lowerModel === lowerPattern) return true;
+
+    if (normProvider) {
+      const fullCanonical = `${normProvider}/${cleanSubModel}`.toLowerCase();
+      if (fullCanonical === lowerPattern) return true;
+
+      const slashIdx = pattern.indexOf("/");
+      if (slashIdx !== -1) {
+        const patProv = normalizeProviderId(pattern.slice(0, slashIdx)).toLowerCase();
+        const patModel = pattern.slice(slashIdx + 1).toLowerCase();
+        if (patProv === normProvider && patModel === cleanSubModel.toLowerCase()) {
+          return true;
+        }
+      }
+    } else {
+      const slashIdx = pattern.indexOf("/");
+      if (slashIdx !== -1) {
+        const patProv = normalizeProviderId(pattern.slice(0, slashIdx)).toLowerCase();
+        const patModel = pattern.slice(slashIdx + 1).toLowerCase();
+        if (`${patProv}/${patModel}` === lowerModel) return true;
+      }
+    }
+
+    return false;
   });
 }
 

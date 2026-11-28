@@ -38,7 +38,7 @@ describe("Admin API & SPA Assets Routing", () => {
     invalidateCache();
   });
 
-  it("creates, updates, and deletes virtual keys with budget fields", async () => {
+  it("creates, lists, updates, and deletes virtual keys with restricted access", async () => {
     const { env } = createMockEnv();
 
     const createRes = await app.request(
@@ -48,33 +48,51 @@ describe("Admin API & SPA Assets Routing", () => {
         headers: authHeaders,
         body: JSON.stringify({
           name: "CI Runner",
+          restricted: true,
           allowedModels: ["groq/*"],
           rpmLimit: 30,
-          dailyBudgetUsd: 2.5,
-          monthlyBudgetUsd: 25,
         }),
       },
       env
     );
     expect(createRes.status).toBe(200);
-    const created = (await createRes.json()) as { ok: boolean; key: { id: string; key: string; dailyBudgetUsd: number } };
+    const created = (await createRes.json()) as {
+      ok: boolean;
+      key: { id: string; key: string; restricted: boolean; allowedModels: string[]; rpmLimit: number };
+    };
     expect(created.ok).toBe(true);
     expect(created.key.key).toMatch(/^sk-vr-/);
-    expect(created.key.dailyBudgetUsd).toBe(2.5);
+    expect(created.key.restricted).toBe(true);
+    expect(created.key.allowedModels).toEqual(["groq/*"]);
+    expect(created.key.rpmLimit).toBe(30);
+    expect((created.key as any).dailyBudgetUsd).toBeUndefined();
+    expect((created.key as any).monthlyBudgetUsd).toBeUndefined();
+
+    const listRes = await app.request("/api/admin/virtual-keys", { headers: authHeaders }, env);
+    expect(listRes.status).toBe(200);
+    const listed = (await listRes.json()) as {
+      keys: Array<{ id: string; key: string; restricted: boolean; allowedModels: string[] }>;
+    };
+    expect(listed.keys).toHaveLength(1);
+    expect(listed.keys[0].key).toBe(created.key.key);
+    expect(listed.keys[0].restricted).toBe(true);
 
     const patchRes = await app.request(
       `/api/admin/virtual-keys/${created.key.id}`,
       {
         method: "PATCH",
         headers: authHeaders,
-        body: JSON.stringify({ enabled: false, monthlyBudgetUsd: 40 }),
+        body: JSON.stringify({ enabled: false, restricted: false, allowedModels: ["*"] }),
       },
       env
     );
     expect(patchRes.status).toBe(200);
-    const patched = (await patchRes.json()) as { key: { enabled: boolean; monthlyBudgetUsd: number } };
+    const patched = (await patchRes.json()) as {
+      key: { enabled: boolean; restricted: boolean; allowedModels: string[] };
+    };
     expect(patched.key.enabled).toBe(false);
-    expect(patched.key.monthlyBudgetUsd).toBe(40);
+    expect(patched.key.restricted).toBe(false);
+    expect(patched.key.allowedModels).toEqual(["*"]);
 
     const delRes = await app.request(
       `/api/admin/virtual-keys/${created.key.id}`,
@@ -82,6 +100,31 @@ describe("Admin API & SPA Assets Routing", () => {
       env
     );
     expect(delRes.status).toBe(200);
+  });
+
+  it("returns Antigravity OAuth authorize URL JSON for master admin", async () => {
+    const { env } = createMockEnv();
+
+    const unauthRes = await app.request("/api/oauth/antigravity/authorize-url", {}, env);
+    expect(unauthRes.status).toBe(401);
+
+    const res = await app.request(
+      "/api/oauth/antigravity/authorize-url",
+      { headers: authHeaders },
+      env
+    );
+    expect(res.status).toBe(200);
+    const data = (await res.json()) as {
+      ok: boolean;
+      authUrl: string;
+      state: string;
+      redirectUri: string;
+    };
+    expect(data.ok).toBe(true);
+    expect(data.state).toBeTruthy();
+    expect(data.redirectUri).toBe("http://127.0.0.1:443/callback");
+    expect(data.authUrl).toContain("accounts.google.com");
+    expect(data.authUrl).toContain(encodeURIComponent(data.state));
   });
 
   it("deletes provider keys by index without exposing cleartext keys", async () => {

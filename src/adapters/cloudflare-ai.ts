@@ -12,7 +12,7 @@ export async function executeCloudflareAI(
     throw new Error("Cloudflare Workers AI binding (env.AI) is not configured on this Worker.");
   }
 
-  let cfModel = modelName;
+  let cfModel = modelName.replace(/^cloudflare-ai\//, "");
   if (!cfModel.startsWith("@cf/")) {
     cfModel = "@cf/meta/llama-3.3-70b-instruct-fp8-fast";
   }

@@ -13,12 +13,17 @@ import { injectToolCallingPrompt, postProcessEmulatedResponse, completionToSSE }
 import { withDeadline, UpstreamTimeout, boundedInt } from "./resilience";
 import { enforceRateLimit } from "./rateLimiter";
 import { getCachedResponse, cacheResponse } from "./responseCache";
-import { recordUsage, checkBudget } from "./costTracker";
+import { recordUsage } from "./costTracker";
 import { isProviderAvailable, recordProviderFailure, recordProviderSuccess } from "./circuitBreaker";
 import type { ChatCompletionRequest } from "@/types/openai";
 import type { EnvBindings } from "@/types/provider";
 import type { AdminConfig } from "@/admin/store";
-import type { AuthPrincipal } from "@/admin/auth";
+import {
+  forbidden,
+  isModelAllowed,
+  isPrincipalRestricted,
+  type AuthPrincipal,
+} from "@/admin/auth";
 
 function isCandidateAllowed(provider: string, modelName: string, adminCfg?: AdminConfig): boolean {
   if (!adminCfg) return true;
@@ -31,13 +36,17 @@ function isCandidateAllowed(provider: string, modelName: string, adminCfg?: Admi
 
 export function resolveCandidates(
   request: ChatCompletionRequest,
-  adminCfg?: AdminConfig
+  adminCfg?: AdminConfig,
+  principal?: AuthPrincipal | null
 ): { candidates: TargetCandidate[]; comboStrategy?: string } {
   const model = (request.model || "").trim();
   if (!model) return { candidates: [] };
 
   // 1. Smart combos
   if (adminCfg?.combos?.[model]?.enabled) {
+    if (principal && !isModelAllowed(principal, model)) {
+      return { candidates: [] };
+    }
     const combo = adminCfg.combos[model];
     const validTargets = combo.targets
       .filter((t) => isCandidateAllowed(t.provider, t.model, adminCfg))
@@ -61,7 +70,10 @@ export function resolveCandidates(
   // 2. Explicit Cloudflare Workers AI prefix (@cf/...)
   if (model.startsWith("@cf/")) {
     const provider = "cloudflare-ai";
-    if (isCandidateAllowed(provider, model, adminCfg)) {
+    if (
+      isCandidateAllowed(provider, model, adminCfg) &&
+      (!principal || isModelAllowed(principal, model, provider))
+    ) {
       const enriched = enrichModelMetadata(provider, model);
       return {
         candidates: [
@@ -108,8 +120,12 @@ export function resolveCandidates(
         isCustomGenericProvider || provAllModels.includes(subModel) || provAllModels.includes(model);
 
       if (subModelInCatalog) {
-        if (isCandidateAllowed(providerId, model, adminCfg) && isCandidateAllowed(providerId, subModel, adminCfg)) {
-          const normalizedModel = providerId === rawPrefix ? model : `${providerId}/${subModel}`;
+        const normalizedModel = providerId === rawPrefix ? model : `${providerId}/${subModel}`;
+        if (
+          isCandidateAllowed(providerId, model, adminCfg) &&
+          isCandidateAllowed(providerId, subModel, adminCfg) &&
+          (!principal || isModelAllowed(principal, normalizedModel, providerId))
+        ) {
           const enriched = enrichModelMetadata(providerId, subModel);
           return {
             candidates: [
@@ -131,6 +147,7 @@ export function resolveCandidates(
   // 4. Unprefixed model: search active built-in providers
   for (const [pId, prov] of Object.entries(PROVIDER_REGISTRY)) {
     if (!isCandidateAllowed(pId, model, adminCfg)) continue;
+    if (principal && !isModelAllowed(principal, model, pId)) continue;
 
     const baseModels = prov.models?.length > 0 ? prov.models : getStaticCatalog(pId);
     const customModels = adminCfg?.customModels?.[pId] || [];
@@ -154,6 +171,7 @@ export function resolveCandidates(
   if (adminCfg?.customProviders) {
     for (const [cpId, cp] of Object.entries(adminCfg.customProviders)) {
       if (!isCandidateAllowed(cpId, model, adminCfg)) continue;
+      if (principal && !isModelAllowed(principal, model, cpId)) continue;
       const allModels = [...(cp.models || []), ...(adminCfg.customModels?.[cpId] || [])];
       if (allModels.includes(model)) {
         return {
@@ -173,6 +191,24 @@ export function resolveCandidates(
 
   // 6. No silent fallback to gpt-4o: return empty list -> 400 Bad Request
   return { candidates: [] };
+}
+
+export function isRequestModelAllowed(
+  model: string,
+  adminCfg: AdminConfig,
+  principal?: AuthPrincipal | null
+): boolean {
+  if (!principal || !isPrincipalRestricted(principal)) return true;
+  const trimmed = (model || "").trim();
+  if (!trimmed) return false;
+  if (adminCfg.combos?.[trimmed]?.enabled) {
+    return isModelAllowed(principal, trimmed);
+  }
+  const { candidates } = resolveCandidates({ model: trimmed, messages: [] }, adminCfg, principal);
+  if (candidates.length > 0) return true;
+  const unrestricted = resolveCandidates({ model: trimmed, messages: [] }, adminCfg);
+  if (unrestricted.candidates.length > 0) return false;
+  return isModelAllowed(principal, trimmed);
 }
 
 function sanitiseError(raw: string, provider: string, status: number): string {
@@ -206,6 +242,9 @@ export async function dispatchWithCascade(
   }
 
   if (principal) {
+    if (request.model && !isRequestModelAllowed(request.model, adminCfg, principal)) {
+      return forbidden(request.model);
+    }
     const rlBlocked = await enforceRateLimit(
       env,
       principal,
@@ -213,24 +252,12 @@ export async function dispatchWithCascade(
       adminCfg.gatewaySettings?.enableQuotaSharing
     );
     if (rlBlocked) return rlBlocked;
-
-    const budget =
-      principal.kind === "virtual"
-        ? {
-            dailyLimitUsd: adminCfg.virtualKeys?.[principal.id]?.dailyBudgetUsd,
-            monthlyLimitUsd: adminCfg.virtualKeys?.[principal.id]?.monthlyBudgetUsd,
-          }
-        : undefined;
-    if (budget) {
-      const budgetBlocked = await checkBudget(env, principal, budget);
-      if (budgetBlocked) return budgetBlocked;
-    }
   }
 
   const cached = await getCachedResponse(request);
   if (cached) return cached;
 
-  const { candidates, comboStrategy } = resolveCandidates(request, adminCfg);
+  const { candidates, comboStrategy } = resolveCandidates(request, adminCfg, principal);
   if (candidates.length === 0) {
     return Response.json(
       {

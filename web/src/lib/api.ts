@@ -92,10 +92,9 @@ export interface VirtualKeyItem {
   createdAt: string;
   requestsCount: number;
   lastUsedAt?: string;
+  restricted?: boolean;
   allowedModels: string[];
   rpmLimit?: number;
-  dailyBudgetUsd?: number;
-  monthlyBudgetUsd?: number;
   enabled: boolean;
 }
 

@@ -691,22 +691,28 @@ adminRouter.post("/search/test", async (c) => {
 });
 
 // ---------------------------------------------------------------------------
-// Virtual keys — token returned ONCE on creation, masked on GET
+// Virtual keys — protected by master AUTH_TOKEN
 // ---------------------------------------------------------------------------
+function isVirtualKeyRestricted(vk: { restricted?: boolean; allowedModels?: string[] }): boolean {
+  if (typeof vk.restricted === "boolean") return vk.restricted;
+  const list = vk.allowedModels || [];
+  return list.length > 0 && !list.includes("*");
+}
+
 adminRouter.get("/virtual-keys", async (c) => {
   const cfg = await getAdminConfig(c.env);
   return c.json({
     keys: Object.values(cfg.virtualKeys || {}).map((vk) => ({
       id: vk.id,
       name: vk.name,
+      key: vk.id,
       keyPreview: maskSecret(vk.id),
       createdAt: vk.createdAt,
       requestsCount: vk.totalRequests || 0,
       lastUsedAt: vk.lastUsedAt,
-      allowedModels: vk.allowedModels,
+      restricted: isVirtualKeyRestricted(vk),
+      allowedModels: vk.allowedModels || [],
       rpmLimit: vk.rpmLimit,
-      dailyBudgetUsd: vk.dailyBudgetUsd,
-      monthlyBudgetUsd: vk.monthlyBudgetUsd,
       enabled: vk.enabled,
     })),
   });
@@ -715,24 +721,32 @@ adminRouter.get("/virtual-keys", async (c) => {
 adminRouter.post("/virtual-keys", async (c) => {
   const body = (await c.req.json()) as {
     name?: string;
+    restricted?: boolean;
     allowedModels?: string[];
     rpmLimit?: number;
-    dailyBudgetUsd?: number;
-    monthlyBudgetUsd?: number;
   };
   const name = body.name?.trim() || "EdgeRouter Client";
   const keyId = "sk-vr-" + crypto.randomUUID().replace(/-/g, "").slice(0, 24);
-  const allowed = body.allowedModels?.length ? body.allowedModels : ["*"];
+  const hasExplicitRestricted = typeof body.restricted === "boolean";
+  const restricted = hasExplicitRestricted
+    ? Boolean(body.restricted)
+    : Boolean(body.allowedModels?.length && !body.allowedModels.includes("*"));
+  const allowed = restricted
+    ? Array.isArray(body.allowedModels)
+      ? body.allowedModels.map((s) => s.trim()).filter(Boolean)
+      : []
+    : body.allowedModels?.length
+      ? body.allowedModels
+      : ["*"];
   const createdAt = new Date().toISOString();
   await mutateAdminConfig(c.env, (cfg) => {
     cfg.virtualKeys[keyId] = {
       id: keyId,
       name,
       createdAt,
+      restricted,
       allowedModels: allowed,
       rpmLimit: body.rpmLimit,
-      dailyBudgetUsd: body.dailyBudgetUsd,
-      monthlyBudgetUsd: body.monthlyBudgetUsd,
       totalRequests: 0,
       enabled: true,
     };
@@ -746,10 +760,9 @@ adminRouter.post("/virtual-keys", async (c) => {
       keyPreview: maskSecret(keyId),
       createdAt,
       requestsCount: 0,
+      restricted,
       allowedModels: allowed,
       rpmLimit: body.rpmLimit,
-      dailyBudgetUsd: body.dailyBudgetUsd,
-      monthlyBudgetUsd: body.monthlyBudgetUsd,
       enabled: true,
     },
   });
@@ -760,20 +773,23 @@ adminRouter.patch("/virtual-keys/:id", async (c) => {
   const body = (await c.req.json()) as {
     name?: string;
     enabled?: boolean;
+    restricted?: boolean;
     allowedModels?: string[];
     rpmLimit?: number | null;
-    dailyBudgetUsd?: number | null;
-    monthlyBudgetUsd?: number | null;
   };
   const cfg = await mutateAdminConfig(c.env, (cfg) => {
     const v = cfg.virtualKeys[id];
     if (!v) return;
     if (typeof body.name === "string" && body.name.trim()) v.name = body.name.trim();
     if (typeof body.enabled === "boolean") v.enabled = body.enabled;
-    if (body.allowedModels) v.allowedModels = body.allowedModels;
+    if (typeof body.restricted === "boolean") v.restricted = body.restricted;
+    if (Array.isArray(body.allowedModels)) {
+      v.allowedModels = body.allowedModels.map((s) => s.trim()).filter(Boolean);
+      if (typeof body.restricted !== "boolean") {
+        v.restricted = v.allowedModels.length > 0 && !v.allowedModels.includes("*");
+      }
+    }
     if (body.rpmLimit !== undefined) v.rpmLimit = body.rpmLimit ?? undefined;
-    if (body.dailyBudgetUsd !== undefined) v.dailyBudgetUsd = body.dailyBudgetUsd ?? undefined;
-    if (body.monthlyBudgetUsd !== undefined) v.monthlyBudgetUsd = body.monthlyBudgetUsd ?? undefined;
   });
   const v = cfg.virtualKeys[id];
   if (!v) return c.json({ error: { message: "Virtual key not found", type: "not_found" } }, 404);
@@ -782,12 +798,12 @@ adminRouter.patch("/virtual-keys/:id", async (c) => {
     key: {
       id: v.id,
       name: v.name,
+      key: v.id,
       keyPreview: maskSecret(v.id),
       enabled: v.enabled,
-      allowedModels: v.allowedModels,
+      restricted: isVirtualKeyRestricted(v),
+      allowedModels: v.allowedModels || [],
       rpmLimit: v.rpmLimit,
-      dailyBudgetUsd: v.dailyBudgetUsd,
-      monthlyBudgetUsd: v.monthlyBudgetUsd,
     },
   });
 });

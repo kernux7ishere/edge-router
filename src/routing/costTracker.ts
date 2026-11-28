@@ -3,7 +3,7 @@ import type { AuthPrincipal } from "@/admin/auth";
 import { getProviderConfig } from "@/config/providers";
 
 /**
- * Cost tracking and budget enforcement using Cloudflare KV.
+ * Usage and cost tracking using Cloudflare KV.
  * Tracks total tokens and estimated cost per virtual key and master principal.
  */
 
@@ -14,11 +14,6 @@ export interface UsageRecord {
   estimatedCostUsd: number;
   requestCount: number;
   lastUpdated: number;
-}
-
-interface BudgetConfig {
-  dailyLimitUsd?: number;
-  monthlyLimitUsd?: number;
 }
 
 function usageKey(scope: string, id: string, period: string): string {
@@ -83,50 +78,6 @@ export async function recordUsage(
       await kv.put(key, JSON.stringify(record), { expirationTtl: ttl });
     } catch {}
   }
-}
-
-export async function checkBudget(
-  env: EnvBindings,
-  principal: AuthPrincipal,
-  budget?: BudgetConfig
-): Promise<Response | null> {
-  if (!budget || (!budget.dailyLimitUsd && !budget.monthlyLimitUsd)) return null;
-  const kv = env.OMNI_CACHE;
-  if (!kv) return null;
-
-  const periods = getCurrentPeriods();
-  const scope = principal.kind === "virtual" ? principal.id : "master";
-
-  try {
-    if (budget.dailyLimitUsd) {
-      const key = usageKey(scope, "day", periods.day);
-      const raw = await kv.get(key);
-      if (raw) {
-        const record: UsageRecord = JSON.parse(raw);
-        if (record.estimatedCostUsd >= budget.dailyLimitUsd) {
-          return Response.json(
-            { error: { message: `Daily budget exceeded ($${budget.dailyLimitUsd.toFixed(2)})`, type: "budget_exceeded" } },
-            { status: 402 }
-          );
-        }
-      }
-    }
-    if (budget.monthlyLimitUsd) {
-      const key = usageKey(scope, "month", periods.month);
-      const raw = await kv.get(key);
-      if (raw) {
-        const record: UsageRecord = JSON.parse(raw);
-        if (record.estimatedCostUsd >= budget.monthlyLimitUsd) {
-          return Response.json(
-            { error: { message: `Monthly budget exceeded ($${budget.monthlyLimitUsd.toFixed(2)})`, type: "budget_exceeded" } },
-            { status: 402 }
-          );
-        }
-      }
-    }
-  } catch {}
-
-  return null;
 }
 
 export async function getUsageSummary(
