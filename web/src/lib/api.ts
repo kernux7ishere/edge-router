@@ -54,6 +54,16 @@ export async function apiFetch<T = any>(
   return data as T;
 }
 
+export interface ProviderCredentialItem {
+  id: string;
+  index: number;
+  name: string;
+  maskedKey: string;
+  priority: number;
+  enabled: boolean;
+  createdAt?: string;
+}
+
 export interface ProviderItem {
   id: string;
   name: string;
@@ -72,6 +82,7 @@ export interface ProviderItem {
   supportsVision: boolean;
   keyCount: number;
   keys: string[];
+  credentials?: ProviderCredentialItem[];
 }
 
 export interface AdminConfigResponse {
@@ -95,6 +106,8 @@ export interface VirtualKeyItem {
   restricted?: boolean;
   allowedModels: string[];
   rpmLimit?: number;
+  dailyBudgetUsd?: number;
+  monthlyBudgetUsd?: number;
   enabled: boolean;
 }
 
@@ -119,10 +132,52 @@ export interface ComboConfig {
 export interface AntigravityAccount {
   index: number;
   id: string;
+  name?: string;
   email: string;
   projectId: string;
   maskedToken: string;
   connectedAt: string;
+  priority?: number;
+  enabled?: boolean;
+}
+
+export interface QuotaRow {
+  key: string;
+  name: string;
+  used: number;
+  total: number;
+  remainingPercentage: number;
+  resetAt: string | null;
+  unlimited?: boolean;
+  isCreditBalance?: boolean;
+  currency?: string;
+  unit?: string;
+}
+
+export interface QuotaConnectionSummary {
+  connectionId: string;
+  provider: string;
+  providerName: string;
+  index: number;
+  name: string;
+  email?: string;
+  maskedKey: string;
+  priority: number;
+  enabled: boolean;
+  authType: string;
+  isEnv?: boolean;
+  quotaSupported: boolean;
+}
+
+export interface ConnectionQuotaResult {
+  connectionId: string;
+  provider: string;
+  plan?: string;
+  quotas: QuotaRow[];
+  quotaSupported: boolean;
+  message?: string;
+  error?: string;
+  fetchedAt: string;
 }
 
 export interface AntigravityStatusResponse {

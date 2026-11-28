@@ -5,7 +5,12 @@ import { getStaticCatalog, listAllAvailableModels } from "@/config/modelRegistry
 import { PROVIDER_REGISTRY } from "@/config/providers";
 
 export interface ProviderCredential {
+  id?: string;
   apiKey: string;
+  name?: string;
+  priority?: number;
+  enabled?: boolean;
+  createdAt?: string;
 }
 
 // =============================================================================
@@ -60,6 +65,8 @@ export interface VirtualApiKey {
   restricted?: boolean;
   allowedModels: string[];
   rpmLimit?: number;
+  dailyBudgetUsd?: number;
+  monthlyBudgetUsd?: number;
   totalRequests: number;
   lastUsedAt?: string;
   enabled: boolean;
@@ -648,18 +655,37 @@ export function slugifyProviderId(name: string): string {
 
 const inMemoryCredentials: Record<string, ProviderCredential[]> = {};
 
+function normalizeCredentialEntry(item: Partial<ProviderCredential>, fallbackIndex?: number): ProviderCredential | null {
+  const apiKey = typeof item?.apiKey === "string" ? item.apiKey.trim() : "";
+  if (!apiKey) return null;
+  const priority =
+    typeof item.priority === "number" && Number.isFinite(item.priority)
+      ? Math.max(1, Math.floor(item.priority))
+      : fallbackIndex !== undefined
+        ? fallbackIndex + 1
+        : undefined;
+  return {
+    ...(item.id ? { id: String(item.id).trim() } : {}),
+    apiKey,
+    ...(typeof item.name === "string" && item.name.trim() ? { name: item.name.trim() } : {}),
+    ...(priority !== undefined ? { priority } : {}),
+    enabled: item.enabled !== false,
+    ...(typeof item.createdAt === "string" && item.createdAt ? { createdAt: item.createdAt } : {}),
+  };
+}
+
 export async function getStoredProviderCredentials(env: EnvBindings, providerId: string): Promise<ProviderCredential[]> {
   providerId = normalizeProviderId(providerId);
   const kv = env.OMNI_KEYS;
-  if (!kv) return inMemoryCredentials[providerId] || [];
+  if (!kv) return (inMemoryCredentials[providerId] || []).map((c) => ({ ...c }));
   const raw = await kv.get("credentials_" + providerId);
   if (raw) {
     try {
       const parsed = JSON.parse(raw) as ProviderCredential[];
       if (Array.isArray(parsed)) {
         return parsed
-          .filter((item) => item && typeof item.apiKey === "string" && item.apiKey.trim())
-          .map((item) => ({ apiKey: item.apiKey.trim() }));
+          .map((item, idx) => normalizeCredentialEntry(item, idx))
+          .filter((item): item is ProviderCredential => Boolean(item));
       }
     } catch {}
   }
@@ -668,7 +694,7 @@ export async function getStoredProviderCredentials(env: EnvBindings, providerId:
     .split(",")
     .map((apiKey) => apiKey.trim())
     .filter(Boolean)
-    .map((apiKey) => ({ apiKey }));
+    .map((apiKey, idx) => ({ apiKey, priority: idx + 1, enabled: true }));
 }
 
 export async function setStoredProviderCredentials(
@@ -679,8 +705,16 @@ export async function setStoredProviderCredentials(
   providerId = normalizeProviderId(providerId);
   const kv = env.OMNI_KEYS;
   const clean = credentials
-    .map((item) => ({ apiKey: item.apiKey.trim() }))
-    .filter((item) => item.apiKey);
+    .map((item, idx): ProviderCredential | null => {
+      const norm = normalizeCredentialEntry(item, idx);
+      if (!norm) return null;
+      return {
+        ...norm,
+        id: norm.id || crypto.randomUUID().replace(/-/g, "").slice(0, 12),
+        createdAt: norm.createdAt || new Date().toISOString(),
+      };
+    })
+    .filter((item): item is ProviderCredential => Boolean(item));
   const unique = Array.from(new Map(clean.map((item) => [item.apiKey, item])).values());
   if (!kv) {
     inMemoryCredentials[providerId] = unique;
@@ -727,15 +761,20 @@ export async function appendProviderCredentials(
     if (/^Q\.Ab8/i.test(key)) {
       key = "A" + key;
     }
+    const entry: ProviderCredential = {
+      ...item,
+      apiKey: key,
+      enabled: item.enabled !== false,
+    };
     if (providerId === "gemini" && key.startsWith("gsk_")) {
-      (rerouted["groq"] ||= []).push({ apiKey: key });
+      (rerouted["groq"] ||= []).push(entry);
       continue;
     }
     if (providerId === "groq" && (/^AQ\./i.test(key) || key.startsWith("AIza"))) {
-      (rerouted["gemini"] ||= []).push({ apiKey: key });
+      (rerouted["gemini"] ||= []).push(entry);
       continue;
     }
-    ownCredentials.push({ apiKey: key });
+    ownCredentials.push(entry);
   }
 
   for (const [targetProvider, creds] of Object.entries(rerouted)) {
@@ -746,16 +785,93 @@ export async function appendProviderCredentials(
   if (ownCredentials.length === 0) {
     return existing;
   }
-  const merged = Array.from(
-    new Map(
-      [...existing, ...ownCredentials]
-        .map((item) => ({ apiKey: item.apiKey.trim() }))
-        .filter((item) => item.apiKey)
-        .map((item) => [item.apiKey, item])
-    ).values()
-  );
+  const maxPriority = existing.reduce((max, c, idx) => Math.max(max, c.priority ?? idx + 1), 0);
+  const byKey = new Map<string, ProviderCredential>();
+  existing.forEach((item, idx) => {
+    byKey.set(item.apiKey, {
+      ...item,
+      priority: item.priority ?? idx + 1,
+      enabled: item.enabled !== false,
+    });
+  });
+  let nextPriority = maxPriority + 1;
+  for (const item of ownCredentials) {
+    const prev = byKey.get(item.apiKey);
+    if (prev) {
+      byKey.set(item.apiKey, {
+        ...prev,
+        ...(item.name ? { name: item.name } : {}),
+        ...(typeof item.priority === "number" ? { priority: item.priority } : {}),
+        ...(typeof item.enabled === "boolean" ? { enabled: item.enabled } : {}),
+      });
+    } else {
+      byKey.set(item.apiKey, {
+        ...item,
+        id: item.id || crypto.randomUUID().replace(/-/g, "").slice(0, 12),
+        priority: typeof item.priority === "number" ? item.priority : nextPriority++,
+        enabled: item.enabled !== false,
+        createdAt: item.createdAt || new Date().toISOString(),
+      });
+    }
+  }
+  const merged = Array.from(byKey.values());
   await setStoredProviderCredentials(env, providerId, merged);
-  return merged;
+  return await getStoredProviderCredentials(env, providerId);
+}
+
+export async function updateProviderCredential(
+  env: EnvBindings,
+  providerId: string,
+  target: { id?: string; index?: number },
+  patch: { name?: string; priority?: number; enabled?: boolean; apiKey?: string }
+): Promise<ProviderCredential[] | null> {
+  providerId = normalizeProviderId(providerId);
+  const existing = await getStoredProviderCredentials(env, providerId);
+  const targetIdx = existing.findIndex((item, idx) => {
+    if (target.id && (item.id === target.id || `idx_${idx}` === target.id)) return true;
+    if (typeof target.index === "number" && idx === target.index) return true;
+    return false;
+  });
+  if (targetIdx === -1) return null;
+
+  const current = existing[targetIdx];
+  const nextApiKey = typeof patch.apiKey === "string" && patch.apiKey.trim() ? patch.apiKey.trim() : current.apiKey;
+  const updated = existing.map((item, idx) => {
+    if (idx !== targetIdx) return item;
+    return {
+      ...item,
+      apiKey: nextApiKey,
+      ...(patch.name !== undefined ? { name: patch.name.trim() || undefined } : {}),
+      ...(typeof patch.priority === "number" && Number.isFinite(patch.priority)
+        ? { priority: Math.max(1, Math.floor(patch.priority)) }
+        : {}),
+      ...(typeof patch.enabled === "boolean" ? { enabled: patch.enabled } : {}),
+    };
+  });
+  await setStoredProviderCredentials(env, providerId, updated);
+  return await getStoredProviderCredentials(env, providerId);
+}
+
+export async function reorderProviderCredentials(
+  env: EnvBindings,
+  providerId: string,
+  updates: Array<{ id?: string; index?: number; priority: number }>
+): Promise<ProviderCredential[]> {
+  providerId = normalizeProviderId(providerId);
+  const existing = await getStoredProviderCredentials(env, providerId);
+  const next = existing.map((item, idx) => {
+    const match = updates.find(
+      (u) => (u.id && (item.id === u.id || `idx_${idx}` === u.id)) || (typeof u.index === "number" && u.index === idx)
+    );
+    if (!match) return item;
+    return {
+      ...item,
+      priority: Math.max(1, Math.floor(match.priority)),
+    };
+  });
+  next.sort((a, b) => (a.priority ?? 999) - (b.priority ?? 999));
+  await setStoredProviderCredentials(env, providerId, next);
+  return await getStoredProviderCredentials(env, providerId);
 }
 
 export async function appendProviderKeys(env: EnvBindings, providerId: string, newKeys: string[]): Promise<string[]> {

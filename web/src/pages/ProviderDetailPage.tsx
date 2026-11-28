@@ -2,8 +2,10 @@ import { useCallback, useEffect, useMemo, useState } from "react";
 import {
   apiFetch,
   type AdminConfigResponse,
+  type AntigravityAccount,
   type AntigravityStatusResponse,
   type ModelTestResult,
+  type ProviderCredentialItem,
   type ProviderItem,
 } from "@web/lib/api";
 import { useI18n } from "@web/i18n";
@@ -16,6 +18,8 @@ import Toggle from "@web/components/ui/Toggle";
 import Modal, { ConfirmModal } from "@web/components/ui/Modal";
 import ProviderIcon from "@web/components/ui/ProviderIcon";
 import OAuthModal from "@web/components/providers/OAuthModal";
+import AddApiKeyModal from "@web/components/providers/AddApiKeyModal";
+import EditConnectionModal, { type EditableConnection } from "@web/components/providers/EditConnectionModal";
 
 export default function ProviderDetailPage({
   providerId,
@@ -33,10 +37,9 @@ export default function ProviderDetailPage({
   const [agyStatus, setAgyStatus] = useState<AntigravityStatusResponse | null>(null);
   const [loading, setLoading] = useState(true);
 
-  // API Keys state
-  const [showAddKeys, setShowAddKeys] = useState(false);
-  const [newKeysText, setNewKeysText] = useState("");
-  const [savingKeys, setSavingKeys] = useState(false);
+  // API Keys modals
+  const [addKeyModalOpen, setAddKeyModalOpen] = useState(false);
+  const [editingConnection, setEditingConnection] = useState<EditableConnection | null>(null);
 
   // Antigravity OAuth state
   const [oauthModalOpen, setOauthModalOpen] = useState(false);
@@ -61,6 +64,7 @@ export default function ProviderDetailPage({
     models: string[];
   } | null>(null);
   const [testing, setTesting] = useState(false);
+  const [testingModelId, setTestingModelId] = useState<string | null>(null);
   const [testResults, setTestResults] = useState<Record<string, ModelTestResult>>({});
   const [copiedModel, setCopiedModel] = useState("");
   const [batchToggling, setBatchToggling] = useState(false);
@@ -95,8 +99,8 @@ export default function ProviderDetailPage({
     setTestResults({});
     setModelSearch("");
     setNewModel("");
-    setNewKeysText("");
-    setShowAddKeys(false);
+    setAddKeyModalOpen(false);
+    setEditingConnection(null);
     loadAll();
   }, [providerId, loadAll]);
 
@@ -106,6 +110,29 @@ export default function ProviderDetailPage({
   );
 
   const modelStates = config?.modelStates || {};
+
+  const sortedCredentials: ProviderCredentialItem[] = useMemo(() => {
+    if (!provider) return [];
+    const list: ProviderCredentialItem[] =
+      provider.credentials && provider.credentials.length > 0
+        ? provider.credentials
+        : (provider.keys || []).map((maskedKey, idx) => ({
+            id: `idx_${idx}`,
+            index: idx,
+            name: `Key #${idx + 1}`,
+            maskedKey,
+            priority: idx + 1,
+            enabled: true,
+          }));
+    return [...list].sort((a, b) => (a.priority ?? 1) - (b.priority ?? 1) || a.index - b.index);
+  }, [provider]);
+
+  const sortedAgyAccounts: AntigravityAccount[] = useMemo(() => {
+    const list = agyStatus?.accounts || [];
+    return [...list].sort(
+      (a, b) => (a.priority ?? a.index + 1) - (b.priority ?? b.index + 1) || a.index - b.index
+    );
+  }, [agyStatus]);
 
   const handleToggleProvider = async (enabled: boolean) => {
     if (!provider) return;
@@ -129,27 +156,43 @@ export default function ProviderDetailPage({
     }
   };
 
-  const handleAddKeys = async () => {
+  const handleToggleCredential = async (
+    target: { id: string; index: number },
+    enabled: boolean
+  ) => {
     if (!provider) return;
-    const keys = newKeysText
-      .split(/[\n,]+/)
-      .map((s) => s.trim())
-      .filter(Boolean);
-    if (keys.length === 0) return;
-    setSavingKeys(true);
     try {
       await apiFetch(`/api/admin/providers/${encodeURIComponent(provider.id)}/keys`, {
-        method: "POST",
-        body: JSON.stringify({ keys }),
+        method: "PATCH",
+        body: JSON.stringify({ id: target.id, index: target.index, enabled }),
       });
-      setNewKeysText("");
-      setShowAddKeys(false);
-      notify("success", `Added ${keys.length} key(s)`);
       await loadAll();
     } catch (err: any) {
-      notify("error", err.message || "Failed to add keys");
-    } finally {
-      setSavingKeys(false);
+      notify("error", err.message || "Failed to update connection");
+    }
+  };
+
+  const handleSwapPriority = async (
+    items: Array<{ id: string; index: number; priority?: number }>,
+    posA: number,
+    posB: number
+  ) => {
+    if (!provider || posA < 0 || posB < 0 || posA >= items.length || posB >= items.length) return;
+    const reordered = [...items];
+    [reordered[posA], reordered[posB]] = [reordered[posB], reordered[posA]];
+    const payload = reordered.map((item, idx) => ({
+      id: item.id,
+      index: item.index,
+      priority: idx + 1,
+    }));
+    try {
+      await apiFetch(`/api/admin/providers/${encodeURIComponent(provider.id)}/keys`, {
+        method: "PATCH",
+        body: JSON.stringify({ reorder: payload }),
+      });
+      await loadAll();
+    } catch (err: any) {
+      notify("error", err.message || "Failed to reorder priority");
     }
   };
 
@@ -297,7 +340,9 @@ export default function ProviderDetailPage({
 
   const handleTestModels = async (modelsToTest?: string[]) => {
     if (!provider) return;
-    setTesting(true);
+    const singleModel = modelsToTest?.length === 1 ? modelsToTest[0] : null;
+    if (singleModel) setTestingModelId(singleModel);
+    else setTesting(true);
     try {
       const res = await apiFetch<{ results: ModelTestResult[] }>(
         `/api/admin/providers/${encodeURIComponent(provider.id)}/test-models`,
@@ -317,6 +362,7 @@ export default function ProviderDetailPage({
       notify("error", err.message || "Model test failed");
     } finally {
       setTesting(false);
+      setTestingModelId(null);
     }
   };
 
@@ -403,7 +449,10 @@ export default function ProviderDetailPage({
     );
     const q = modelSearch.trim().toLowerCase();
     if (!q) return all;
-    return all.filter((m) => m.toLowerCase().includes(q));
+    return all.filter((m) => {
+      const full = m.startsWith(`${provider.id}/`) ? m : `${provider.id}/${m}`;
+      return m.toLowerCase().includes(q) || full.toLowerCase().includes(q);
+    });
   }, [provider, syncInfo, modelSearch]);
 
   if (loading) {
@@ -425,8 +474,10 @@ export default function ProviderDetailPage({
 
   const connectionCount = isAntigravity
     ? Math.max(provider.keyCount, agyStatus?.accountCount || 0)
-    : provider.keyCount;
+    : sortedCredentials.length;
   const isKeyless = provider.id === "cloudflare-ai" || provider.id === "pollinations";
+  const nextPriority =
+    sortedCredentials.reduce((max, c) => Math.max(max, c.priority ?? 1), 0) + 1;
 
   return (
     <div className="flex flex-col gap-6">
@@ -448,7 +499,7 @@ export default function ProviderDetailPage({
             <ProviderIcon providerId={provider.id} size={48} />
             <div className="min-w-0">
               <div className="flex flex-wrap items-center gap-2">
-                <h1 className="text-xl sm:text-2xl font-bold text-text-main truncate">
+                <h1 className="text-xl sm:text-2xl font-bold text-text-main break-words">
                   {provider.name}
                 </h1>
                 {provider.authType === "oauth" && (
@@ -497,7 +548,7 @@ export default function ProviderDetailPage({
               >
                 {t("providers.oauthConfig")}
               </Button>
-              {(agyStatus?.accounts.length || 0) > 0 && (
+              {sortedAgyAccounts.length > 0 && (
                 <Button
                   size="sm"
                   variant="ghost"
@@ -513,7 +564,7 @@ export default function ProviderDetailPage({
             </div>
           ) : (
             <div className="flex flex-wrap items-center gap-2">
-              {provider.keys.length > 0 && (
+              {sortedCredentials.length > 0 && (
                 <Button
                   size="sm"
                   variant="ghost"
@@ -523,11 +574,7 @@ export default function ProviderDetailPage({
                   {t("providers.clearAllKeys")}
                 </Button>
               )}
-              <Button
-                size="sm"
-                icon="add"
-                onClick={() => setShowAddKeys((prev) => !prev)}
-              >
+              <Button size="sm" icon="add" onClick={() => setAddKeyModalOpen(true)}>
                 {t("common.add")}
               </Button>
             </div>
@@ -535,7 +582,7 @@ export default function ProviderDetailPage({
         }
       >
         {isAntigravity ? (
-          !agyStatus || agyStatus.accounts.length === 0 ? (
+          sortedAgyAccounts.length === 0 ? (
             <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 py-3 px-4 rounded-xl border border-dashed border-border">
               <div className="flex items-center gap-3">
                 <div className="inline-flex items-center justify-center w-9 h-9 rounded-full bg-primary/10 text-primary shrink-0">
@@ -556,49 +603,114 @@ export default function ProviderDetailPage({
             </div>
           ) : (
             <div className="flex flex-col gap-2.5">
-              {agyStatus.maskedClientId && (
+              {agyStatus?.maskedClientId && (
                 <p className="text-xs text-text-muted">
                   OAuth Client: <code className="font-mono">{agyStatus.maskedClientId}</code>
                 </p>
               )}
               <div className="divide-y divide-border-subtle border border-border-subtle rounded-xl">
-                {agyStatus.accounts.map((acc) => (
-                  <div
-                    key={acc.id}
-                    className="flex items-center justify-between gap-3 px-3.5 py-3"
-                  >
-                    <div className="flex items-center gap-3 min-w-0">
-                      <ProviderIcon providerId="antigravity" size={28} />
-                      <div className="min-w-0">
-                        <div className="flex items-center gap-2 flex-wrap">
-                          <span className="text-sm font-medium text-text-main truncate">
-                            {acc.email || `Account #${acc.index + 1}`}
-                          </span>
-                          <Badge variant="success" size="sm" dot>
-                            {t("common.active")}
-                          </Badge>
+                {sortedAgyAccounts.map((acc, pos) => {
+                  const isEnabled = acc.enabled !== false;
+                  const priority = acc.priority ?? pos + 1;
+                  return (
+                    <div
+                      key={acc.id}
+                      className={`flex flex-col sm:flex-row sm:items-center justify-between gap-3 px-3.5 py-3 ${
+                        isEnabled ? "" : "opacity-60"
+                      }`}
+                    >
+                      <div className="flex items-center gap-2.5 min-w-0">
+                        <div className="flex flex-col shrink-0">
+                          <button
+                            type="button"
+                            disabled={pos === 0}
+                            onClick={() => handleSwapPriority(sortedAgyAccounts, pos, pos - 1)}
+                            className={`p-0.5 rounded ${
+                              pos === 0
+                                ? "text-text-muted/30 cursor-not-allowed"
+                                : "text-text-muted hover:text-primary hover:bg-surface-2 cursor-pointer"
+                            }`}
+                            title="Move up"
+                          >
+                            <span className="material-symbols-outlined text-[16px]">
+                              keyboard_arrow_up
+                            </span>
+                          </button>
+                          <button
+                            type="button"
+                            disabled={pos === sortedAgyAccounts.length - 1}
+                            onClick={() => handleSwapPriority(sortedAgyAccounts, pos, pos + 1)}
+                            className={`p-0.5 rounded ${
+                              pos === sortedAgyAccounts.length - 1
+                                ? "text-text-muted/30 cursor-not-allowed"
+                                : "text-text-muted hover:text-primary hover:bg-surface-2 cursor-pointer"
+                            }`}
+                            title="Move down"
+                          >
+                            <span className="material-symbols-outlined text-[16px]">
+                              keyboard_arrow_down
+                            </span>
+                          </button>
                         </div>
-                        <div className="text-xs font-mono text-text-muted truncate">
-                          {acc.projectId} · {acc.maskedToken}
+                        <ProviderIcon providerId="antigravity" size={28} />
+                        <div className="min-w-0">
+                          <div className="flex items-center gap-2 flex-wrap">
+                            <span className="text-sm font-medium text-text-main truncate">
+                              {acc.name || acc.email || `Account #${acc.index + 1}`}
+                            </span>
+                            <Badge variant={isEnabled ? "success" : "default"} size="sm" dot>
+                              {isEnabled ? t("common.active") : t("common.disabled")}
+                            </Badge>
+                            <span className="text-xs font-mono text-text-muted">#{priority}</span>
+                          </div>
+                          <div className="text-xs font-mono text-text-muted truncate">
+                            {acc.email ? `${acc.email} · ` : ""}
+                            {acc.projectId} · {acc.maskedToken}
+                          </div>
                         </div>
                       </div>
+                      <div className="flex items-center gap-1.5 shrink-0 self-end sm:self-center">
+                        <Toggle
+                          size="sm"
+                          checked={isEnabled}
+                          onChange={(val) =>
+                            handleToggleCredential({ id: acc.id, index: acc.index }, val)
+                          }
+                        />
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setEditingConnection({
+                              id: acc.id,
+                              index: acc.index,
+                              name: acc.name || acc.email || `Account #${acc.index + 1}`,
+                              priority,
+                              email: acc.email,
+                            })
+                          }
+                          className="p-1.5 rounded-lg text-text-muted hover:text-text-main hover:bg-surface-2 transition-colors cursor-pointer"
+                          title={t("common.edit")}
+                        >
+                          <span className="material-symbols-outlined text-[18px]">edit</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => handleRemoveAgyAccount(acc.id)}
+                          className="p-1.5 rounded-lg text-text-muted hover:text-red-500 hover:bg-red-500/10 transition-colors cursor-pointer"
+                          title={t("common.remove")}
+                        >
+                          <span className="material-symbols-outlined text-[18px]">delete</span>
+                        </button>
+                      </div>
                     </div>
-                    <button
-                      type="button"
-                      onClick={() => handleRemoveAgyAccount(acc.id)}
-                      className="p-1.5 rounded-lg text-text-muted hover:text-red-500 hover:bg-red-500/10 transition-colors shrink-0 cursor-pointer"
-                      title={t("common.remove")}
-                    >
-                      <span className="material-symbols-outlined text-[18px]">delete</span>
-                    </button>
-                  </div>
-                ))}
+                  );
+                })}
               </div>
             </div>
           )
         ) : (
           <div className="flex flex-col gap-4">
-            {isKeyless && provider.keys.length === 0 && !showAddKeys && (
+            {isKeyless && sortedCredentials.length === 0 && (
               <div className="flex items-center gap-2.5 px-3.5 py-2.5 rounded-xl bg-primary/8 border border-primary/20 text-xs text-text-muted">
                 <span className="material-symbols-outlined text-primary text-[16px]">info</span>
                 <span>
@@ -609,65 +721,115 @@ export default function ProviderDetailPage({
               </div>
             )}
 
-            {(showAddKeys || (!isKeyless && provider.keys.length === 0)) && (
-              <div className="flex flex-col gap-2 p-3.5 rounded-xl bg-surface-2/50 border border-border-subtle">
-                <label className="text-xs font-medium text-text-main">
-                  {t("providers.addKeysLabel")}
-                </label>
-                <textarea
-                  rows={3}
-                  placeholder="sk-..., gsk_..., AIza..."
-                  value={newKeysText}
-                  onChange={(e) => setNewKeysText(e.target.value)}
-                  className="w-full py-2 px-3 text-sm font-mono text-text-main bg-surface rounded-[10px] border border-border-subtle focus:outline-none focus:ring-2 focus:ring-brand-500/30"
-                />
-                <div className="flex items-center gap-2">
-                  <Button
-                    size="sm"
-                    icon="add"
-                    onClick={handleAddKeys}
-                    loading={savingKeys}
-                    disabled={!newKeysText.trim()}
-                  >
-                    {t("providers.addKeysBtn")}
-                  </Button>
-                  {showAddKeys && (
-                    <Button size="sm" variant="ghost" onClick={() => setShowAddKeys(false)}>
-                      {t("common.cancel")}
-                    </Button>
-                  )}
-                </div>
-              </div>
-            )}
-
-            {provider.keys.length > 0 ? (
+            {sortedCredentials.length > 0 ? (
               <div className="divide-y divide-border-subtle border border-border-subtle rounded-xl">
-                {provider.keys.map((masked, idx) => (
+                {sortedCredentials.map((cred, pos) => (
                   <div
-                    key={`${masked}-${idx}`}
-                    className="flex items-center justify-between px-3.5 py-2.5"
+                    key={cred.id}
+                    className={`flex flex-col sm:flex-row sm:items-center justify-between gap-3 px-3.5 py-2.5 ${
+                      cred.enabled ? "" : "opacity-60"
+                    }`}
                   >
-                    <div className="flex items-center gap-2.5">
-                      <span className="text-xs text-text-muted font-mono">#{idx + 1}</span>
-                      <code className="text-xs sm:text-sm font-mono text-text-main">{masked}</code>
-                      <Badge variant="success" size="sm" dot>
-                        {t("common.active")}
-                      </Badge>
+                    <div className="flex items-center gap-2.5 min-w-0">
+                      <div className="flex flex-col shrink-0">
+                        <button
+                          type="button"
+                          disabled={pos === 0}
+                          onClick={() => handleSwapPriority(sortedCredentials, pos, pos - 1)}
+                          className={`p-0.5 rounded ${
+                            pos === 0
+                              ? "text-text-muted/30 cursor-not-allowed"
+                              : "text-text-muted hover:text-primary hover:bg-surface-2 cursor-pointer"
+                          }`}
+                          title="Move up"
+                        >
+                          <span className="material-symbols-outlined text-[16px]">
+                            keyboard_arrow_up
+                          </span>
+                        </button>
+                        <button
+                          type="button"
+                          disabled={pos === sortedCredentials.length - 1}
+                          onClick={() => handleSwapPriority(sortedCredentials, pos, pos + 1)}
+                          className={`p-0.5 rounded ${
+                            pos === sortedCredentials.length - 1
+                              ? "text-text-muted/30 cursor-not-allowed"
+                              : "text-text-muted hover:text-primary hover:bg-surface-2 cursor-pointer"
+                          }`}
+                          title="Move down"
+                        >
+                          <span className="material-symbols-outlined text-[16px]">
+                            keyboard_arrow_down
+                          </span>
+                        </button>
+                      </div>
+                      <span className="material-symbols-outlined text-[18px] text-text-muted shrink-0">
+                        key
+                      </span>
+                      <div className="min-w-0">
+                        <div className="flex items-center gap-2 flex-wrap">
+                          <span className="text-sm font-medium text-text-main truncate">
+                            {cred.name}
+                          </span>
+                          <Badge variant={cred.enabled ? "success" : "default"} size="sm" dot>
+                            {cred.enabled ? t("common.active") : t("common.disabled")}
+                          </Badge>
+                          <span className="text-xs font-mono text-text-muted">
+                            #{cred.priority}
+                          </span>
+                        </div>
+                        <code className="text-xs font-mono text-text-muted">{cred.maskedKey}</code>
+                      </div>
                     </div>
-                    <button
-                      type="button"
-                      onClick={() => handleRemoveKeyIndex(idx)}
-                      className="p-1.5 rounded-lg text-text-muted hover:text-red-500 hover:bg-red-500/10 transition-colors cursor-pointer"
-                      title={t("common.remove")}
-                    >
-                      <span className="material-symbols-outlined text-[18px]">delete</span>
-                    </button>
+
+                    <div className="flex items-center gap-1.5 shrink-0 self-end sm:self-center">
+                      <Toggle
+                        size="sm"
+                        checked={cred.enabled}
+                        onChange={(val) =>
+                          handleToggleCredential({ id: cred.id, index: cred.index }, val)
+                        }
+                      />
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setEditingConnection({
+                            id: cred.id,
+                            index: cred.index,
+                            name: cred.name,
+                            priority: cred.priority,
+                          })
+                        }
+                        className="p-1.5 rounded-lg text-text-muted hover:text-text-main hover:bg-surface-2 transition-colors cursor-pointer"
+                        title={t("common.edit")}
+                      >
+                        <span className="material-symbols-outlined text-[18px]">edit</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => handleRemoveKeyIndex(cred.index)}
+                        className="p-1.5 rounded-lg text-text-muted hover:text-red-500 hover:bg-red-500/10 transition-colors cursor-pointer"
+                        title={t("common.remove")}
+                      >
+                        <span className="material-symbols-outlined text-[18px]">delete</span>
+                      </button>
+                    </div>
                   </div>
                 ))}
               </div>
             ) : (
               !isKeyless && (
-                <p className="text-xs text-text-muted">{t("providers.noKeysStored")}</p>
+                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 py-3 px-4 rounded-xl border border-dashed border-border">
+                  <div className="flex items-center gap-3">
+                    <div className="inline-flex items-center justify-center w-9 h-9 rounded-full bg-primary/10 text-primary shrink-0">
+                      <span className="material-symbols-outlined text-[18px]">key</span>
+                    </div>
+                    <p className="text-sm text-text-muted">{t("providers.noKeysStored")}</p>
+                  </div>
+                  <Button size="sm" icon="add" onClick={() => setAddKeyModalOpen(true)}>
+                    {t("common.add")}
+                  </Button>
+                </div>
               )
             )}
           </div>
@@ -703,7 +865,7 @@ export default function ProviderDetailPage({
             {!provider.isBuiltIn && (
               <Button
                 size="sm"
-                variant="danger"
+                variant="secondary"
                 icon="delete"
                 onClick={() => setConfirmDeleteProvider(true)}
               >
@@ -731,8 +893,8 @@ export default function ProviderDetailPage({
             </Button>
             <Button
               size="sm"
-              variant="primary"
-              icon="play_arrow"
+              variant="secondary"
+              icon="science"
               onClick={() => handleTestModels()}
               loading={testing}
             >
@@ -742,7 +904,8 @@ export default function ProviderDetailPage({
               <>
                 <Button
                   size="sm"
-                  variant="ghost"
+                  variant="secondary"
+                  icon="restart_alt"
                   onClick={() => handleBatchToggleModels(true)}
                   disabled={batchToggling}
                 >
@@ -750,7 +913,8 @@ export default function ProviderDetailPage({
                 </Button>
                 <Button
                   size="sm"
-                  variant="ghost"
+                  variant="secondary"
+                  icon="block"
                   onClick={() => handleBatchToggleModels(false)}
                   disabled={batchToggling}
                 >
@@ -792,6 +956,7 @@ export default function ProviderDetailPage({
               />
               <Button
                 size="md"
+                variant="secondary"
                 icon="add"
                 onClick={() => handleAddModel()}
                 disabled={!newModel.trim()}
@@ -810,6 +975,8 @@ export default function ProviderDetailPage({
                 const isEnabled = modelStates[`${provider.id}/${m}`]?.enabled !== false;
                 const tr = testResults[m];
                 const isCopied = copiedModel === m;
+                const isRowTesting = testingModelId === m;
+                const fullModelId = m.startsWith(`${provider.id}/`) ? m : `${provider.id}/${m}`;
 
                 return (
                   <div
@@ -820,8 +987,8 @@ export default function ProviderDetailPage({
                   >
                     <div className="min-w-0 flex-1">
                       <div className="flex items-center gap-2 flex-wrap">
-                        <code className="text-xs sm:text-sm font-mono text-text-main truncate">
-                          {m}
+                        <code className="text-xs sm:text-sm font-mono text-text-main break-all sm:truncate">
+                          {fullModelId}
                         </code>
                         {!isKnown && (
                           <Badge variant="info" size="sm">
@@ -842,7 +1009,7 @@ export default function ProviderDetailPage({
                       )}
                     </div>
 
-                    <div className="flex items-center gap-2 shrink-0">
+                    <div className="flex items-center gap-1.5 shrink-0">
                       <button
                         type="button"
                         onClick={() => handleCopyModel(m)}
@@ -853,14 +1020,21 @@ export default function ProviderDetailPage({
                           {isCopied ? "check" : "content_copy"}
                         </span>
                       </button>
-                      <Button
-                        size="xs"
-                        variant="ghost"
-                        icon="bolt"
+                      <button
+                        type="button"
                         onClick={() => handleTestModels([m])}
-                        disabled={testing}
+                        disabled={testing || isRowTesting}
+                        className="p-1.5 rounded-lg text-text-muted hover:text-primary hover:bg-surface-2 transition-colors cursor-pointer disabled:opacity-50"
                         title="Test model"
-                      />
+                      >
+                        <span
+                          className={`material-symbols-outlined text-[16px] ${
+                            isRowTesting ? "animate-spin" : ""
+                          }`}
+                        >
+                          {isRowTesting ? "progress_activity" : "science"}
+                        </span>
+                      </button>
                       {isKnown ? (
                         <Toggle
                           size="sm"
@@ -880,6 +1054,29 @@ export default function ProviderDetailPage({
           </div>
         </div>
       </Card>
+
+      {/* Add API Key Modal */}
+      {!isAntigravity && (
+        <AddApiKeyModal
+          isOpen={addKeyModalOpen}
+          providerId={provider.id}
+          providerName={provider.name}
+          defaultPriority={nextPriority}
+          existingNames={sortedCredentials.map((c) => c.name)}
+          onSaved={loadAll}
+          onClose={() => setAddKeyModalOpen(false)}
+        />
+      )}
+
+      {/* Edit Connection Modal */}
+      <EditConnectionModal
+        isOpen={Boolean(editingConnection)}
+        providerId={provider.id}
+        isOAuth={isAntigravity}
+        connection={editingConnection}
+        onSaved={loadAll}
+        onClose={() => setEditingConnection(null)}
+      />
 
       {/* Antigravity OAuth Modal */}
       {isAntigravity && (

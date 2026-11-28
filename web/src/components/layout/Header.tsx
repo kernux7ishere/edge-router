@@ -7,6 +7,7 @@ const PAGE_META: Record<PageId, { titleKey: TranslationKey; descKey: Translation
   providers: { titleKey: "page.providers.title", descKey: "page.providers.desc", icon: "dns" },
   combos: { titleKey: "page.combos.title", descKey: "page.combos.desc", icon: "layers" },
   usage: { titleKey: "page.usage.title", descKey: "page.usage.desc", icon: "bar_chart" },
+  quota: { titleKey: "page.quota.title", descKey: "page.quota.desc", icon: "data_usage" },
   "cli-tools": { titleKey: "page.cliTools.title", descKey: "page.cliTools.desc", icon: "terminal" },
   settings: { titleKey: "page.settings.title", descKey: "page.settings.desc", icon: "settings" },
 };

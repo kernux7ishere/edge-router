@@ -17,10 +17,11 @@ import ProvidersPage from "@web/pages/ProvidersPage";
 import ProviderDetailPage from "@web/pages/ProviderDetailPage";
 import CombosPage from "@web/pages/CombosPage";
 import UsagePage from "@web/pages/UsagePage";
+import QuotaPage from "@web/pages/QuotaPage";
 import CliToolsPage from "@web/pages/CliToolsPage";
 import SettingsPage from "@web/pages/SettingsPage";
 
-const VALID_PAGES: PageId[] = ["endpoint", "providers", "combos", "usage", "cli-tools", "settings"];
+const VALID_PAGES: PageId[] = ["endpoint", "providers", "combos", "usage", "quota", "cli-tools", "settings"];
 
 function routeFromPath(pathname: string): { page: PageId; providerId: string | null } {
   const clean = pathname.replace(/^\/+|\/+$/g, "");
@@ -161,6 +162,7 @@ function AppShell() {
         ))}
       {activePage === "combos" && <CombosPage />}
       {activePage === "usage" && <UsagePage />}
+      {activePage === "quota" && <QuotaPage />}
       {activePage === "cli-tools" && <CliToolsPage />}
       {activePage === "settings" && <SettingsPage />}
     </DashboardLayout>

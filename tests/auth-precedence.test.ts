@@ -621,5 +621,57 @@ describe("Auth Precedence & Fail-Closed Security (KV vs Worker env.AUTH_TOKEN)",
       expect(modelsJson.data[0].id).toBe("omni-free");
       expect(modelsJson.data[0].owned_by).toBe("edgerouter-combos");
     });
+
+    it("enforces dailyBudgetUsd on virtual keys with HTTP 402", async () => {
+      const budgetedKey: VirtualApiKey = {
+        id: "sk-vr-budgeted00000000000006",
+        name: "Budgeted Key",
+        createdAt: "2026-11-28T00:00:00.000Z",
+        restricted: false,
+        allowedModels: ["*"],
+        dailyBudgetUsd: 1.0,
+        totalRequests: 0,
+        enabled: true,
+      };
+      const { env } = createTestEnv(
+        {
+          authToken: "master-token-123",
+          virtualKeys: { [budgetedKey.id]: budgetedKey },
+        },
+        undefined
+      );
+      const today = new Date().toISOString().slice(0, 10);
+      const usageKey = `usage:${budgetedKey.id}:day:${today}`;
+      (env.OMNI_CACHE as any).get = async (k: string) =>
+        k === usageKey
+          ? JSON.stringify({
+              promptTokens: 1000,
+              completionTokens: 1000,
+              totalTokens: 2000,
+              estimatedCostUsd: 1.25,
+              requestCount: 5,
+              lastUpdated: Date.now(),
+            })
+          : null;
+
+      const res = await app.request(
+        "/v1/chat/completions",
+        {
+          method: "POST",
+          headers: {
+            Authorization: `Bearer ${budgetedKey.id}`,
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify({
+            model: "gemini-3.8-flash",
+            messages: [{ role: "user", content: "hi" }],
+          }),
+        },
+        env
+      );
+      expect(res.status).toBe(402);
+      const body = (await res.json()) as { error: { type: string } };
+      expect(body.error.type).toBe("budget_exceeded");
+    });
   });
 });

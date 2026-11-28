@@ -1,32 +1,29 @@
 import { useState } from "react";
-import type { ComboConfig, ProviderItem, VirtualKeyItem } from "@web/lib/api";
+import type { ComboConfig, ProviderItem } from "@web/lib/api";
 import { useI18n } from "@web/i18n";
 import Toggle from "@web/components/ui/Toggle";
 import ModelSelectModal, { type SelectableModelItem } from "./ModelSelectModal";
 
 export default function KeyAccessControls({
-  apiKey,
+  keyName,
+  restricted,
+  allowedModels,
   providers,
   combos,
   onChange,
-  onRequestRestrict,
 }: {
-  apiKey: VirtualKeyItem;
+  keyName: string;
+  restricted: boolean;
+  allowedModels: string[];
   providers: ProviderItem[];
   combos: ComboConfig[];
   onChange: (next: { restricted: boolean; allowedModels: string[] }) => void;
-  onRequestRestrict: () => void;
 }) {
   const { t } = useI18n();
   const [pickerOpen, setPickerOpen] = useState(false);
 
-  const restricted =
-    typeof apiKey.restricted === "boolean"
-      ? apiKey.restricted
-      : Boolean(apiKey.allowedModels?.length && !apiKey.allowedModels.includes("*"));
-
   const allow = restricted
-    ? (apiKey.allowedModels || []).filter((entry) => entry && entry !== "*")
+    ? (allowedModels || []).filter((entry) => entry && entry !== "*")
     : [];
 
   const setAllow = (nextAllow: string[]) => {
@@ -63,24 +60,31 @@ export default function KeyAccessControls({
   };
 
   return (
-    <div className="mt-2.5">
-      <Toggle
-        size="sm"
-        checked={restricted}
-        label={t("endpoint.restrictAccess")}
-        onChange={(checked) => {
-          if (checked) {
-            onRequestRestrict();
-          } else {
-            onChange({ restricted: false, allowedModels: ["*"] });
-          }
-        }}
-      />
+    <div className="pt-3 border-t border-border-subtle flex flex-col gap-2.5">
+      <div className="flex items-center justify-between gap-3">
+        <span className="text-xs font-semibold uppercase tracking-wider text-text-muted">
+          {t("endpoint.modelAccess")}
+        </span>
+        <Toggle
+          size="sm"
+          checked={restricted}
+          label={t("endpoint.restrictAccess")}
+          onChange={(checked) => {
+            if (checked) {
+              onChange({ restricted: true, allowedModels: allow });
+            } else {
+              onChange({ restricted: false, allowedModels: ["*"] });
+            }
+          }}
+        />
+      </div>
 
-      {restricted && (
-        <div className="mt-2 flex flex-wrap items-center gap-1.5">
+      {!restricted ? (
+        <p className="text-xs text-text-muted">{t("endpoint.unrestrictedHint")}</p>
+      ) : (
+        <div className="p-3 rounded-xl bg-surface-2/60 border border-border-subtle flex flex-wrap items-center gap-1.5">
           {allow.length === 0 && (
-            <span className="text-xs text-amber-600 dark:text-amber-400">
+            <span className="text-xs text-amber-600 dark:text-amber-400 w-full mb-1">
               {t("endpoint.noAllowedModels")}
             </span>
           )}
@@ -122,7 +126,7 @@ export default function KeyAccessControls({
           onDeselectBatch={removeBatch}
           providers={providers}
           combos={combos}
-          title={`Allowed for "${apiKey.name}"`}
+          title={`Allowed for "${keyName || "API Key"}"`}
           addedModelValues={allow}
           closeOnSelect={false}
           allowProviderWildcard

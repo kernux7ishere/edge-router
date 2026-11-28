@@ -34,6 +34,12 @@ function maskKey(fullKey: string): string {
   return fullKey.slice(0, 6) + "•".repeat(Math.min(12, fullKey.length - 10)) + fullKey.slice(-4);
 }
 
+function isKeyRestricted(vk: VirtualKeyItem): boolean {
+  if (typeof vk.restricted === "boolean") return vk.restricted;
+  const list = vk.allowedModels || [];
+  return list.length > 0 && !list.includes("*");
+}
+
 function EndpointRow({
   label,
   path,
@@ -100,15 +106,18 @@ export default function EndpointPage() {
   const [editingKey, setEditingKey] = useState<VirtualKeyItem | null>(null);
   const [formName, setFormName] = useState("");
   const [formRpm, setFormRpm] = useState("");
+  const [formDailyBudget, setFormDailyBudget] = useState("");
+  const [formMonthlyBudget, setFormMonthlyBudget] = useState("");
+  const [formRestricted, setFormRestricted] = useState(false);
+  const [formAllowedModels, setFormAllowedModels] = useState<string[]>(["*"]);
   const [saving, setSaving] = useState(false);
 
   // One-time created key reveal
   const [revealedKey, setRevealedKey] = useState<string | null>(null);
 
-  // Confirm modals
+  // Confirm delete modal
   const [deleteTarget, setDeleteTarget] = useState<VirtualKeyItem | null>(null);
   const [deleting, setDeleting] = useState(false);
-  const [restrictTarget, setRestrictTarget] = useState<VirtualKeyItem | null>(null);
 
   const loadAll = async () => {
     try {
@@ -154,18 +163,37 @@ export default function EndpointPage() {
     setEditingKey(null);
     setFormName("");
     setFormRpm("");
+    setFormDailyBudget("");
+    setFormMonthlyBudget("");
+    setFormRestricted(false);
+    setFormAllowedModels(["*"]);
     setModalOpen(true);
   };
 
   const openEdit = (vk: VirtualKeyItem) => {
+    const restricted = isKeyRestricted(vk);
     setEditingKey(vk);
     setFormName(vk.name);
     setFormRpm(vk.rpmLimit ? String(vk.rpmLimit) : "");
+    setFormDailyBudget(vk.dailyBudgetUsd ? String(vk.dailyBudgetUsd) : "");
+    setFormMonthlyBudget(vk.monthlyBudgetUsd ? String(vk.monthlyBudgetUsd) : "");
+    setFormRestricted(restricted);
+    setFormAllowedModels(
+      restricted
+        ? (vk.allowedModels || []).filter((m) => m && m !== "*")
+        : ["*"]
+    );
     setModalOpen(true);
   };
 
   const handleSaveKey = async () => {
     const rpmLimit = formRpm.trim() ? Number(formRpm) : undefined;
+    const dailyBudgetUsd = formDailyBudget.trim() ? Number(formDailyBudget) : undefined;
+    const monthlyBudgetUsd = formMonthlyBudget.trim() ? Number(formMonthlyBudget) : undefined;
+    const allowedModels = formRestricted
+      ? formAllowedModels.filter((m) => m && m !== "*")
+      : ["*"];
+
     setSaving(true);
     try {
       if (editingKey) {
@@ -174,6 +202,10 @@ export default function EndpointPage() {
           body: JSON.stringify({
             name: formName.trim() || editingKey.name,
             rpmLimit: rpmLimit ?? null,
+            dailyBudgetUsd: dailyBudgetUsd ?? null,
+            monthlyBudgetUsd: monthlyBudgetUsd ?? null,
+            restricted: formRestricted,
+            allowedModels,
           }),
         });
         notify("success", "API key updated");
@@ -182,9 +214,11 @@ export default function EndpointPage() {
           method: "POST",
           body: JSON.stringify({
             name: formName.trim() || "EdgeRouter Client",
-            restricted: false,
-            allowedModels: ["*"],
+            restricted: formRestricted,
+            allowedModels,
             rpmLimit,
+            dailyBudgetUsd,
+            monthlyBudgetUsd,
           }),
         });
         if (res.key?.key) {
@@ -210,37 +244,6 @@ export default function EndpointPage() {
       setKeys((prev) => prev.map((k) => (k.id === vk.id ? { ...k, enabled } : k)));
     } catch (err: any) {
       notify("error", err.message || "Failed to update key");
-    }
-  };
-
-  const handleUpdateKeyAccess = async (
-    vk: VirtualKeyItem,
-    access: { restricted: boolean; allowedModels: string[] }
-  ) => {
-    try {
-      const res = await apiFetch<{ ok: boolean; key: VirtualKeyItem }>(
-        `/api/admin/virtual-keys/${encodeURIComponent(vk.id)}`,
-        {
-          method: "PATCH",
-          body: JSON.stringify({
-            restricted: access.restricted,
-            allowedModels: access.allowedModels,
-          }),
-        }
-      );
-      setKeys((prev) =>
-        prev.map((k) =>
-          k.id === vk.id
-            ? {
-                ...k,
-                restricted: res.key?.restricted ?? access.restricted,
-                allowedModels: res.key?.allowedModels ?? access.allowedModels,
-              }
-            : k
-        )
-      );
-    } catch (err: any) {
-      notify("error", err.message || "Failed to update key access");
     }
   };
 
@@ -304,7 +307,7 @@ export default function EndpointPage() {
         subtitle={t("endpoint.apiEndpointsDesc")}
         icon="api"
       >
-        <div className="grid grid-cols-1 md:grid-cols-2 gap-2">
+        <div className="grid grid-cols-1 lg:grid-cols-2 gap-2">
           {GATEWAY_ENDPOINTS.map((ep) => (
             <EndpointRow
               key={ep.path}
@@ -350,6 +353,11 @@ export default function EndpointPage() {
               const fullKey = vk.key || vk.id;
               const isVisible = visibleKeys.has(vk.id);
               const isKeyCopied = copiedId === `key:${vk.id}`;
+              const restricted = isKeyRestricted(vk);
+              const allowList = restricted
+                ? (vk.allowedModels || []).filter((m) => m && m !== "*")
+                : [];
+
               return (
                 <div
                   key={vk.id}
@@ -365,6 +373,21 @@ export default function EndpointPage() {
                           {vk.rpmLimit} RPM
                         </Badge>
                       ) : null}
+                      {vk.dailyBudgetUsd ? (
+                        <Badge variant="info" size="sm">
+                          ${vk.dailyBudgetUsd}/day
+                        </Badge>
+                      ) : null}
+                      {vk.monthlyBudgetUsd ? (
+                        <Badge variant="info" size="sm">
+                          ${vk.monthlyBudgetUsd}/mo
+                        </Badge>
+                      ) : null}
+                      {restricted && (
+                        <Badge variant="warning" size="sm">
+                          {t("endpoint.restrictedCount", { count: allowList.length })}
+                        </Badge>
+                      )}
                       {!vk.enabled && (
                         <Badge variant="warning" size="sm">
                           {t("common.inactive")}
@@ -403,14 +426,6 @@ export default function EndpointPage() {
                     <p className="text-xs text-text-muted mt-1">
                       Created {new Date(vk.createdAt).toLocaleDateString()}
                     </p>
-
-                    <KeyAccessControls
-                      apiKey={vk}
-                      providers={providers}
-                      combos={combos}
-                      onChange={(access) => handleUpdateKeyAccess(vk, access)}
-                      onRequestRestrict={() => setRestrictTarget(vk)}
-                    />
                   </div>
 
                   <div className="flex items-center gap-1.5 shrink-0 pt-0.5">
@@ -449,7 +464,8 @@ export default function EndpointPage() {
       <Modal
         isOpen={modalOpen}
         onClose={() => setModalOpen(false)}
-        title={editingKey ? t("common.edit") : t("endpoint.createKey")}
+        title={editingKey ? t("endpoint.editKey") : t("endpoint.createKey")}
+        size="lg"
         footer={
           <>
             <Button variant="ghost" onClick={() => setModalOpen(false)}>
@@ -468,34 +484,48 @@ export default function EndpointPage() {
             value={formName}
             onChange={(e) => setFormName(e.target.value)}
           />
-          <Input
-            label={t("endpoint.rpmLimit")}
-            type="number"
-            min={1}
-            placeholder="60"
-            value={formRpm}
-            onChange={(e) => setFormRpm(e.target.value)}
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+            <Input
+              label={t("endpoint.rpmLimit")}
+              type="number"
+              min={1}
+              placeholder="60"
+              value={formRpm}
+              onChange={(e) => setFormRpm(e.target.value)}
+            />
+            <Input
+              label={t("endpoint.dailyBudget")}
+              type="number"
+              step="0.01"
+              min={0}
+              placeholder="5.00"
+              value={formDailyBudget}
+              onChange={(e) => setFormDailyBudget(e.target.value)}
+            />
+            <Input
+              label={t("endpoint.monthlyBudget")}
+              type="number"
+              step="0.01"
+              min={0}
+              placeholder="50.00"
+              value={formMonthlyBudget}
+              onChange={(e) => setFormMonthlyBudget(e.target.value)}
+            />
+          </div>
+
+          <KeyAccessControls
+            keyName={formName || editingKey?.name || "API Key"}
+            restricted={formRestricted}
+            allowedModels={formAllowedModels}
+            providers={providers}
+            combos={combos}
+            onChange={(next) => {
+              setFormRestricted(next.restricted);
+              setFormAllowedModels(next.allowedModels);
+            }}
           />
         </div>
       </Modal>
-
-      {/* Restrict Access Confirm Modal */}
-      <ConfirmModal
-        isOpen={Boolean(restrictTarget)}
-        onClose={() => setRestrictTarget(null)}
-        onConfirm={async () => {
-          if (!restrictTarget) return;
-          const target = restrictTarget;
-          setRestrictTarget(null);
-          const existingAllow = (target.allowedModels || []).filter((m) => m && m !== "*");
-          await handleUpdateKeyAccess(target, { restricted: true, allowedModels: existingAllow });
-        }}
-        title={t("endpoint.restrictConfirmTitle")}
-        message={t("endpoint.restrictConfirmMsg", { name: restrictTarget?.name || "" })}
-        confirmText={t("common.confirm")}
-        cancelText={t("common.cancel")}
-        variant="primary"
-      />
 
       {/* Delete Key Confirm Modal */}
       <ConfirmModal

@@ -13,7 +13,7 @@ import { injectToolCallingPrompt, postProcessEmulatedResponse, completionToSSE }
 import { withDeadline, UpstreamTimeout, boundedInt } from "./resilience";
 import { enforceRateLimit } from "./rateLimiter";
 import { getCachedResponse, cacheResponse } from "./responseCache";
-import { recordUsage } from "./costTracker";
+import { recordUsage, checkBudget } from "./costTracker";
 import { isProviderAvailable, recordProviderFailure, recordProviderSuccess } from "./circuitBreaker";
 import type { ChatCompletionRequest } from "@/types/openai";
 import type { EnvBindings } from "@/types/provider";
@@ -252,6 +252,18 @@ export async function dispatchWithCascade(
       adminCfg.gatewaySettings?.enableQuotaSharing
     );
     if (rlBlocked) return rlBlocked;
+
+    const budget =
+      principal.kind === "virtual"
+        ? {
+            dailyLimitUsd: adminCfg.virtualKeys?.[principal.id]?.dailyBudgetUsd,
+            monthlyLimitUsd: adminCfg.virtualKeys?.[principal.id]?.monthlyBudgetUsd,
+          }
+        : undefined;
+    if (budget) {
+      const budgetBlocked = await checkBudget(env, principal, budget);
+      if (budgetBlocked) return budgetBlocked;
+    }
   }
 
   const cached = await getCachedResponse(request);

@@ -291,10 +291,13 @@ export async function getValidAntigravityAccessToken(
 export interface AntigravityAccountSummary {
   index: number;
   id: string;
+  name?: string;
   email: string;
   projectId: string;
   maskedToken: string;
   connectedAt: string;
+  priority: number;
+  enabled: boolean;
 }
 
 export async function upsertAntigravityAccount(
@@ -317,11 +320,19 @@ export async function upsertAntigravityAccount(
     const sameEmail = normEmail && parsed.email && parsed.email.toLowerCase() === normEmail;
     if (!replaced && (sameToken || sameEmail)) {
       replaced = true;
-      return { apiKey: payload };
+      return { ...item, apiKey: payload };
     }
     return item;
   });
-  if (!replaced) updated.push({ apiKey: payload });
+  if (!replaced) {
+    const maxPriority = existing.reduce((max, c, idx) => Math.max(max, c.priority ?? idx + 1), 0);
+    updated.push({
+      apiKey: payload,
+      name: (input.email || "").trim() || undefined,
+      priority: maxPriority + 1,
+      enabled: true,
+    });
+  }
   await setStoredProviderCredentials(env, "antigravity", updated);
 }
 
@@ -345,6 +356,7 @@ export async function listAntigravityAccounts(env: EnvBindings): Promise<Antigra
         if (resolved) {
           email = resolved;
           updatedCreds[i] = {
+            ...creds[i],
             apiKey: JSON.stringify({
               refresh_token: parsed.refreshToken,
               project_id: parsed.projectId || tok.projectId || "",
@@ -357,14 +369,17 @@ export async function listAntigravityAccounts(env: EnvBindings): Promise<Antigra
       } catch {}
     }
 
-    const id = parsed.refreshToken ? (await sha256Hex(parsed.refreshToken)).substring(0, 12) : `idx_${i}`;
+    const id = creds[i].id || (parsed.refreshToken ? (await sha256Hex(parsed.refreshToken)).substring(0, 12) : `idx_${i}`);
     summaries.push({
       index: i,
       id,
+      name: creds[i].name || email || `Account #${i + 1}`,
       email,
       projectId,
       maskedToken: parsed.refreshToken ? maskSecret(parsed.refreshToken) : "****",
       connectedAt: parsed.connectedAt,
+      priority: creds[i].priority ?? i + 1,
+      enabled: creds[i].enabled !== false,
     });
   }
 

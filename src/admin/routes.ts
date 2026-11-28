@@ -7,7 +7,10 @@ import {
   slugifyProviderId,
   appendProviderKeys,
   appendProviderCredentials,
+  getStoredProviderCredentials,
   setStoredProviderCredentials,
+  updateProviderCredential,
+  reorderProviderCredentials,
   removeProviderKeys,
   removeProviderKeyByIndex,
   getCustomProviderKeys,
@@ -26,6 +29,7 @@ import { getStaticCatalog } from "@/config/modelRegistry";
 import { normalizeProviderId } from "@/config/providerAliases";
 import { discoverModels } from "./modelDiscovery";
 import { classifyError, executeDirectProviderTest } from "./providerTest";
+import { fetchConnectionQuota, listQuotaConnections } from "./quotaTracker";
 
 export { classifyError, executeDirectProviderTest };
 
@@ -57,7 +61,8 @@ adminRouter.get("/config", async (c) => {
     const baseModels = rawBase.filter((m) => !removed.has(m));
     const mergedModels = [...baseModels, ...customModels.filter((m) => !baseModels.includes(m))];
     const finalModels = mergedModels.filter((m) => cfg.modelStates[id + "/" + m]?.enabled !== false);
-    const keys = await getCustomProviderKeys(c.env, id);
+    const storedCreds = await getStoredProviderCredentials(c.env, id);
+    const keys = storedCreds.map((item) => item.apiKey);
     const customBaseUrl =
       cfg.providerBaseUrls?.[id] || (id === "azure" ? c.env.AZURE_OPENAI_ENDPOINT : undefined);
     const effectiveBaseUrl = customBaseUrl || staticCfg.baseUrl || "";
@@ -79,11 +84,21 @@ adminRouter.get("/config", async (c) => {
       supportsVision: staticCfg.supportsVision,
       keyCount: keys.length,
       keys: keys.map(maskSecret),
+      credentials: storedCreds.map((item, idx) => ({
+        id: item.id || `idx_${idx}`,
+        index: idx,
+        name: item.name || `Key #${idx + 1}`,
+        maskedKey: maskSecret(item.apiKey),
+        priority: item.priority ?? idx + 1,
+        enabled: item.enabled !== false,
+        createdAt: item.createdAt,
+      })),
     };
   });
 
   const customPromises = Object.entries(cfg.customProviders).map(async ([id, cp]) => {
-    const keys = await getCustomProviderKeys(c.env, id);
+    const storedCreds = await getStoredProviderCredentials(c.env, id);
+    const keys = storedCreds.map((item) => item.apiKey);
     const removed = new Set(cfg.removedModels?.[id] || []);
     const allModels = (cp.models || []).filter((m) => !removed.has(m));
     const finalModels = allModels.filter((m) => cfg.modelStates[id + "/" + m]?.enabled !== false);
@@ -106,6 +121,15 @@ adminRouter.get("/config", async (c) => {
       supportsVision: cp.supportsVision,
       keyCount: keys.length,
       keys: keys.map(maskSecret),
+      credentials: storedCreds.map((item, idx) => ({
+        id: item.id || `idx_${idx}`,
+        index: idx,
+        name: item.name || `Key #${idx + 1}`,
+        maskedKey: maskSecret(item.apiKey),
+        priority: item.priority ?? idx + 1,
+        enabled: item.enabled !== false,
+        createdAt: item.createdAt,
+      })),
     };
   });
 
@@ -259,8 +283,16 @@ adminRouter.delete("/providers/:id", async (c) => {
 
 adminRouter.post("/providers/:id/keys", async (c) => {
   const id = normalizeProviderId(c.req.param("id"));
-  const body = (await c.req.json()) as { keys?: string[]; credentials?: Array<{ apiKey?: string }> };
-  const credentials = (body.credentials || []).map((item) => ({ apiKey: item.apiKey?.trim() || "" }));
+  const body = (await c.req.json()) as {
+    keys?: string[];
+    credentials?: Array<{ apiKey?: string; name?: string; priority?: number; enabled?: boolean }>;
+  };
+  const credentials = (body.credentials || []).map((item) => ({
+    apiKey: item.apiKey?.trim() || "",
+    ...(typeof item.name === "string" && item.name.trim() ? { name: item.name.trim() } : {}),
+    ...(typeof item.priority === "number" && Number.isFinite(item.priority) ? { priority: item.priority } : {}),
+    ...(typeof item.enabled === "boolean" ? { enabled: item.enabled } : {}),
+  }));
   credentials.push(...(body.keys || []).map((apiKey) => ({ apiKey: apiKey.trim() })));
   const merged = await appendProviderCredentials(
     c.env,
@@ -273,6 +305,125 @@ adminRouter.post("/providers/:id/keys", async (c) => {
     keyCount: merged.length,
     count: merged.length,
     keys: merged.map((item) => ({ key: maskSecret(item.apiKey) })),
+    credentials: merged.map((item, idx) => ({
+      id: item.id || `idx_${idx}`,
+      index: idx,
+      name: item.name || `Key #${idx + 1}`,
+      maskedKey: maskSecret(item.apiKey),
+      priority: item.priority ?? idx + 1,
+      enabled: item.enabled !== false,
+      createdAt: item.createdAt,
+    })),
+  });
+});
+
+adminRouter.patch("/providers/:id/keys", async (c) => {
+  const id = normalizeProviderId(c.req.param("id"));
+  const body = (await c.req.json().catch(() => ({}))) as {
+    id?: string;
+    index?: number;
+    name?: string;
+    priority?: number;
+    enabled?: boolean;
+    apiKey?: string;
+    reorder?: Array<{ id?: string; index?: number; priority: number }>;
+  };
+
+  let updated: Awaited<ReturnType<typeof getStoredProviderCredentials>> | null = null;
+  if (Array.isArray(body.reorder) && body.reorder.length > 0) {
+    updated = await reorderProviderCredentials(c.env, id, body.reorder);
+  } else {
+    updated = await updateProviderCredential(
+      c.env,
+      id,
+      { id: body.id, index: body.index },
+      {
+        name: body.name,
+        priority: body.priority,
+        enabled: body.enabled,
+        apiKey: body.apiKey,
+      }
+    );
+  }
+
+  if (!updated) {
+    return c.json({ error: { message: "Credential not found", type: "not_found" } }, 404);
+  }
+
+  return c.json({
+    ok: true,
+    id,
+    keyCount: updated.length,
+    credentials: updated.map((item, idx) => ({
+      id: item.id || `idx_${idx}`,
+      index: idx,
+      name: item.name || `Key #${idx + 1}`,
+      maskedKey: maskSecret(item.apiKey),
+      priority: item.priority ?? idx + 1,
+      enabled: item.enabled !== false,
+      createdAt: item.createdAt,
+    })),
+  });
+});
+
+adminRouter.post("/providers/:id/validate", async (c) => {
+  const id = normalizeProviderId(c.req.param("id"));
+  const body = (await c.req.json().catch(() => ({}))) as {
+    apiKey?: string;
+    baseUrl?: string;
+    model?: string;
+  };
+  const apiKey = body.apiKey?.trim() || "";
+  if (!apiKey && id !== "cloudflare-ai" && id !== "pollinations" && id !== "freeapikey") {
+    return c.json({ ok: true, valid: false, error: "API key is required" });
+  }
+
+  const cfg = await getAdminConfig(c.env);
+  const prov = cfg.customProviders[id] || PROVIDER_REGISTRY[id];
+  const baseUrl =
+    body.baseUrl?.trim() ||
+    cfg.providerBaseUrls?.[id] ||
+    (id === "azure" ? c.env.AZURE_OPENAI_ENDPOINT : undefined) ||
+    prov?.baseUrl ||
+    "";
+  const authType: string =
+    (prov && "authType" in prov && typeof (prov as any).authType === "string"
+      ? (prov as any).authType
+      : undefined) || "bearer";
+  const headerName: string =
+    prov && "headerName" in prov && typeof (prov as any).headerName === "string"
+      ? (prov as any).headerName
+      : "api-key";
+  const protocol = (prov as any)?.protocol;
+
+  const discovery = await discoverModels(id, {
+    apiKey,
+    baseUrl,
+    authType,
+    headerName,
+    protocol,
+    env: c.env,
+  });
+
+  if (discovery.source === "upstream") {
+    return c.json({ ok: true, valid: true, modelsCount: discovery.models.length });
+  }
+  if (discovery.error && /\b(401|403)\b/.test(discovery.error)) {
+    return c.json({ ok: true, valid: false, error: discovery.error });
+  }
+
+  const fallbackModel =
+    body.model?.trim() ||
+    prov?.models?.[0] ||
+    getStaticCatalog(id)?.[0] ||
+    cfg.customModels?.[id]?.[0] ||
+    "gpt-4o-mini";
+  const testRes = await executeDirectProviderTest(c.env, id, apiKey, fallbackModel, 12000, baseUrl);
+  const valid = testRes.success || (testRes.status !== 401 && testRes.status !== 403 && testRes.status !== 0);
+  return c.json({
+    ok: true,
+    valid,
+    error: valid ? null : testRes.error || `Validation failed (${testRes.status})`,
   });
 });
 
@@ -713,6 +864,8 @@ adminRouter.get("/virtual-keys", async (c) => {
       restricted: isVirtualKeyRestricted(vk),
       allowedModels: vk.allowedModels || [],
       rpmLimit: vk.rpmLimit,
+      dailyBudgetUsd: vk.dailyBudgetUsd,
+      monthlyBudgetUsd: vk.monthlyBudgetUsd,
       enabled: vk.enabled,
     })),
   });
@@ -724,6 +877,8 @@ adminRouter.post("/virtual-keys", async (c) => {
     restricted?: boolean;
     allowedModels?: string[];
     rpmLimit?: number;
+    dailyBudgetUsd?: number;
+    monthlyBudgetUsd?: number;
   };
   const name = body.name?.trim() || "EdgeRouter Client";
   const keyId = "sk-vr-" + crypto.randomUUID().replace(/-/g, "").slice(0, 24);
@@ -747,6 +902,8 @@ adminRouter.post("/virtual-keys", async (c) => {
       restricted,
       allowedModels: allowed,
       rpmLimit: body.rpmLimit,
+      dailyBudgetUsd: body.dailyBudgetUsd,
+      monthlyBudgetUsd: body.monthlyBudgetUsd,
       totalRequests: 0,
       enabled: true,
     };
@@ -763,6 +920,8 @@ adminRouter.post("/virtual-keys", async (c) => {
       restricted,
       allowedModels: allowed,
       rpmLimit: body.rpmLimit,
+      dailyBudgetUsd: body.dailyBudgetUsd,
+      monthlyBudgetUsd: body.monthlyBudgetUsd,
       enabled: true,
     },
   });
@@ -776,6 +935,8 @@ adminRouter.patch("/virtual-keys/:id", async (c) => {
     restricted?: boolean;
     allowedModels?: string[];
     rpmLimit?: number | null;
+    dailyBudgetUsd?: number | null;
+    monthlyBudgetUsd?: number | null;
   };
   const cfg = await mutateAdminConfig(c.env, (cfg) => {
     const v = cfg.virtualKeys[id];
@@ -790,6 +951,8 @@ adminRouter.patch("/virtual-keys/:id", async (c) => {
       }
     }
     if (body.rpmLimit !== undefined) v.rpmLimit = body.rpmLimit ?? undefined;
+    if (body.dailyBudgetUsd !== undefined) v.dailyBudgetUsd = body.dailyBudgetUsd ?? undefined;
+    if (body.monthlyBudgetUsd !== undefined) v.monthlyBudgetUsd = body.monthlyBudgetUsd ?? undefined;
   });
   const v = cfg.virtualKeys[id];
   if (!v) return c.json({ error: { message: "Virtual key not found", type: "not_found" } }, 404);
@@ -804,6 +967,8 @@ adminRouter.patch("/virtual-keys/:id", async (c) => {
       restricted: isVirtualKeyRestricted(v),
       allowedModels: v.allowedModels || [],
       rpmLimit: v.rpmLimit,
+      dailyBudgetUsd: v.dailyBudgetUsd,
+      monthlyBudgetUsd: v.monthlyBudgetUsd,
     },
   });
 });
@@ -1152,6 +1317,31 @@ adminRouter.post("/circuits/:provider/reset", async (c) => {
   const provider = normalizeProviderId(c.req.param("provider"));
   await resetCircuit(c.env, provider);
   return c.json({ ok: true, provider, ...(await getCircuitStatus(c.env, provider)) });
+});
+
+// ---------------------------------------------------------------------------
+// Quota Tracker
+// ---------------------------------------------------------------------------
+adminRouter.get("/quotas", async (c) => {
+  const connections = await listQuotaConnections(c.env);
+  return c.json({ ok: true, connections });
+});
+
+adminRouter.post("/quotas/fetch", async (c) => {
+  const body = (await c.req.json().catch(() => ({}))) as {
+    provider?: string;
+    index?: number;
+    id?: string;
+  };
+  const provider = body.provider?.trim();
+  if (!provider) {
+    return c.json({ error: { message: "provider is required", type: "validation" } }, 400);
+  }
+  const result = await fetchConnectionQuota(c.env, provider, {
+    index: body.index,
+    id: body.id,
+  });
+  return c.json({ ok: true, ...result });
 });
 
 export default adminRouter;

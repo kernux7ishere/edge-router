@@ -1,6 +1,7 @@
-import { beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import app from "@/index";
 import { invalidateCache } from "@/admin/store";
+import { __resetKeyPoolStateForTests, selectActiveCredential } from "@/routing/keyPool";
 import type { EnvBindings } from "@/types/provider";
 
 function createMockEnv(): { env: EnvBindings; kvStore: Record<string, string> } {
@@ -36,9 +37,14 @@ const authHeaders = {
 describe("Admin API & SPA Assets Routing", () => {
   beforeEach(() => {
     invalidateCache();
+    __resetKeyPoolStateForTests();
   });
 
-  it("creates, lists, updates, and deletes virtual keys with restricted access", async () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  it("creates, lists, updates, and deletes virtual keys with restricted access and budgets", async () => {
     const { env } = createMockEnv();
 
     const createRes = await app.request(
@@ -51,6 +57,8 @@ describe("Admin API & SPA Assets Routing", () => {
           restricted: true,
           allowedModels: ["groq/*"],
           rpmLimit: 30,
+          dailyBudgetUsd: 5.5,
+          monthlyBudgetUsd: 50,
         }),
       },
       env
@@ -58,41 +66,72 @@ describe("Admin API & SPA Assets Routing", () => {
     expect(createRes.status).toBe(200);
     const created = (await createRes.json()) as {
       ok: boolean;
-      key: { id: string; key: string; restricted: boolean; allowedModels: string[]; rpmLimit: number };
+      key: {
+        id: string;
+        key: string;
+        restricted: boolean;
+        allowedModels: string[];
+        rpmLimit: number;
+        dailyBudgetUsd?: number;
+        monthlyBudgetUsd?: number;
+      };
     };
     expect(created.ok).toBe(true);
     expect(created.key.key).toMatch(/^sk-vr-/);
     expect(created.key.restricted).toBe(true);
     expect(created.key.allowedModels).toEqual(["groq/*"]);
     expect(created.key.rpmLimit).toBe(30);
-    expect((created.key as any).dailyBudgetUsd).toBeUndefined();
-    expect((created.key as any).monthlyBudgetUsd).toBeUndefined();
+    expect(created.key.dailyBudgetUsd).toBe(5.5);
+    expect(created.key.monthlyBudgetUsd).toBe(50);
 
     const listRes = await app.request("/api/admin/virtual-keys", { headers: authHeaders }, env);
     expect(listRes.status).toBe(200);
     const listed = (await listRes.json()) as {
-      keys: Array<{ id: string; key: string; restricted: boolean; allowedModels: string[] }>;
+      keys: Array<{
+        id: string;
+        key: string;
+        restricted: boolean;
+        allowedModels: string[];
+        dailyBudgetUsd?: number;
+        monthlyBudgetUsd?: number;
+      }>;
     };
     expect(listed.keys).toHaveLength(1);
     expect(listed.keys[0].key).toBe(created.key.key);
     expect(listed.keys[0].restricted).toBe(true);
+    expect(listed.keys[0].dailyBudgetUsd).toBe(5.5);
+    expect(listed.keys[0].monthlyBudgetUsd).toBe(50);
 
     const patchRes = await app.request(
       `/api/admin/virtual-keys/${created.key.id}`,
       {
         method: "PATCH",
         headers: authHeaders,
-        body: JSON.stringify({ enabled: false, restricted: false, allowedModels: ["*"] }),
+        body: JSON.stringify({
+          enabled: false,
+          restricted: false,
+          allowedModels: ["*"],
+          dailyBudgetUsd: null,
+          monthlyBudgetUsd: 100,
+        }),
       },
       env
     );
     expect(patchRes.status).toBe(200);
     const patched = (await patchRes.json()) as {
-      key: { enabled: boolean; restricted: boolean; allowedModels: string[] };
+      key: {
+        enabled: boolean;
+        restricted: boolean;
+        allowedModels: string[];
+        dailyBudgetUsd?: number;
+        monthlyBudgetUsd?: number;
+      };
     };
     expect(patched.key.enabled).toBe(false);
     expect(patched.key.restricted).toBe(false);
     expect(patched.key.allowedModels).toEqual(["*"]);
+    expect(patched.key.dailyBudgetUsd).toBeUndefined();
+    expect(patched.key.monthlyBudgetUsd).toBe(100);
 
     const delRes = await app.request(
       `/api/admin/virtual-keys/${created.key.id}`,
@@ -205,7 +244,199 @@ describe("Admin API & SPA Assets Routing", () => {
     expect(spaRes.status).toBe(200);
     expect(await spaRes.text()).toContain("SPA");
 
+    const quotaSpaRes = await app.request("/quota", {}, env);
+    expect(quotaSpaRes.status).toBe(200);
+    expect(await quotaSpaRes.text()).toContain("SPA");
+
     const unknownApiRes = await app.request("/api/nonexistent", {}, env);
     expect(unknownApiRes.status).toBe(404);
+  });
+
+  it("validates provider API keys via POST /api/admin/providers/:id/validate", async () => {
+    const { env } = createMockEnv();
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string, init?: RequestInit) => {
+        const auth = (init?.headers as Record<string, string> | undefined)?.Authorization || "";
+        if (String(url).includes("api.groq.com/openai/v1/models")) {
+          if (auth === "Bearer gsk_valid_key") {
+            return new Response(JSON.stringify({ data: [{ id: "llama-3.3-70b-versatile" }] }), {
+              status: 200,
+              headers: { "Content-Type": "application/json" },
+            });
+          }
+          return new Response(JSON.stringify({ error: { message: "Invalid API Key" } }), {
+            status: 401,
+            headers: { "Content-Type": "application/json" },
+          });
+        }
+        return new Response("{}", { status: 404 });
+      })
+    );
+
+    const okRes = await app.request(
+      "/api/admin/providers/groq/validate",
+      {
+        method: "POST",
+        headers: authHeaders,
+        body: JSON.stringify({ apiKey: "gsk_valid_key" }),
+      },
+      env
+    );
+    expect(okRes.status).toBe(200);
+    expect(((await okRes.json()) as { valid: boolean }).valid).toBe(true);
+
+    const badRes = await app.request(
+      "/api/admin/providers/groq/validate",
+      {
+        method: "POST",
+        headers: authHeaders,
+        body: JSON.stringify({ apiKey: "gsk_bad_key" }),
+      },
+      env
+    );
+    expect(badRes.status).toBe(200);
+    expect(((await badRes.json()) as { valid: boolean }).valid).toBe(false);
+  });
+
+  it("stores named and prioritized provider keys, reorders them, and respects priority in keyPool", async () => {
+    const { env } = createMockEnv();
+
+    const addRes = await app.request(
+      "/api/admin/providers/groq/keys",
+      {
+        method: "POST",
+        headers: authHeaders,
+        body: JSON.stringify({
+          credentials: [
+            { name: "Backup Key", apiKey: "gsk_backup_key_1111", priority: 2 },
+            { name: "Primary Key", apiKey: "gsk_primary_key_2222", priority: 1 },
+          ],
+        }),
+      },
+      env
+    );
+    expect(addRes.status).toBe(200);
+    const added = (await addRes.json()) as {
+      credentials: Array<{ id: string; name: string; priority: number; enabled: boolean }>;
+    };
+    expect(added.credentials).toHaveLength(2);
+
+    // Priority 1 key should be selected first
+    const firstSelected = await selectActiveCredential(env, "groq");
+    expect(firstSelected.apiKey).toBe("gsk_primary_key_2222");
+
+    // Disable Primary Key -> Backup Key should be selected
+    const primaryCred = added.credentials.find((c) => c.name === "Primary Key")!;
+    const patchRes = await app.request(
+      "/api/admin/providers/groq/keys",
+      {
+        method: "PATCH",
+        headers: authHeaders,
+        body: JSON.stringify({ id: primaryCred.id, enabled: false }),
+      },
+      env
+    );
+    expect(patchRes.status).toBe(200);
+
+    const afterDisable = await selectActiveCredential(env, "groq");
+    expect(afterDisable.apiKey).toBe("gsk_backup_key_1111");
+  });
+
+  it("lists quota connections and fetches DeepSeek & Groq quotas", async () => {
+    const { env } = createMockEnv();
+
+    await app.request(
+      "/api/admin/providers/deepseek/keys",
+      {
+        method: "POST",
+        headers: authHeaders,
+        body: JSON.stringify({
+          credentials: [{ name: "DS Main", apiKey: "sk-ds-test-1234", priority: 1 }],
+        }),
+      },
+      env
+    );
+    await app.request(
+      "/api/admin/providers/groq/keys",
+      {
+        method: "POST",
+        headers: authHeaders,
+        body: JSON.stringify({
+          credentials: [{ name: "Groq Main", apiKey: "gsk_test_5678", priority: 1 }],
+        }),
+      },
+      env
+    );
+
+    const listRes = await app.request("/api/admin/quotas", { headers: authHeaders }, env);
+    expect(listRes.status).toBe(200);
+    const listJson = (await listRes.json()) as {
+      connections: Array<{ provider: string; name: string; quotaSupported: boolean }>;
+    };
+    expect(listJson.connections.some((c) => c.provider === "deepseek" && c.name === "DS Main")).toBe(true);
+    expect(listJson.connections.some((c) => c.provider === "groq" && c.name === "Groq Main")).toBe(true);
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string) => {
+        if (String(url).includes("api.deepseek.com/user/balance")) {
+          return new Response(
+            JSON.stringify({
+              is_available: true,
+              balance_infos: [{ currency: "USD", total_balance: "12.50" }],
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } }
+          );
+        }
+        if (String(url).includes("api.groq.com/openai/v1/models")) {
+          return new Response(JSON.stringify({ data: [] }), {
+            status: 200,
+            headers: {
+              "Content-Type": "application/json",
+              "x-ratelimit-limit-requests": "14400",
+              "x-ratelimit-remaining-requests": "14000",
+              "x-ratelimit-reset-requests": "1m30s",
+            },
+          });
+        }
+        return new Response("{}", { status: 404 });
+      })
+    );
+
+    const dsQuotaRes = await app.request(
+      "/api/admin/quotas/fetch",
+      {
+        method: "POST",
+        headers: authHeaders,
+        body: JSON.stringify({ provider: "deepseek", index: 0 }),
+      },
+      env
+    );
+    expect(dsQuotaRes.status).toBe(200);
+    const dsQuota = (await dsQuotaRes.json()) as {
+      quotas: Array<{ name: string; total: number; isCreditBalance?: boolean }>;
+    };
+    expect(dsQuota.quotas[0].name).toBe("Balance (USD)");
+    expect(dsQuota.quotas[0].total).toBe(12.5);
+    expect(dsQuota.quotas[0].isCreditBalance).toBe(true);
+
+    const groqQuotaRes = await app.request(
+      "/api/admin/quotas/fetch",
+      {
+        method: "POST",
+        headers: authHeaders,
+        body: JSON.stringify({ provider: "groq", index: 0 }),
+      },
+      env
+    );
+    expect(groqQuotaRes.status).toBe(200);
+    const groqQuota = (await groqQuotaRes.json()) as {
+      quotas: Array<{ name: string; used: number; total: number }>;
+    };
+    expect(groqQuota.quotas[0].name).toBe("Requests");
+    expect(groqQuota.quotas[0].used).toBe(400);
+    expect(groqQuota.quotas[0].total).toBe(14400);
   });
 });

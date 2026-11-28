@@ -45,14 +45,24 @@ function environmentCredentials(env: EnvBindings, providerId: string): ProviderC
 
 export async function getProviderCredentials(env: EnvBindings, providerId: string): Promise<ProviderCredential[]> {
   providerId = normalizeProviderId(providerId);
-  const all = [...environmentCredentials(env, providerId), ...(await getStoredProviderCredentials(env, providerId))];
+  const stored = (await getStoredProviderCredentials(env, providerId)).filter((entry) => entry.enabled !== false);
+  const envCreds = environmentCredentials(env, providerId).map((entry, idx) => ({
+    ...entry,
+    priority: entry.priority ?? idx + 1,
+    enabled: true,
+  }));
+  const all = [...stored, ...envCreds];
   const seen = new Set<string>();
-  return all.filter((entry) => {
+  const deduped = all.filter((entry) => {
     const id = entry.apiKey;
     if (seen.has(id)) return false;
     seen.add(id);
     return true;
   });
+  return deduped
+    .map((entry, idx) => ({ entry, idx, priority: entry.priority ?? idx + 1 }))
+    .sort((a, b) => a.priority - b.priority || a.idx - b.idx)
+    .map((item) => item.entry);
 }
 
 export async function getProviderKeys(env: EnvBindings, providerId: string): Promise<string[]> {
@@ -83,12 +93,18 @@ export async function selectActiveCredential(env: EnvBindings, providerId: strin
   providerId = normalizeProviderId(providerId);
   const entries = await getProviderCredentials(env, providerId);
   if (entries.length === 0) return { apiKey: "" };
-  if (!keyRotationIndex[providerId]) keyRotationIndex[providerId] = 0;
-  for (let i = 0; i < entries.length; i++) {
-    const idx = (keyRotationIndex[providerId] + i) % entries.length;
-    if (!(await isKeyCooledDown(env, entries[idx].apiKey))) {
-      keyRotationIndex[providerId] = (idx + 1) % entries.length;
-      return entries[idx];
+
+  const tiers = Array.from(new Set(entries.map((e) => e.priority ?? 1))).sort((a, b) => a - b);
+  for (const tier of tiers) {
+    const tierEntries = entries.filter((e) => (e.priority ?? 1) === tier);
+    const rotKey = `${providerId}:p${tier}`;
+    const start = keyRotationIndex[rotKey] || 0;
+    for (let i = 0; i < tierEntries.length; i++) {
+      const idx = (start + i) % tierEntries.length;
+      if (!(await isKeyCooledDown(env, tierEntries[idx].apiKey))) {
+        keyRotationIndex[rotKey] = (idx + 1) % tierEntries.length;
+        return tierEntries[idx];
+      }
     }
   }
   console.warn("[EdgeRouter KeyPool] All keys for provider " + providerId + " are in cooldown. Falling back to first.");
@@ -169,15 +185,20 @@ export async function selectCredentialForAttempt(
   const entries = await getProviderCredentials(env, providerId);
   if (entries.length === 0) return tried.has("") ? null : { apiKey: "" };
 
-  if (!keyRotationIndex[providerId]) keyRotationIndex[providerId] = 0;
-  for (let i = 0; i < entries.length; i++) {
-    const idx = (keyRotationIndex[providerId] + i) % entries.length;
-    const entry = entries[idx];
-    if (tried.has(entry.apiKey)) continue;
-    if (await isKeyCooledDown(env, entry.apiKey)) continue;
-    if (await isKeyModelBlocked(env, entry.apiKey, model)) continue;
-    keyRotationIndex[providerId] = (idx + 1) % entries.length;
-    return entry;
+  const tiers = Array.from(new Set(entries.map((e) => e.priority ?? 1))).sort((a, b) => a - b);
+  for (const tier of tiers) {
+    const tierEntries = entries.filter((e) => (e.priority ?? 1) === tier);
+    const rotKey = `${providerId}:p${tier}`;
+    const start = keyRotationIndex[rotKey] || 0;
+    for (let i = 0; i < tierEntries.length; i++) {
+      const idx = (start + i) % tierEntries.length;
+      const entry = tierEntries[idx];
+      if (tried.has(entry.apiKey)) continue;
+      if (await isKeyCooledDown(env, entry.apiKey)) continue;
+      if (await isKeyModelBlocked(env, entry.apiKey, model)) continue;
+      keyRotationIndex[rotKey] = (idx + 1) % tierEntries.length;
+      return entry;
+    }
   }
   return null;
 }

@@ -1,0 +1,182 @@
+import { useEffect, useState } from "react";
+import { apiFetch } from "@web/lib/api";
+import { useI18n } from "@web/i18n";
+import { useToast } from "@web/lib/toast";
+import Modal from "@web/components/ui/Modal";
+import Button from "@web/components/ui/Button";
+import Input from "@web/components/ui/Input";
+import Badge from "@web/components/ui/Badge";
+
+export interface EditableConnection {
+  id: string;
+  index: number;
+  name: string;
+  priority: number;
+  email?: string;
+}
+
+export default function EditConnectionModal({
+  isOpen,
+  providerId,
+  isOAuth = false,
+  connection,
+  onSaved,
+  onClose,
+}: {
+  isOpen: boolean;
+  providerId: string;
+  isOAuth?: boolean;
+  connection: EditableConnection | null;
+  onSaved: () => Promise<void> | void;
+  onClose: () => void;
+}) {
+  const { t } = useI18n();
+  const { notify } = useToast();
+
+  const [name, setName] = useState("");
+  const [priority, setPriority] = useState("1");
+  const [apiKey, setApiKey] = useState("");
+  const [validating, setValidating] = useState(false);
+  const [validationResult, setValidationResult] = useState<"success" | "failed" | null>(null);
+  const [validationError, setValidationError] = useState("");
+  const [saving, setSaving] = useState(false);
+
+  useEffect(() => {
+    if (isOpen && connection) {
+      setName(connection.name || "");
+      setPriority(String(connection.priority || 1));
+      setApiKey("");
+      setValidationResult(null);
+      setValidationError("");
+    }
+  }, [isOpen, connection]);
+
+  if (!connection) return null;
+
+  const handleCheck = async () => {
+    if (!apiKey.trim()) return;
+    setValidating(true);
+    setValidationResult(null);
+    setValidationError("");
+    try {
+      const res = await apiFetch<{ ok: boolean; valid: boolean; error?: string }>(
+        `/api/admin/providers/${encodeURIComponent(providerId)}/validate`,
+        {
+          method: "POST",
+          body: JSON.stringify({ apiKey: apiKey.trim() }),
+        }
+      );
+      setValidationResult(res.valid ? "success" : "failed");
+      if (!res.valid && res.error) setValidationError(res.error);
+    } catch (err: any) {
+      setValidationResult("failed");
+      setValidationError(err.message || "Validation failed");
+    } finally {
+      setValidating(false);
+    }
+  };
+
+  const handleSave = async () => {
+    setSaving(true);
+    try {
+      const parsedPriority = Math.max(1, Number.parseInt(priority, 10) || 1);
+      await apiFetch(`/api/admin/providers/${encodeURIComponent(providerId)}/keys`, {
+        method: "PATCH",
+        body: JSON.stringify({
+          id: connection.id,
+          index: connection.index,
+          name: name.trim() || connection.name,
+          priority: parsedPriority,
+          ...(!isOAuth && apiKey.trim() ? { apiKey: apiKey.trim() } : {}),
+        }),
+      });
+      notify("success", "Connection updated");
+      await onSaved();
+      onClose();
+    } catch (err: any) {
+      notify("error", err.message || "Failed to update connection");
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  return (
+    <Modal
+      isOpen={isOpen}
+      onClose={onClose}
+      title={t("providers.editConnection")}
+      size="md"
+    >
+      <div className="flex flex-col gap-4">
+        <Input
+          label={t("providers.keyName")}
+          placeholder={isOAuth ? "Account name" : "Production Key"}
+          value={name}
+          onChange={(e) => setName(e.target.value)}
+        />
+
+        {isOAuth && connection.email && (
+          <div className="p-3 rounded-[10px] bg-surface-2/70 border border-border-subtle">
+            <p className="text-xs text-text-muted mb-0.5">Email</p>
+            <p className="text-sm font-medium text-text-main">{connection.email}</p>
+          </div>
+        )}
+
+        <Input
+          label={t("providers.priority")}
+          type="number"
+          min={1}
+          value={priority}
+          onChange={(e) => setPriority(e.target.value)}
+        />
+
+        {!isOAuth && (
+          <>
+            <div className="flex items-end gap-2">
+              <Input
+                label={t("providers.apiKey")}
+                type="password"
+                placeholder="Enter new API key"
+                hint={t("providers.leaveBlankKey")}
+                value={apiKey}
+                onChange={(e) => {
+                  setApiKey(e.target.value);
+                  setValidationResult(null);
+                  setValidationError("");
+                }}
+                className="flex-1"
+              />
+              <Button
+                variant="secondary"
+                onClick={handleCheck}
+                disabled={!apiKey.trim() || validating || saving}
+                loading={validating}
+              >
+                {validating ? t("providers.checking") : t("providers.check")}
+              </Button>
+            </div>
+            {validationResult && (
+              <div className="flex items-center gap-2 flex-wrap">
+                <Badge variant={validationResult === "success" ? "success" : "error"} size="sm">
+                  {validationResult === "success" ? t("providers.valid") : t("providers.invalid")}
+                </Badge>
+                {validationError && (
+                  <span className="text-xs text-red-500 break-words">{validationError}</span>
+                )}
+              </div>
+            )}
+          </>
+        )}
+
+        <div className="flex gap-2 pt-1">
+          <Button onClick={handleSave} fullWidth loading={saving}>
+            {t("common.save")}
+          </Button>
+          <Button onClick={onClose} variant="ghost" fullWidth>
+            {t("common.cancel")}
+          </Button>
+        </div>
+      </div>
+    </Modal>
+  );
+}

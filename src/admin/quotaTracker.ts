@@ -1,0 +1,699 @@
+import { ANTIGRAVITY_PUBLIC_CONFIG } from "@/config/constants";
+import { PROVIDER_REGISTRY } from "@/config/providers";
+import { isGoogleAiStudioKey, normalizeProviderId, stripTrailingSlashes } from "@/config/providerAliases";
+import { getValidAntigravityAccessToken, listAntigravityAccounts } from "@/oauth/antigravity";
+import type { EnvBindings } from "@/types/provider";
+import { maskSecret } from "./auth";
+import { getAdminConfig, getStoredProviderCredentials, type ProviderCredential } from "./store";
+
+export interface QuotaRow {
+  key: string;
+  name: string;
+  used: number;
+  total: number;
+  remainingPercentage: number;
+  resetAt: string | null;
+  unlimited?: boolean;
+  isCreditBalance?: boolean;
+  currency?: string;
+  unit?: string;
+}
+
+export interface QuotaConnectionSummary {
+  connectionId: string;
+  provider: string;
+  providerName: string;
+  index: number;
+  name: string;
+  email?: string;
+  maskedKey: string;
+  priority: number;
+  enabled: boolean;
+  authType: string;
+  isEnv?: boolean;
+  quotaSupported: boolean;
+}
+
+export interface ConnectionQuotaResult {
+  connectionId: string;
+  provider: string;
+  plan?: string;
+  quotas: QuotaRow[];
+  quotaSupported: boolean;
+  message?: string;
+  error?: string;
+  fetchedAt: string;
+}
+
+const QUOTA_SUPPORTED_PROVIDERS = new Set([
+  "antigravity",
+  "deepseek",
+  "groq",
+  "openrouter",
+  "cerebras",
+  "sambanova",
+  "mistral",
+  "openai",
+  "nvidia",
+  "alibaba",
+]);
+
+function parseResetTime(resetValue: unknown): string | null {
+  if (!resetValue) return null;
+  try {
+    if (resetValue instanceof Date) return resetValue.toISOString();
+    if (typeof resetValue === "number" && Number.isFinite(resetValue)) {
+      return new Date(resetValue < 1e12 ? resetValue * 1000 : resetValue).toISOString();
+    }
+    if (typeof resetValue === "string" && resetValue.trim()) {
+      if (/^\d+$/.test(resetValue.trim())) {
+        const ts = Number(resetValue.trim());
+        return new Date(ts < 1e12 ? ts * 1000 : ts).toISOString();
+      }
+      const d = new Date(resetValue);
+      return Number.isFinite(d.getTime()) ? d.toISOString() : null;
+    }
+  } catch {}
+  return null;
+}
+
+function parseDurationMs(value: string | null): number | null {
+  if (!value || !value.trim()) return null;
+  const re = /(\d+(?:\.\d+)?)(ms|s|m|h|d)/g;
+  let match: RegExpExecArray | null;
+  let totalMs = 0;
+  let matched = false;
+  while ((match = re.exec(value))) {
+    matched = true;
+    const amount = Number(match[1]);
+    const unit = match[2];
+    const unitMs =
+      unit === "d"
+        ? 86400000
+        : unit === "h"
+          ? 3600000
+          : unit === "m"
+            ? 60000
+            : unit === "ms"
+              ? 1
+              : 1000;
+    totalMs += amount * unitMs;
+  }
+  return matched ? totalMs : null;
+}
+
+function resetAtFromHeader(value: string | null): string | null {
+  if (!value) return null;
+  const dur = parseDurationMs(value);
+  if (dur !== null) return new Date(Date.now() + dur).toISOString();
+  return parseResetTime(value);
+}
+
+function buildRateLimitQuota(
+  headers: Headers,
+  key: string,
+  name: string,
+  limitKey: string,
+  remainingKey: string,
+  resetKey: string
+): QuotaRow | null {
+  const limitRaw = headers.get(limitKey);
+  const remainingRaw = headers.get(remainingKey);
+  if (limitRaw === null || remainingRaw === null) return null;
+  const limit = Number(limitRaw);
+  const remaining = Number(remainingRaw);
+  if (!Number.isFinite(limit) || !Number.isFinite(remaining) || limit <= 0) return null;
+  const used = Math.max(0, limit - remaining);
+  const remainingPercentage = Math.max(0, Math.min(100, Math.round((remaining / limit) * 100)));
+  return {
+    key,
+    name,
+    used,
+    total: limit,
+    remainingPercentage,
+    resetAt: resetAtFromHeader(headers.get(resetKey)),
+  };
+}
+
+function extractRateLimitQuotas(headers: Headers): QuotaRow[] {
+  const rows: QuotaRow[] = [];
+  const reqRow = buildRateLimitQuota(
+    headers,
+    "requests",
+    "Requests",
+    "x-ratelimit-limit-requests",
+    "x-ratelimit-remaining-requests",
+    "x-ratelimit-reset-requests"
+  );
+  if (reqRow) rows.push(reqRow);
+
+  const tokRow = buildRateLimitQuota(
+    headers,
+    "tokens",
+    "Tokens",
+    "x-ratelimit-limit-tokens",
+    "x-ratelimit-remaining-tokens",
+    "x-ratelimit-reset-tokens"
+  );
+  if (tokRow) rows.push(tokRow);
+
+  return rows;
+}
+
+const AGY_GROUP_CONFIGS = [
+  {
+    pattern: /argon/i,
+    weekly: { key: "gemini_argon_weekly", name: "Gemini 4 Argon (Weekly)" },
+    session: { key: "gemini_argon_session", name: "Gemini 4 Argon (5h)" },
+  },
+  {
+    pattern: /gemini/i,
+    weekly: { key: "gemini_weekly", name: "Gemini (Weekly)" },
+    session: { key: "gemini_session", name: "Gemini (5h)" },
+  },
+  {
+    pattern: /claude|gpt/i,
+    weekly: { key: "claude_gpt_weekly", name: "Claude & GPT (Weekly)" },
+    session: { key: "claude_gpt_session", name: "Claude & GPT (5h)" },
+  },
+];
+
+function parseAntigravityWeeklySummary(data: any): Record<string, QuotaRow> {
+  if (!data || typeof data !== "object") return {};
+  const groups = Array.isArray(data.groups)
+    ? data.groups
+    : Array.isArray(data.quotaSummary?.groups)
+      ? data.quotaSummary.groups
+      : null;
+  if (!groups) return {};
+
+  const result: Record<string, QuotaRow> = {};
+  for (const group of groups) {
+    if (!group || typeof group !== "object") continue;
+    const displayName = String(group.displayName || "");
+    const buckets = Array.isArray(group.buckets) ? group.buckets : [];
+    for (const bucket of buckets) {
+      if (!bucket || typeof bucket !== "object") continue;
+      const windowType = String(bucket.window || "").toLowerCase();
+      const bucketText = `${bucket.bucketId || ""} ${bucket.displayName || ""}`.toLowerCase();
+      const isWeekly = windowType === "weekly" || bucketText.includes("weekly");
+      const isSession =
+        windowType === "5h" ||
+        bucketText.includes("five hour") ||
+        bucketText.includes("5h") ||
+        bucketText.includes("daily") ||
+        windowType === "daily";
+      if (!isWeekly && !isSession) continue;
+      if (bucket.disabled === true && isWeekly) continue;
+
+      const remainingFraction = bucket.disabled === true ? 0 : Number(bucket.remainingFraction);
+      if (!Number.isFinite(remainingFraction)) continue;
+
+      for (const cfg of AGY_GROUP_CONFIGS) {
+        if (cfg.pattern.test(displayName)) {
+          const target = isWeekly ? cfg.weekly : cfg.session;
+          if (result[target.key]) break;
+          const total = 1000;
+          const remaining = Math.round(total * Math.max(0, Math.min(1, remainingFraction)));
+          const used = Math.max(0, total - remaining);
+          result[target.key] = {
+            key: target.key,
+            name: target.name,
+            used,
+            total,
+            remainingPercentage: Math.round(Math.max(0, Math.min(1, remainingFraction)) * 100),
+            resetAt: parseResetTime(bucket.resetTime),
+          };
+          break;
+        }
+      }
+    }
+  }
+  return result;
+}
+
+async function fetchAntigravityQuota(
+  env: EnvBindings,
+  cred: ProviderCredential,
+  baseUrl?: string
+): Promise<Omit<ConnectionQuotaResult, "connectionId" | "provider" | "fetchedAt">> {
+  const { accessToken, projectId: tokenProjectId } = await getValidAntigravityAccessToken(env, {
+    apiKey: cred.apiKey,
+  });
+  const runtimeBase = stripTrailingSlashes(baseUrl || ANTIGRAVITY_PUBLIC_CONFIG.runtimeBaseUrl);
+
+  let subscriptionInfo: any = null;
+  try {
+    const subRes = await fetch(`${runtimeBase}${ANTIGRAVITY_PUBLIC_CONFIG.loadCodeAssistPath}`, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${accessToken}`,
+        "User-Agent": ANTIGRAVITY_PUBLIC_CONFIG.userAgent,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({ metadata: { ideType: "ANTIGRAVITY", platform: "LINUX" }, mode: 1 }),
+      signal: AbortSignal.timeout(8000),
+    });
+    if (subRes.ok) subscriptionInfo = await subRes.json().catch(() => null);
+  } catch {}
+
+  const projectId =
+    (typeof subscriptionInfo?.cloudaicompanionProject === "string"
+      ? subscriptionInfo.cloudaicompanionProject
+      : subscriptionInfo?.cloudaicompanionProject?.id) ||
+    tokenProjectId ||
+    "";
+
+  const plan =
+    subscriptionInfo?.paidTier?.name ||
+    subscriptionInfo?.currentTier?.name ||
+    (subscriptionInfo?.paidTier?.id && subscriptionInfo.paidTier.id !== "free-tier"
+      ? subscriptionInfo.paidTier.id
+      : "Free");
+
+  const modelsRes = await fetch(`${runtimeBase}${ANTIGRAVITY_PUBLIC_CONFIG.fetchAvailableModelsPath}`, {
+    method: "POST",
+    headers: {
+      Authorization: `Bearer ${accessToken}`,
+      "User-Agent": ANTIGRAVITY_PUBLIC_CONFIG.userAgent,
+      "Content-Type": "application/json",
+      "X-Client-Name": "antigravity",
+    },
+    body: JSON.stringify(projectId ? { project: projectId } : {}),
+    signal: AbortSignal.timeout(10000),
+  });
+
+  if (modelsRes.status === 401 || modelsRes.status === 403) {
+    return {
+      plan,
+      quotas: [],
+      quotaSupported: true,
+      message: `Antigravity quota API returned ${modelsRes.status}. Chat may still work.`,
+    };
+  }
+  if (!modelsRes.ok) {
+    return {
+      plan,
+      quotas: [],
+      quotaSupported: true,
+      error: `Antigravity quota API error (${modelsRes.status})`,
+    };
+  }
+
+  const modelsData = (await modelsRes.json().catch(() => ({}))) as any;
+  const perModel: Record<string, QuotaRow> = {};
+  const paidTierId = subscriptionInfo?.paidTier?.id;
+  const isFreeTier = !paidTierId || paidTierId === "free-tier";
+
+  if (!isFreeTier && modelsData?.models && typeof modelsData.models === "object") {
+    for (const [modelKey, info] of Object.entries<any>(modelsData.models)) {
+      if (!info?.quotaInfo || info.isInternal) continue;
+      const frac = Number(info.quotaInfo.remainingFraction ?? 0);
+      const clamped = Number.isFinite(frac) ? Math.max(0, Math.min(1, frac)) : 0;
+      const total = 1000;
+      const remaining = Math.round(total * clamped);
+      perModel[modelKey] = {
+        key: modelKey,
+        name: info.displayName || modelKey,
+        used: total - remaining,
+        total,
+        remainingPercentage: Math.round(clamped * 100),
+        resetAt: parseResetTime(info.quotaInfo.resetTime),
+      };
+    }
+  }
+
+  let summaryMap: Record<string, QuotaRow> = {};
+  try {
+    const summaryRes = await fetch(`${runtimeBase}/v1internal:retrieveUserQuotaSummary`, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${accessToken}`,
+        "User-Agent": ANTIGRAVITY_PUBLIC_CONFIG.userAgent,
+        "Content-Type": "application/json",
+        "X-Client-Name": "antigravity",
+      },
+      body: JSON.stringify(projectId ? { project: projectId } : {}),
+      signal: AbortSignal.timeout(8000),
+    });
+    if (summaryRes.ok) {
+      const summaryJson = await summaryRes.json().catch(() => null);
+      summaryMap = parseAntigravityWeeklySummary(summaryJson);
+    }
+  } catch {}
+
+  const rows: QuotaRow[] = [];
+  const entries = Object.entries(perModel);
+  const argonModels = entries.filter(([k]) => k.startsWith("gemini-") && k.includes("argon"));
+  const geminiModels = entries.filter(
+    ([k]) => k.startsWith("gemini-") && !k.includes("image") && !k.includes("argon")
+  );
+  const claudeModels = entries.filter(([k]) => k.startsWith("claude-"));
+  const imageModels = entries.filter(([k]) => k.includes("image"));
+
+  if (summaryMap.gemini_session) {
+    rows.push(summaryMap.gemini_session);
+  } else if (geminiModels.length > 0) {
+    const rep = geminiModels.reduce((min, cur) =>
+      cur[1].remainingPercentage < min[1].remainingPercentage ? cur : min
+    )[1];
+    rows.push({ ...rep, key: "gemini", name: "Gemini (Flash / Pro)" });
+  }
+  if (summaryMap.gemini_weekly) rows.push(summaryMap.gemini_weekly);
+
+  if (summaryMap.gemini_argon_session) {
+    rows.push(summaryMap.gemini_argon_session);
+  } else if (!summaryMap.gemini_argon_weekly && argonModels.length > 0) {
+    const rep = argonModels.reduce((min, cur) =>
+      cur[1].remainingPercentage < min[1].remainingPercentage ? cur : min
+    )[1];
+    rows.push({ ...rep, key: "gemini_argon", name: "Gemini 4 Argon" });
+  }
+  if (summaryMap.gemini_argon_weekly) rows.push(summaryMap.gemini_argon_weekly);
+
+  if (summaryMap.claude_gpt_session) {
+    rows.push(summaryMap.claude_gpt_session);
+  } else if (claudeModels.length > 0) {
+    const rep = claudeModels.reduce((min, cur) =>
+      cur[1].remainingPercentage < min[1].remainingPercentage ? cur : min
+    )[1];
+    rows.push({ ...rep, key: "claude", name: "Claude (Sonnet / Opus)" });
+  }
+  if (summaryMap.claude_gpt_weekly) rows.push(summaryMap.claude_gpt_weekly);
+
+  for (const [, q] of imageModels) rows.push(q);
+
+  if (rows.length === 0 && entries.length > 0) {
+    for (const [, q] of entries.slice(0, 8)) rows.push(q);
+  }
+
+  return {
+    plan,
+    quotas: rows,
+    quotaSupported: true,
+    ...(rows.length === 0 ? { message: "Connected — no active quota buckets returned." } : {}),
+  };
+}
+
+async function fetchDeepseekQuota(
+  apiKey: string
+): Promise<Omit<ConnectionQuotaResult, "connectionId" | "provider" | "fetchedAt">> {
+  const res = await fetch("https://api.deepseek.com/user/balance", {
+    headers: {
+      Authorization: `Bearer ${apiKey}`,
+      Accept: "application/json",
+    },
+    signal: AbortSignal.timeout(8000),
+  });
+  if (res.status === 401 || res.status === 403) {
+    return { plan: "DeepSeek", quotas: [], quotaSupported: true, error: "Authentication failed (401/403)" };
+  }
+  if (!res.ok) {
+    return { plan: "DeepSeek", quotas: [], quotaSupported: true, error: `DeepSeek balance API error (${res.status})` };
+  }
+  const data = (await res.json().catch(() => null)) as any;
+  const list = Array.isArray(data?.balance_infos) ? data.balance_infos : [];
+  const quotas: QuotaRow[] = [];
+  for (const item of list) {
+    const currency = typeof item?.currency === "string" ? item.currency.toUpperCase() : "";
+    if (!currency) continue;
+    const total = Number(item.total_balance ?? item.totalBalance ?? 0) || 0;
+    quotas.push({
+      key: `balance_${currency}`,
+      name: `Balance (${currency})`,
+      used: 0,
+      total: Math.max(0, total),
+      remainingPercentage: total > 0 ? 100 : 0,
+      resetAt: null,
+      isCreditBalance: true,
+      currency,
+    });
+  }
+  const isAvailable = data?.is_available === true || data?.isAvailable === true;
+  return {
+    plan: isAvailable ? "DeepSeek" : "Insufficient Balance",
+    quotas,
+    quotaSupported: true,
+    ...(quotas.length === 0 ? { message: "Connected — no balance data returned." } : {}),
+  };
+}
+
+async function fetchOpenRouterQuota(
+  apiKey: string
+): Promise<Omit<ConnectionQuotaResult, "connectionId" | "provider" | "fetchedAt">> {
+  const res = await fetch("https://openrouter.ai/api/v1/key", {
+    headers: {
+      Authorization: `Bearer ${apiKey}`,
+      Accept: "application/json",
+    },
+    signal: AbortSignal.timeout(8000),
+  });
+  if (res.status === 401 || res.status === 403) {
+    return { plan: "OpenRouter", quotas: [], quotaSupported: true, error: "Authentication failed (401/403)" };
+  }
+  if (!res.ok) {
+    return { plan: "OpenRouter", quotas: [], quotaSupported: true, error: `OpenRouter key API error (${res.status})` };
+  }
+  const json = (await res.json().catch(() => null)) as any;
+  const d = json?.data || json || {};
+  const quotas: QuotaRow[] = [];
+  const limit = typeof d.limit === "number" ? d.limit : null;
+  const remaining = typeof d.limit_remaining === "number" ? d.limit_remaining : null;
+  const usage = typeof d.usage === "number" ? d.usage : 0;
+
+  if (limit !== null && limit > 0) {
+    const rem = remaining !== null ? Math.max(0, remaining) : Math.max(0, limit - usage);
+    const used = Math.max(0, limit - rem);
+    quotas.push({
+      key: "credits",
+      name: "Key Limit ($)",
+      used: Math.round(used * 10000) / 10000,
+      total: Math.round(limit * 10000) / 10000,
+      remainingPercentage: Math.max(0, Math.min(100, Math.round((rem / limit) * 100))),
+      resetAt: null,
+      unit: "USD",
+    });
+  } else {
+    quotas.push({
+      key: "usage",
+      name: "Usage ($)",
+      used: Math.round(usage * 10000) / 10000,
+      total: 0,
+      remainingPercentage: 100,
+      resetAt: null,
+      unlimited: true,
+      unit: "USD",
+    });
+  }
+
+  return {
+    plan: d.is_free_tier ? "Free Tier" : "OpenRouter",
+    quotas,
+    quotaSupported: true,
+  };
+}
+
+async function fetchOpenAICompatHeaderQuota(
+  providerId: string,
+  apiKey: string,
+  baseUrl: string
+): Promise<Omit<ConnectionQuotaResult, "connectionId" | "provider" | "fetchedAt">> {
+  const cleanBase = stripTrailingSlashes(baseUrl);
+  if (!cleanBase) {
+    return { quotas: [], quotaSupported: false, message: "No endpoint configured." };
+  }
+  const modelsUrl = cleanBase.endsWith("/models") ? cleanBase : `${cleanBase}/models`;
+  const res = await fetch(modelsUrl, {
+    headers: {
+      Authorization: `Bearer ${apiKey}`,
+      Accept: "application/json",
+    },
+    signal: AbortSignal.timeout(8000),
+  });
+  if (res.status === 401 || res.status === 403) {
+    return { quotas: [], quotaSupported: true, error: `Authentication failed (${res.status})` };
+  }
+  if (!res.ok) {
+    return { quotas: [], quotaSupported: false, message: `Upstream returned HTTP ${res.status}` };
+  }
+  const quotas = extractRateLimitQuotas(res.headers);
+  if (quotas.length === 0) {
+    return {
+      quotas: [],
+      quotaSupported: false,
+      message: `Connected (${providerId}) — no rate-limit headers exposed on /models.`,
+    };
+  }
+  return {
+    plan: PROVIDER_REGISTRY[providerId]?.name || providerId,
+    quotas,
+    quotaSupported: true,
+  };
+}
+
+export async function listQuotaConnections(env: EnvBindings): Promise<QuotaConnectionSummary[]> {
+  const cfg = await getAdminConfig(env);
+  const results: QuotaConnectionSummary[] = [];
+
+  const allProviders = [
+    ...Object.entries(PROVIDER_REGISTRY).map(([id, p]) => ({
+      id,
+      name: p.name,
+      authType: p.authType,
+    })),
+    ...Object.entries(cfg.customProviders || {}).map(([id, cp]) => ({
+      id,
+      name: cp.name,
+      authType: cp.protocol === "anthropic" ? "anthropic" : "bearer",
+    })),
+  ];
+
+  for (const prov of allProviders) {
+    if (prov.id === "antigravity") {
+      const accounts = await listAntigravityAccounts(env);
+      for (const acc of accounts) {
+        results.push({
+          connectionId: `antigravity:${acc.id}`,
+          provider: "antigravity",
+          providerName: prov.name,
+          index: acc.index,
+          name: acc.name || acc.email || `Account #${acc.index + 1}`,
+          email: acc.email,
+          maskedKey: acc.maskedToken,
+          priority: acc.priority,
+          enabled: acc.enabled,
+          authType: "oauth",
+          quotaSupported: true,
+        });
+      }
+      continue;
+    }
+
+    const stored = await getStoredProviderCredentials(env, prov.id);
+    stored.forEach((cred, idx) => {
+      results.push({
+        connectionId: `${prov.id}:${cred.id || `idx_${idx}`}`,
+        provider: prov.id,
+        providerName: prov.name,
+        index: idx,
+        name: cred.name || `Key #${idx + 1}`,
+        maskedKey: maskSecret(cred.apiKey),
+        priority: cred.priority ?? idx + 1,
+        enabled: cred.enabled !== false,
+        authType: prov.authType,
+        quotaSupported: QUOTA_SUPPORTED_PROVIDERS.has(prov.id),
+      });
+    });
+  }
+
+  return results;
+}
+
+export async function fetchConnectionQuota(
+  env: EnvBindings,
+  providerId: string,
+  target: { index?: number; id?: string }
+): Promise<ConnectionQuotaResult> {
+  const normId = normalizeProviderId(providerId);
+  const cfg = await getAdminConfig(env);
+  const stored = await getStoredProviderCredentials(env, normId);
+  const idx =
+    typeof target.index === "number" && target.index >= 0 && target.index < stored.length
+      ? target.index
+      : stored.findIndex((c, i) => c.id === target.id || `idx_${i}` === target.id);
+
+  const fetchedAt = new Date().toISOString();
+  if (idx === -1 || !stored[idx]) {
+    return {
+      connectionId: `${normId}:${target.id || target.index || 0}`,
+      provider: normId,
+      quotas: [],
+      quotaSupported: false,
+      error: "Connection not found",
+      fetchedAt,
+    };
+  }
+
+  const cred = stored[idx];
+  const connectionId = `${normId}:${cred.id || `idx_${idx}`}`;
+  const customBaseUrl =
+    cfg.providerBaseUrls?.[normId] ||
+    cfg.customProviders?.[normId]?.baseUrl ||
+    PROVIDER_REGISTRY[normId]?.baseUrl ||
+    "";
+
+  try {
+    if (normId === "antigravity") {
+      const res = await fetchAntigravityQuota(env, cred, customBaseUrl);
+      return { connectionId, provider: normId, fetchedAt, ...res };
+    }
+    if (normId === "deepseek") {
+      const res = await fetchDeepseekQuota(cred.apiKey);
+      return { connectionId, provider: normId, fetchedAt, ...res };
+    }
+    if (normId === "openrouter") {
+      const res = await fetchOpenRouterQuota(cred.apiKey);
+      return { connectionId, provider: normId, fetchedAt, ...res };
+    }
+    if (normId === "gemini") {
+      const useBearer = isGoogleAiStudioKey(cred.apiKey);
+      const url = useBearer
+        ? "https://generativelanguage.googleapis.com/v1beta/openai/models"
+        : `https://generativelanguage.googleapis.com/v1beta/models?key=${encodeURIComponent(cred.apiKey)}`;
+      const res = await fetch(url, {
+        headers: useBearer ? { Authorization: `Bearer ${cred.apiKey}` } : {},
+        signal: AbortSignal.timeout(8000),
+      });
+      if (res.status === 401 || res.status === 403) {
+        return {
+          connectionId,
+          provider: normId,
+          quotas: [],
+          quotaSupported: false,
+          error: `Authentication failed (${res.status})`,
+          fetchedAt,
+        };
+      }
+      return {
+        connectionId,
+        provider: normId,
+        plan: "Google AI Studio",
+        quotas: [],
+        quotaSupported: false,
+        message: "Connected — Google AI Studio does not expose a quota API.",
+        fetchedAt,
+      };
+    }
+    if (
+      normId === "groq" ||
+      normId === "cerebras" ||
+      normId === "sambanova" ||
+      normId === "mistral" ||
+      normId === "openai" ||
+      normId === "nvidia" ||
+      normId === "alibaba" ||
+      Boolean(cfg.customProviders?.[normId])
+    ) {
+      const res = await fetchOpenAICompatHeaderQuota(normId, cred.apiKey, customBaseUrl);
+      return { connectionId, provider: normId, fetchedAt, ...res };
+    }
+
+    return {
+      connectionId,
+      provider: normId,
+      quotas: [],
+      quotaSupported: false,
+      message: `Quota API not available for ${normId}.`,
+      fetchedAt,
+    };
+  } catch (err: unknown) {
+    return {
+      connectionId,
+      provider: normId,
+      quotas: [],
+      quotaSupported: QUOTA_SUPPORTED_PROVIDERS.has(normId),
+      error: err instanceof Error ? err.message : String(err),
+      fetchedAt,
+    };
+  }
+}

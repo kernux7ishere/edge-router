@@ -69,7 +69,7 @@ export default function Modal({
           <div className="flex items-center justify-between px-4 py-3 border-b border-border-subtle">
             <div className="flex items-center min-w-0">
               {showTrafficLights && (
-                <div className="hidden md:flex items-center gap-2 mr-4">
+                <div className="hidden lg:flex items-center gap-2 mr-4">
                   <button
                     type="button"
                     onClick={onClose}
@@ -91,7 +91,7 @@ export default function Modal({
               type="button"
               onClick={onClose}
               aria-label="Close"
-              className="md:hidden p-1.5 rounded-[10px] text-text-muted hover:bg-surface-2 hover:text-text-main transition-colors"
+              className="lg:hidden p-1.5 rounded-[10px] text-text-muted hover:bg-surface-2 hover:text-text-main transition-colors"
             >
               <span className="material-symbols-outlined text-[20px]">close</span>
             </button>
