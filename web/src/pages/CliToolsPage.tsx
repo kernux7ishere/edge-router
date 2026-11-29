@@ -266,7 +266,12 @@ export default function CliToolsPage() {
       if (c.enabled) opts.push({ value: c.id, label: `Combo: ${c.id}` });
     }
     for (const p of providers) {
-      if (!p.enabled) continue;
+      const connected =
+        p.keyCount > 0 ||
+        Boolean(p.hasEnvKey) ||
+        p.id === "cloudflare-ai" ||
+        p.id === "pollinations";
+      if (!p.enabled || !connected) continue;
       for (const m of p.models.slice(0, 8)) {
         const val = m.startsWith(`${p.id}/`) || m.startsWith("@cf/") ? m : `${p.id}/${m}`;
         opts.push({ value: val, label: val });

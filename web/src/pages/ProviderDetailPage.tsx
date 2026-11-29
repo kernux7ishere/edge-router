@@ -309,20 +309,32 @@ export default function ProviderDetailPage({
         source: string;
         discoverySupported: boolean;
         fetchError: string | null;
+        synced?: boolean;
       }>(`/api/admin/providers/${encodeURIComponent(provider.id)}/fetch-models`, {
         method: "POST",
         body: JSON.stringify({}),
       });
-      setSyncInfo({
-        source: res.source,
-        discoverySupported: res.discoverySupported,
-        fetchError: res.fetchError,
-        models: res.models || [],
-      });
-      if (res.fetchError) {
-        notify("warning", res.fetchError);
+      if (res.synced || res.source === "upstream") {
+        setSyncInfo({
+          source: res.source,
+          discoverySupported: res.discoverySupported,
+          fetchError: null,
+          models: [],
+        });
+        await loadAll();
+        notify("success", `Synced ${res.models?.length || 0} models from upstream`);
       } else {
-        notify("success", `Discovered ${res.models?.length || 0} models (${res.source})`);
+        setSyncInfo({
+          source: res.source,
+          discoverySupported: res.discoverySupported,
+          fetchError: res.fetchError,
+          models: [],
+        });
+        if (res.fetchError) {
+          notify("warning", res.fetchError);
+        } else {
+          notify("info", `Catalog has ${res.models?.length || 0} models (${res.source})`);
+        }
       }
     } catch (err: any) {
       notify("error", err.message || "Model discovery failed");
@@ -469,6 +481,7 @@ export default function ProviderDetailPage({
     ? Math.max(provider.keyCount, agyStatus?.accountCount || 0)
     : sortedCredentials.length;
   const isKeyless = provider.id === "cloudflare-ai" || provider.id === "pollinations";
+  const isConnected = connectionCount > 0 || Boolean(provider.hasEnvKey) || isKeyless;
   const nextPriority =
     sortedCredentials.reduce((max, c) => Math.max(max, c.priority ?? 1), 0) + 1;
 
@@ -516,13 +529,15 @@ export default function ProviderDetailPage({
             </div>
           </div>
 
-          <div className="flex items-center gap-3 shrink-0">
-            <Toggle
-              checked={provider.enabled}
-              label={provider.enabled ? t("common.enabled") : t("common.disabled")}
-              onChange={handleToggleProvider}
-            />
-          </div>
+          {isConnected && (
+            <div className="flex items-center gap-3 shrink-0">
+              <Toggle
+                checked={provider.enabled}
+                label={provider.enabled ? t("common.enabled") : t("common.disabled")}
+                onChange={handleToggleProvider}
+              />
+            </div>
+          )}
         </div>
       </div>
 
@@ -863,58 +878,69 @@ export default function ProviderDetailPage({
 
       {/* Available Models Card */}
       <Card
-        title={`${t("providers.availableModels")} (${displayedModels.length})`}
+        title={
+          isConnected
+            ? `${t("providers.availableModels")} (${displayedModels.length})`
+            : t("providers.availableModels")
+        }
         icon="smart_toy"
         action={
-          <div className="flex flex-wrap items-center gap-2">
-            <Button
-              size="sm"
-              variant="secondary"
-              icon="sync"
-              onClick={handleSyncModels}
-              loading={syncing}
-            >
-              {t("providers.syncModels")}
-            </Button>
-            <Button
-              size="sm"
-              variant="secondary"
-              icon="science"
-              onClick={() => handleTestModels()}
-              loading={testing}
-            >
-              {t("providers.testModels")}
-            </Button>
-            {(provider.allModels || provider.models || []).length > 0 && (
-              <>
-                <Button
-                  size="sm"
-                  variant="secondary"
-                  icon="restart_alt"
-                  onClick={() => handleBatchToggleModels(true)}
-                  disabled={batchToggling}
-                >
-                  {t("providers.enableAll")}
-                </Button>
-                <Button
-                  size="sm"
-                  variant="secondary"
-                  icon="block"
-                  onClick={() => handleBatchToggleModels(false)}
-                  disabled={batchToggling}
-                >
-                  {t("providers.disableAll")}
-                </Button>
-              </>
-            )}
-          </div>
+          isConnected ? (
+            <div className="flex flex-wrap items-center gap-2">
+              <Button
+                size="sm"
+                variant="secondary"
+                icon="sync"
+                onClick={handleSyncModels}
+                loading={syncing}
+              >
+                {t("providers.syncModels")}
+              </Button>
+              <Button
+                size="sm"
+                variant="secondary"
+                icon="science"
+                onClick={() => handleTestModels()}
+                loading={testing}
+              >
+                {t("providers.testModels")}
+              </Button>
+              {(provider.allModels || provider.models || []).length > 0 && (
+                <>
+                  <Button
+                    size="sm"
+                    variant="secondary"
+                    icon="restart_alt"
+                    onClick={() => handleBatchToggleModels(true)}
+                    disabled={batchToggling}
+                  >
+                    {t("providers.enableAll")}
+                  </Button>
+                  <Button
+                    size="sm"
+                    variant="secondary"
+                    icon="block"
+                    onClick={() => handleBatchToggleModels(false)}
+                    disabled={batchToggling}
+                  >
+                    {t("providers.disableAll")}
+                  </Button>
+                </>
+              )}
+            </div>
+          ) : undefined
         }
       >
+        {!isConnected ? (
+          <div className="py-6 text-center text-xs text-text-muted border border-dashed border-border rounded-xl">
+            {t("providers.connectToViewModels")}
+          </div>
+        ) : (
         <div className="flex flex-col gap-4">
           {syncInfo && (
             <div className="flex flex-wrap items-center gap-2">
               <Badge variant={syncInfo.source === "upstream" ? "success" : "default"} size="sm">
-                {syncInfo.source} · {syncInfo.models.length}
+                {syncInfo.source} · {displayedModels.length}
               </Badge>
               {syncInfo.fetchError && (
                 <span className="text-xs text-amber-600 dark:text-amber-400">
@@ -1038,6 +1064,7 @@ export default function ProviderDetailPage({
             )}
           </div>
         </div>
+        )}
       </Card>
 
       {/* Add API Key Modal */}

@@ -476,4 +476,100 @@ describe("Admin API & SPA Assets Routing", () => {
     expect(groqQuota.quotas[0].used).toBe(400);
     expect(groqQuota.quotas[0].total).toBe(14400);
   });
+
+  it("toggles circuit breakers globally and per provider", async () => {
+    const { env } = createMockEnv();
+
+    const initialRes = await app.request("/api/admin/circuits", { headers: authHeaders }, env);
+    expect(initialRes.status).toBe(200);
+    const initial = (await initialRes.json()) as {
+      globalEnabled: boolean;
+      circuits: Array<{ provider: string; enabled: boolean }>;
+    };
+    expect(initial.globalEnabled).toBe(true);
+    expect(initial.circuits.find((c) => c.provider === "groq")?.enabled).toBe(true);
+
+    const toggleProvRes = await app.request(
+      "/api/admin/circuits/groq/toggle",
+      {
+        method: "POST",
+        headers: authHeaders,
+        body: JSON.stringify({ enabled: false }),
+      },
+      env
+    );
+    expect(toggleProvRes.status).toBe(200);
+    expect(((await toggleProvRes.json()) as { enabled: boolean }).enabled).toBe(false);
+
+    const toggleGlobalRes = await app.request(
+      "/api/admin/circuits/toggle",
+      {
+        method: "POST",
+        headers: authHeaders,
+        body: JSON.stringify({ enabled: false }),
+      },
+      env
+    );
+    expect(toggleGlobalRes.status).toBe(200);
+    expect(((await toggleGlobalRes.json()) as { globalEnabled: boolean }).globalEnabled).toBe(false);
+
+    const afterRes = await app.request("/api/admin/circuits", { headers: authHeaders }, env);
+    const after = (await afterRes.json()) as {
+      globalEnabled: boolean;
+      circuits: Array<{ provider: string; enabled: boolean }>;
+    };
+    expect(after.globalEnabled).toBe(false);
+    expect(after.circuits.every((c) => c.enabled === false)).toBe(true);
+  });
+
+  it("replaces outdated models with fresh upstream list on fetch-models", async () => {
+    const { env } = createMockEnv();
+
+    await app.request(
+      "/api/admin/providers/groq/keys",
+      {
+        method: "POST",
+        headers: authHeaders,
+        body: JSON.stringify({ keys: ["gsk_sync_test_1234"] }),
+      },
+      env
+    );
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string) => {
+        if (String(url).includes("api.groq.com/openai/v1/models")) {
+          return new Response(
+            JSON.stringify({
+              data: [{ id: "llama-3.3-70b-versatile" }, { id: "new-groq-model-2026" }],
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } }
+          );
+        }
+        return new Response("{}", { status: 404 });
+      })
+    );
+
+    const syncRes = await app.request(
+      "/api/admin/providers/groq/fetch-models",
+      {
+        method: "POST",
+        headers: authHeaders,
+        body: JSON.stringify({}),
+      },
+      env
+    );
+    expect(syncRes.status).toBe(200);
+    const syncJson = (await syncRes.json()) as { synced: boolean; models: string[] };
+    expect(syncJson.synced).toBe(true);
+    expect(syncJson.models).toEqual(["llama-3.3-70b-versatile", "new-groq-model-2026"]);
+
+    const cfgRes = await app.request("/api/admin/config", { headers: authHeaders }, env);
+    const cfgJson = (await cfgRes.json()) as {
+      providers: Array<{ id: string; allModels: string[] }>;
+    };
+    const groq = cfgJson.providers.find((p) => p.id === "groq")!;
+    expect(groq.allModels).toEqual(["llama-3.3-70b-versatile", "new-groq-model-2026"]);
+    expect(groq.allModels).not.toContain("llama-3.1-8b-instant");
+  });
 });

@@ -68,6 +68,7 @@ export default function SettingsPage() {
     enableJinaReader: true,
     enableMcpServer: false,
     enableQuotaSharing: false,
+    enableCircuitBreaker: true,
   });
   const [savingSettings, setSavingSettings] = useState(false);
 
@@ -300,6 +301,11 @@ export default function SettingsPage() {
               checked={settings.enableQuotaSharing}
               onChange={(v) => updateGatewaySettings({ enableQuotaSharing: v })}
               label={t("settings.quotaSharing")}
+            />
+            <Toggle
+              checked={settings.enableCircuitBreaker !== false}
+              onChange={(v) => updateGatewaySettings({ enableCircuitBreaker: v })}
+              label={t("settings.circuitBreaker")}
             />
           </div>
         </div>

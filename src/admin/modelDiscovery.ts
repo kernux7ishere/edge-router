@@ -46,13 +46,24 @@ const ANTIGRAVITY_DISCOVERY_HOSTS = [
 ];
 
 function orderAntigravityModels(ids: string[], payload: any): string[] {
-  const available = new Set(ids);
+  const modelsMap =
+    payload?.models && typeof payload.models === "object" && !Array.isArray(payload.models)
+      ? (payload.models as Record<string, any>)
+      : null;
+  const available = new Set(
+    ids.filter((id) => {
+      if (/^(tab_|chat_)/i.test(id)) return false;
+      if (modelsMap && modelsMap[id]?.isInternal === true) return false;
+      return true;
+    })
+  );
   const ordered: string[] = [];
 
   const push = (id: unknown) => {
     if (typeof id !== "string") return;
     const clean = id.replace(/^models\//, "");
     if (/^(tab_|chat_)/i.test(clean)) return;
+    if (modelsMap && modelsMap[clean]?.isInternal === true) return;
     if (available.has(clean) && !ordered.includes(clean)) ordered.push(clean);
   };
 

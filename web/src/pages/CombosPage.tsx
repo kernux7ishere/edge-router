@@ -60,10 +60,17 @@ export default function CombosPage() {
         apiFetch<AdminConfigResponse>("/api/admin/config"),
       ]);
       setCombos(combosRes.combos || []);
-      setProviders(cfgRes.providers || []);
-      if (!addProvider && cfgRes.providers?.length) {
-        setAddProvider(cfgRes.providers[0].id);
-        setAddModel(cfgRes.providers[0].models?.[0] || "");
+      const connectedProviders = (cfgRes.providers || []).filter(
+        (p) =>
+          p.keyCount > 0 ||
+          Boolean(p.hasEnvKey) ||
+          p.id === "cloudflare-ai" ||
+          p.id === "pollinations"
+      );
+      setProviders(connectedProviders);
+      if (!addProvider && connectedProviders.length) {
+        setAddProvider(connectedProviders[0].id);
+        setAddModel(connectedProviders[0].models?.[0] || "");
       }
     } catch (err: any) {
       notify("error", err.message || "Failed to load combos");

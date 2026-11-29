@@ -293,13 +293,16 @@ export async function dispatchWithCascade(
 
   const maxRetries = boundedInt(env.MAX_RETRIES, 3, 1, 10);
   const candidateTimeout = boundedInt(env.CASCADE_TIMEOUT_MS, 45000, 5000, 120000);
+  const cbGlobalEnabled = adminCfg.gatewaySettings?.enableCircuitBreaker !== false;
+  const cbDisabledSet = new Set(adminCfg.gatewaySettings?.disabledCircuitProviders || []);
 
   const hasTools = !!request.tools?.length;
   const wantedStream = request.stream ?? false;
   const attempts: Array<{ provider: string; model: string; status: number; message: string }> = [];
 
   for (const candidate of ordered) {
-    const available = await isProviderAvailable(env, candidate.provider);
+    const cbEnabled = cbGlobalEnabled && !cbDisabledSet.has(candidate.provider);
+    const available = cbEnabled ? await isProviderAvailable(env, candidate.provider) : true;
     if (!available) {
       attempts.push({ provider: candidate.provider, model: candidate.model, status: 0, message: "Circuit open" });
       continue;
@@ -368,14 +371,14 @@ export async function dispatchWithCascade(
         } catch (err) {
           if (err instanceof UpstreamTimeout) {
             attempts.push({ provider: candidate.provider, model: candidate.model, status: 504, message: "Timeout" });
-            await recordProviderFailure(env, candidate.provider, ctx);
+            if (cbEnabled) await recordProviderFailure(env, candidate.provider, ctx);
             break;
           }
           throw err;
         }
 
         if (response.ok) {
-          await recordProviderSuccess(env, candidate.provider, ctx);
+          if (cbEnabled) await recordProviderSuccess(env, candidate.provider, ctx);
           recordCandidateSuccess(candidate);
 
           if (needsToolEmulation) {
@@ -442,13 +445,13 @@ export async function dispatchWithCascade(
           continue;
         }
         if (failure.scope === "transient") {
-          await recordProviderFailure(env, candidate.provider, ctx);
+          if (cbEnabled) await recordProviderFailure(env, candidate.provider, ctx);
         }
         break;
       } catch (err: any) {
         const msg = (err?.message || "Unknown error").slice(0, 100);
         attempts.push({ provider: candidate.provider, model: candidate.model, status: 0, message: msg });
-        await recordProviderFailure(env, candidate.provider, ctx);
+        if (cbEnabled) await recordProviderFailure(env, candidate.provider, ctx);
         break;
       }
     }

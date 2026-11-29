@@ -16,6 +16,20 @@ import SegmentedControl from "@web/components/ui/SegmentedControl";
 import ProviderIcon from "@web/components/ui/ProviderIcon";
 import AddCompatibleModal from "@web/components/providers/AddCompatibleModal";
 
+type CategoryFilter = "all" | "oauth" | "apikey" | "custom";
+type StatusFilter = "all" | "configured" | "disabled";
+
+function isProviderKeyless(p: ProviderItem): boolean {
+  return p.id === "cloudflare-ai" || p.id === "pollinations";
+}
+
+function getProviderCategory(p: ProviderItem): "oauth" | "apikey" | "keyless" | "custom" {
+  if (!p.isBuiltIn) return "custom";
+  if (p.authType === "oauth") return "oauth";
+  if (p.authType === "native-binding") return "keyless";
+  return "apikey";
+}
+
 export default function ProvidersPage({
   onSelectProvider,
   onConfigLoaded,
@@ -31,7 +45,8 @@ export default function ProvidersPage({
   const [loading, setLoading] = useState(true);
 
   const [search, setSearch] = useState("");
-  const [filter, setFilter] = useState<"all" | "configured" | "disabled">("all");
+  const [statusFilter, setStatusFilter] = useState<StatusFilter>("all");
+  const [categoryFilter, setCategoryFilter] = useState<CategoryFilter>("all");
   const [compatibleVariant, setCompatibleVariant] = useState<"openai" | "anthropic" | null>(null);
 
   const loadAll = async () => {
@@ -73,150 +88,237 @@ export default function ProvidersPage({
     }
   };
 
+  const getEffectiveKeys = (p: ProviderItem) =>
+    p.id === "antigravity" ? Math.max(p.keyCount, agyStatus?.accountCount || 0) : p.keyCount;
+
+  const isProviderConnected = (p: ProviderItem) =>
+    getEffectiveKeys(p) > 0 || Boolean(p.hasEnvKey) || isProviderKeyless(p);
+
   const filteredProviders = useMemo(() => {
     const list = config?.providers || [];
     const q = search.trim().toLowerCase();
     return list.filter((p) => {
       if (q && !p.name.toLowerCase().includes(q) && !p.id.toLowerCase().includes(q)) return false;
-      if (filter === "configured") {
-        const hasAgy = p.id === "antigravity" && (agyStatus?.accountCount || 0) > 0;
-        return p.keyCount > 0 || hasAgy || p.id === "cloudflare-ai" || p.id === "pollinations";
-      }
-      if (filter === "disabled") return !p.enabled;
+      const connected = isProviderConnected(p);
+      if (statusFilter === "configured" && !connected) return false;
+      if (statusFilter === "disabled" && (!connected || p.enabled)) return false;
+      const cat = getProviderCategory(p);
+      if (categoryFilter === "oauth" && cat !== "oauth") return false;
+      if (categoryFilter === "apikey" && cat !== "apikey" && cat !== "keyless") return false;
+      if (categoryFilter === "custom" && cat !== "custom") return false;
       return true;
     });
-  }, [config, search, filter, agyStatus]);
+  }, [config, search, statusFilter, categoryFilter, agyStatus]);
+
+  const sections = useMemo(() => {
+    const sortConnectedFirst = (items: ProviderItem[]) =>
+      [...items].sort((a, b) => {
+        const ca = isProviderConnected(a) ? 0 : 1;
+        const cb = isProviderConnected(b) ? 0 : 1;
+        if (ca !== cb) return ca - cb;
+        return a.name.localeCompare(b.name);
+      });
+
+    const oauth = sortConnectedFirst(
+      filteredProviders.filter((p) => getProviderCategory(p) === "oauth")
+    );
+    const apikey = sortConnectedFirst(
+      filteredProviders.filter((p) => getProviderCategory(p) === "apikey")
+    );
+    const keyless = sortConnectedFirst(
+      filteredProviders.filter((p) => getProviderCategory(p) === "keyless")
+    );
+    const custom = sortConnectedFirst(
+      filteredProviders.filter((p) => getProviderCategory(p) === "custom")
+    );
+
+    return [
+      { id: "oauth", title: t("providers.sectionOAuth"), icon: "verified_user", items: oauth },
+      { id: "apikey", title: t("providers.sectionApiKey"), icon: "key", items: apikey },
+      { id: "keyless", title: t("providers.sectionKeyless"), icon: "bolt", items: keyless },
+      { id: "custom", title: t("providers.sectionCustom"), icon: "extension", items: custom },
+    ].filter((s) => s.items.length > 0);
+  }, [filteredProviders, t, agyStatus]);
+
+  const renderProviderCard = (p: ProviderItem) => {
+    const effectiveKeys = getEffectiveKeys(p);
+    const isKeyless = isProviderKeyless(p);
+    const isConnected = isProviderConnected(p);
+    const cat = getProviderCategory(p);
+
+    return (
+      <Card
+        key={p.id}
+        hover
+        padding="sm"
+        onClick={() => onSelectProvider(p.id)}
+        className={`flex flex-col justify-between gap-4 ${isConnected && !p.enabled ? "opacity-65" : ""}`}
+      >
+        <div className="flex items-start justify-between gap-3">
+          <div className="flex items-center gap-3 min-w-0">
+            <ProviderIcon providerId={p.id} size={36} />
+            <div className="min-w-0">
+              <h3 className="font-semibold text-sm text-text-main truncate">{p.name}</h3>
+              <p className="text-xs font-mono text-text-muted truncate">{p.id}</p>
+            </div>
+          </div>
+          {isConnected && (
+            <div onClick={(e) => e.stopPropagation()}>
+              <Toggle
+                size="sm"
+                checked={p.enabled}
+                onChange={(val) => handleToggleProvider(p, val)}
+              />
+            </div>
+          )}
+        </div>
+
+        <div className="flex flex-wrap items-center gap-1.5">
+          {isConnected ? (
+            !p.enabled ? (
+              <Badge variant="default" size="sm" dot>
+                {t("common.disabled")}
+              </Badge>
+            ) : (
+              <Badge variant="success" size="sm" dot>
+                {isKeyless && effectiveKeys === 0 && !p.hasEnvKey
+                  ? t("common.active")
+                  : t("providers.connectedCount", {
+                      count: Math.max(effectiveKeys, p.hasEnvKey ? 1 : 0),
+                    })}
+              </Badge>
+            )
+          ) : (
+            <Badge variant="default" size="sm">
+              {t("providers.noConnections")}
+            </Badge>
+          )}
+
+          {isConnected && (
+            <Badge variant="default" size="sm">
+              {t("providers.modelsCount", { count: p.models.length })}
+            </Badge>
+          )}
+
+          {cat === "oauth" ? (
+            <Badge variant="primary" size="sm">
+              OAuth
+            </Badge>
+          ) : cat === "custom" ? (
+            <Badge variant="info" size="sm">
+              {p.protocol}
+            </Badge>
+          ) : cat === "apikey" ? (
+            <Badge variant="default" size="sm">
+              API Key
+            </Badge>
+          ) : null}
+        </div>
+
+        <div className="flex items-center justify-between pt-2 border-t border-border-subtle">
+          <span className="text-[11px] font-mono text-text-muted truncate max-w-[180px]">
+            {p.baseUrl || "native-binding"}
+          </span>
+          <Button
+            size="xs"
+            variant="outline"
+            icon="tune"
+            onClick={(e) => {
+              e.stopPropagation();
+              onSelectProvider(p.id);
+            }}
+          >
+            {t("providers.manage")}
+          </Button>
+        </div>
+      </Card>
+    );
+  };
 
   return (
     <div className="flex flex-col gap-6">
       {/* Toolbar */}
-      <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
-        <div className="flex flex-col sm:flex-row sm:items-center gap-3 flex-1">
-          <Input
-            className="sm:w-64"
-            icon="search"
-            placeholder={t("common.search")}
-            value={search}
-            onChange={(e) => setSearch(e.target.value)}
-          />
-          <SegmentedControl
-            size="sm"
-            value={filter}
-            onChange={(v) => setFilter(v as "all" | "configured" | "disabled")}
-            options={[
-              { value: "all", label: t("providers.filterAll") },
-              { value: "configured", label: t("providers.filterConfigured") },
-              { value: "disabled", label: t("providers.filterDisabled") },
-            ]}
-          />
-        </div>
+      <div className="flex flex-col gap-3">
+        <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+          <div className="flex flex-wrap items-center gap-2.5 flex-1">
+            <Input
+              className="w-full sm:w-60"
+              icon="search"
+              placeholder={t("common.search")}
+              value={search}
+              onChange={(e) => setSearch(e.target.value)}
+            />
+            <SegmentedControl
+              size="sm"
+              value={categoryFilter}
+              onChange={(v) => setCategoryFilter(v as CategoryFilter)}
+              options={[
+                { value: "all", label: t("providers.categoryAll") },
+                { value: "oauth", label: t("providers.categoryOAuth") },
+                { value: "apikey", label: t("providers.categoryApiKey") },
+                { value: "custom", label: t("providers.categoryCustom") },
+              ]}
+            />
+            <SegmentedControl
+              size="sm"
+              value={statusFilter}
+              onChange={(v) => setStatusFilter(v as StatusFilter)}
+              options={[
+                { value: "all", label: t("providers.filterAll") },
+                { value: "configured", label: t("providers.filterConfigured") },
+                { value: "disabled", label: t("providers.filterDisabled") },
+              ]}
+            />
+          </div>
 
-        <div className="flex flex-wrap items-center gap-2">
-          <Button
-            size="sm"
-            variant="secondary"
-            icon="add"
-            onClick={() => setCompatibleVariant("openai")}
-          >
-            {t("providers.addOpenAI")}
-          </Button>
-          <Button
-            size="sm"
-            variant="secondary"
-            icon="add"
-            onClick={() => setCompatibleVariant("anthropic")}
-          >
-            {t("providers.addAnthropic")}
-          </Button>
+          <div className="flex flex-wrap items-center gap-2">
+            <Button
+              size="sm"
+              variant="secondary"
+              icon="add"
+              onClick={() => setCompatibleVariant("openai")}
+            >
+              {t("providers.addOpenAI")}
+            </Button>
+            <Button
+              size="sm"
+              variant="secondary"
+              icon="add"
+              onClick={() => setCompatibleVariant("anthropic")}
+            >
+              {t("providers.addAnthropic")}
+            </Button>
+          </div>
         </div>
       </div>
 
-      {/* Provider Grid */}
+      {/* Provider Sections */}
       {loading ? (
         <div className="py-12 text-center text-sm text-text-muted">{t("common.loading")}</div>
+      ) : sections.length === 0 ? (
+        <Card padding="lg">
+          <div className="text-center py-8 text-sm text-text-muted">
+            No providers match your search or filters.
+          </div>
+        </Card>
       ) : (
-        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
-          {filteredProviders.map((p) => {
-            const effectiveKeys =
-              p.id === "antigravity" ? Math.max(p.keyCount, agyStatus?.accountCount || 0) : p.keyCount;
-            const isKeyless = p.id === "cloudflare-ai" || p.id === "pollinations";
-            const isConnected = effectiveKeys > 0 || isKeyless;
-
-            return (
-              <Card
-                key={p.id}
-                hover
-                padding="sm"
-                onClick={() => onSelectProvider(p.id)}
-                className={`flex flex-col justify-between gap-4 ${p.enabled ? "" : "opacity-65"}`}
-              >
-                <div className="flex items-start justify-between gap-3">
-                  <div className="flex items-center gap-3 min-w-0">
-                    <ProviderIcon providerId={p.id} size={36} />
-                    <div className="min-w-0">
-                      <h3 className="font-semibold text-sm text-text-main truncate">{p.name}</h3>
-                      <p className="text-xs font-mono text-text-muted truncate">{p.id}</p>
-                    </div>
-                  </div>
-                  <div onClick={(e) => e.stopPropagation()}>
-                    <Toggle
-                      size="sm"
-                      checked={p.enabled}
-                      onChange={(val) => handleToggleProvider(p, val)}
-                    />
-                  </div>
-                </div>
-
-                <div className="flex flex-wrap items-center gap-1.5">
-                  {!p.enabled ? (
-                    <Badge variant="default" size="sm" dot>
-                      {t("common.disabled")}
-                    </Badge>
-                  ) : isConnected ? (
-                    <Badge variant="success" size="sm" dot>
-                      {isKeyless && effectiveKeys === 0
-                        ? t("common.active")
-                        : t("providers.connectedCount", { count: effectiveKeys })}
-                    </Badge>
-                  ) : (
-                    <Badge variant="default" size="sm">
-                      {t("providers.noConnections")}
-                    </Badge>
-                  )}
-                  <Badge variant="default" size="sm">
-                    {t("providers.modelsCount", { count: p.models.length })}
-                  </Badge>
-                  {p.authType === "oauth" && (
-                    <Badge variant="primary" size="sm">
-                      OAuth
-                    </Badge>
-                  )}
-                  {!p.isBuiltIn && (
-                    <Badge variant="info" size="sm">
-                      {p.protocol}
-                    </Badge>
-                  )}
-                </div>
-
-                <div className="flex items-center justify-between pt-2 border-t border-border-subtle">
-                  <span className="text-[11px] font-mono text-text-muted truncate max-w-[180px]">
-                    {p.baseUrl || "native-binding"}
-                  </span>
-                  <Button
-                    size="xs"
-                    variant="outline"
-                    icon="tune"
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      onSelectProvider(p.id);
-                    }}
-                  >
-                    {t("providers.manage")}
-                  </Button>
-                </div>
-              </Card>
-            );
-          })}
+        <div className="flex flex-col gap-8">
+          {sections.map((section) => (
+            <div key={section.id} className="flex flex-col gap-3">
+              <div className="flex items-center gap-2">
+                <span className="material-symbols-outlined text-[20px] text-primary">
+                  {section.icon}
+                </span>
+                <h2 className="text-base sm:text-lg font-semibold text-text-main">
+                  {section.title}
+                </h2>
+                <span className="text-xs text-text-muted">({section.items.length})</span>
+              </div>
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
+                {section.items.map(renderProviderCard)}
+              </div>
+            </div>
+          ))}
         </div>
       )}
 

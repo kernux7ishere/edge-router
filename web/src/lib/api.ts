@@ -81,6 +81,7 @@ export interface ProviderItem {
   supportsTools: boolean;
   supportsVision: boolean;
   keyCount: number;
+  hasEnvKey?: boolean;
   keys: string[];
   credentials?: ProviderCredentialItem[];
 }
@@ -221,6 +222,7 @@ export interface UsageSummaryItem {
 
 export interface CircuitItem {
   provider: string;
+  enabled?: boolean;
   state: "closed" | "open" | "half-open";
   failures: number;
   trippedAt: number | null;
@@ -234,6 +236,8 @@ export interface GatewaySettings {
   enableJinaReader: boolean;
   enableMcpServer: boolean;
   enableQuotaSharing: boolean;
+  enableCircuitBreaker?: boolean;
+  disabledCircuitProviders?: string[];
 }
 
 export interface SearchConfig {

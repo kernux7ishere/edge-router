@@ -104,6 +104,8 @@ export interface GatewaySettings {
   enableJinaReader?: boolean;
   enableMcpServer?: boolean;
   enableQuotaSharing?: boolean;
+  enableCircuitBreaker?: boolean;
+  disabledCircuitProviders?: string[];
 }
 
 export interface AdminConfig {

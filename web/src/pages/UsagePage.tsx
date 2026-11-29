@@ -5,6 +5,7 @@ import { useToast } from "@web/lib/toast";
 import Card from "@web/components/ui/Card";
 import Badge from "@web/components/ui/Badge";
 import Button from "@web/components/ui/Button";
+import Toggle from "@web/components/ui/Toggle";
 import SegmentedControl from "@web/components/ui/SegmentedControl";
 import ProviderIcon from "@web/components/ui/ProviderIcon";
 
@@ -17,6 +18,7 @@ export default function UsagePage() {
 
   const [summaries, setSummaries] = useState<UsageSummaryItem[]>([]);
   const [circuits, setCircuits] = useState<CircuitItem[]>([]);
+  const [circuitsGlobalEnabled, setCircuitsGlobalEnabled] = useState(true);
   const [period, setPeriod] = useState<"daily" | "monthly">("monthly");
   const [loading, setLoading] = useState(true);
   const [resetting, setResetting] = useState<string | null>(null);
@@ -26,10 +28,11 @@ export default function UsagePage() {
     try {
       const [usageRes, circuitsRes] = await Promise.all([
         apiFetch<{ summaries: UsageSummaryItem[] }>("/api/admin/usage"),
-        apiFetch<{ circuits: CircuitItem[] }>("/api/admin/circuits"),
+        apiFetch<{ globalEnabled?: boolean; circuits: CircuitItem[] }>("/api/admin/circuits"),
       ]);
       setSummaries(usageRes.summaries || []);
       setCircuits(circuitsRes.circuits || []);
+      setCircuitsGlobalEnabled(circuitsRes.globalEnabled !== false);
     } catch (err: any) {
       notify("error", err.message || "Failed to load usage & circuits");
     } finally {
@@ -41,6 +44,47 @@ export default function UsagePage() {
     loadData();
   }, []);
 
+  const handleToggleGlobalCircuit = async (enabled: boolean) => {
+    try {
+      const res = await apiFetch<{ ok: boolean; globalEnabled: boolean }>("/api/admin/circuits/toggle", {
+        method: "POST",
+        body: JSON.stringify({ enabled }),
+      });
+      setCircuitsGlobalEnabled(res.globalEnabled);
+      await loadData();
+      notify("success", res.globalEnabled ? t("usage.circuitsEnabled") : t("usage.circuitsDisabled"));
+    } catch (err: any) {
+      notify("error", err.message || "Failed to toggle circuit breakers");
+    }
+  };
+
+  const handleToggleProviderCircuit = async (provider: string, enabled: boolean) => {
+    try {
+      const updated = await apiFetch<CircuitItem & { ok: boolean }>(
+        `/api/admin/circuits/${encodeURIComponent(provider)}/toggle`,
+        {
+          method: "POST",
+          body: JSON.stringify({ enabled }),
+        }
+      );
+      setCircuits((prev) =>
+        prev.map((c) =>
+          c.provider === provider
+            ? {
+                provider,
+                enabled: updated.enabled,
+                state: updated.state,
+                failures: updated.failures,
+                trippedAt: updated.trippedAt,
+              }
+            : c
+        )
+      );
+    } catch (err: any) {
+      notify("error", err.message || "Failed to toggle provider circuit");
+    }
+  };
+
   const handleResetCircuit = async (provider: string) => {
     setResetting(provider);
     try {
@@ -51,7 +95,13 @@ export default function UsagePage() {
       setCircuits((prev) =>
         prev.map((c) =>
           c.provider === provider
-            ? { provider, state: updated.state, failures: updated.failures, trippedAt: updated.trippedAt }
+            ? {
+                ...c,
+                provider,
+                state: updated.state,
+                failures: updated.failures,
+                trippedAt: updated.trippedAt,
+              }
             : c
         )
       );
@@ -159,15 +209,35 @@ export default function UsagePage() {
       </Card>
 
       {/* Circuit Breakers */}
-      <Card title={t("usage.circuitsTitle")} subtitle={t("usage.circuitsDesc")} icon="electric_bolt">
+      <Card
+        title={t("usage.circuitsTitle")}
+        subtitle={t("usage.circuitsDesc")}
+        icon="electric_bolt"
+        action={
+          <Toggle
+            size="sm"
+            checked={circuitsGlobalEnabled}
+            label={circuitsGlobalEnabled ? t("usage.circuitsEnabled") : t("usage.circuitsDisabled")}
+            onChange={handleToggleGlobalCircuit}
+          />
+        }
+      >
         <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
           {circuits.map((c) => {
-            const variant =
-              c.state === "closed" ? "success" : c.state === "half-open" ? "warning" : "error";
+            const isCircuitActive = circuitsGlobalEnabled && c.enabled !== false;
+            const variant = !isCircuitActive
+              ? "default"
+              : c.state === "closed"
+                ? "success"
+                : c.state === "half-open"
+                  ? "warning"
+                  : "error";
             return (
               <div
                 key={c.provider}
-                className="flex items-center justify-between gap-3 p-3 rounded-xl border border-border-subtle bg-bg"
+                className={`flex items-center justify-between gap-3 p-3 rounded-xl border border-border-subtle bg-bg ${
+                  isCircuitActive ? "" : "opacity-60"
+                }`}
               >
                 <div className="flex items-center gap-2.5 min-w-0">
                   <ProviderIcon providerId={c.provider} size={28} />
@@ -178,9 +248,9 @@ export default function UsagePage() {
                 </div>
                 <div className="flex items-center gap-2 shrink-0">
                   <Badge variant={variant} size="sm" dot>
-                    {c.state}
+                    {isCircuitActive ? c.state : t("common.disabled")}
                   </Badge>
-                  {(c.state !== "closed" || c.failures > 0) && (
+                  {isCircuitActive && (c.state !== "closed" || c.failures > 0) && (
                     <Button
                       size="xs"
                       variant="ghost"
@@ -190,6 +260,12 @@ export default function UsagePage() {
                       {t("usage.resetCircuit")}
                     </Button>
                   )}
+                  <Toggle
+                    size="sm"
+                    checked={c.enabled !== false}
+                    disabled={!circuitsGlobalEnabled}
+                    onChange={(val) => handleToggleProviderCircuit(c.provider, val)}
+                  />
                 </div>
               </div>
             );

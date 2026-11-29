@@ -61,15 +61,12 @@ export default function ModelSelectModal({
   }, [enabledCombos, parsedQuery]);
 
   const groupedProviders = useMemo(() => {
-    const active = providers.filter((p) => p.enabled && (p.models?.length || 0) > 0);
-    const sorted = [...active].sort((a, b) => {
-      const aConfigured =
-        a.keyCount > 0 || a.id === "cloudflare-ai" || a.id === "pollinations" ? 0 : 1;
-      const bConfigured =
-        b.keyCount > 0 || b.id === "cloudflare-ai" || b.id === "pollinations" ? 0 : 1;
-      if (aConfigured !== bConfigured) return aConfigured - bConfigured;
-      return a.name.localeCompare(b.name);
-    });
+    const isConnected = (p: ProviderItem) =>
+      p.keyCount > 0 || Boolean(p.hasEnvKey) || p.id === "cloudflare-ai" || p.id === "pollinations";
+    const active = providers.filter(
+      (p) => p.enabled && isConnected(p) && (p.models?.length || 0) > 0
+    );
+    const sorted = [...active].sort((a, b) => a.name.localeCompare(b.name));
 
     return sorted
       .map((p) => {

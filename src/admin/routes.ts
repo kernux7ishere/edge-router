@@ -62,6 +62,7 @@ adminRouter.get("/config", async (c) => {
     const mergedModels = [...baseModels, ...customModels.filter((m) => !baseModels.includes(m))];
     const finalModels = mergedModels.filter((m) => cfg.modelStates[id + "/" + m]?.enabled !== false);
     const storedCreds = await getStoredProviderCredentials(c.env, id);
+    const effectiveCreds = await getProviderCredentials(c.env, id);
     const keys = storedCreds.map((item) => item.apiKey);
     const customBaseUrl =
       cfg.providerBaseUrls?.[id] || (id === "azure" ? c.env.AZURE_OPENAI_ENDPOINT : undefined);
@@ -83,6 +84,7 @@ adminRouter.get("/config", async (c) => {
       supportsTools: staticCfg.supportsTools,
       supportsVision: staticCfg.supportsVision,
       keyCount: keys.length,
+      hasEnvKey: effectiveCreds.length > storedCreds.filter((c) => c.enabled !== false).length,
       keys: keys.map(maskSecret),
       credentials: storedCreds.map((item, idx) => ({
         id: item.id || `idx_${idx}`,
@@ -98,6 +100,7 @@ adminRouter.get("/config", async (c) => {
 
   const customPromises = Object.entries(cfg.customProviders).map(async ([id, cp]) => {
     const storedCreds = await getStoredProviderCredentials(c.env, id);
+    const effectiveCreds = await getProviderCredentials(c.env, id);
     const keys = storedCreds.map((item) => item.apiKey);
     const removed = new Set(cfg.removedModels?.[id] || []);
     const allModels = (cp.models || []).filter((m) => !removed.has(m));
@@ -120,6 +123,7 @@ adminRouter.get("/config", async (c) => {
       supportsTools: cp.supportsTools,
       supportsVision: cp.supportsVision,
       keyCount: keys.length,
+      hasEnvKey: effectiveCreds.length > storedCreds.filter((c) => c.enabled !== false).length,
       keys: keys.map(maskSecret),
       credentials: storedCreds.map((item, idx) => ({
         id: item.id || `idx_${idx}`,
@@ -551,7 +555,11 @@ adminRouter.post("/providers/:id/models", async (c) => {
 
 adminRouter.post("/providers/:id/fetch-models", async (c) => {
   const id = normalizeProviderId(c.req.param("id"));
-  const body = (await c.req.json().catch(() => ({}))) as { apiKey?: string; baseUrl?: string };
+  const body = (await c.req.json().catch(() => ({}))) as {
+    apiKey?: string;
+    baseUrl?: string;
+    apply?: boolean;
+  };
   const cfg = await getAdminConfig(c.env);
   const prov = cfg.customProviders[id] || PROVIDER_REGISTRY[id];
 
@@ -584,9 +592,69 @@ adminRouter.post("/providers/:id/fetch-models", async (c) => {
     env: c.env,
   });
 
-  const upstreamModels = discovery.models;
+  const upstreamModels = Array.from(new Set(discovery.models.map((m) => m.trim()).filter(Boolean)));
   const upstreamFromApi = discovery.source === "upstream";
   const fetchError = discovery.error;
+  const shouldApply = body.apply !== false && upstreamFromApi && upstreamModels.length > 0;
+
+  if (shouldApply) {
+    const upstreamSet = new Set(upstreamModels);
+    const staticCatalog = Array.from(
+      new Set([...(PROVIDER_REGISTRY[id]?.models || []), ...(getStaticCatalog(id) || [])])
+    );
+    const staticSet = new Set(staticCatalog);
+
+    const updatedCfg = await mutateAdminConfig(c.env, (mut) => {
+      if (!mut.removedModels) mut.removedModels = {};
+      if (!mut.customModels) mut.customModels = {};
+      if (!mut.modelStates) mut.modelStates = {};
+
+      if (mut.customProviders[id]) {
+        mut.customProviders[id].models = [...upstreamModels];
+        delete mut.customModels[id];
+        delete mut.removedModels[id];
+      } else {
+        const obsoleteStatic = staticCatalog.filter((m) => !upstreamSet.has(m));
+        if (obsoleteStatic.length > 0) {
+          mut.removedModels[id] = obsoleteStatic;
+        } else {
+          delete mut.removedModels[id];
+        }
+
+        const extraUpstream = upstreamModels.filter((m) => !staticSet.has(m));
+        if (extraUpstream.length > 0) {
+          mut.customModels[id] = extraUpstream;
+        } else {
+          delete mut.customModels[id];
+        }
+      }
+
+      const prefix = `${id}/`;
+      for (const key of Object.keys(mut.modelStates)) {
+        if (key.startsWith(prefix)) {
+          const modelName = key.slice(prefix.length);
+          if (!upstreamSet.has(modelName)) {
+            delete mut.modelStates[key];
+          }
+        }
+      }
+    });
+
+    return c.json({
+      ok: true,
+      id,
+      models: upstreamModels,
+      upstreamCount: upstreamModels.length,
+      hasUpstream: true,
+      discoverySupported: discovery.discoverySupported,
+      source: discovery.source,
+      fetchError: null,
+      synced: true,
+      activeModels: upstreamModels.filter(
+        (m) => updatedCfg.modelStates[`${id}/${m}`]?.enabled !== false
+      ),
+    });
+  }
 
   const activeCustomModels = cfg.customModels[id] || [];
   const registryModels =
@@ -606,6 +674,7 @@ adminRouter.post("/providers/:id/fetch-models", async (c) => {
     discoverySupported: discovery.discoverySupported,
     source: discovery.source,
     fetchError,
+    synced: false,
     activeModels: Array.from(new Set([...registryModels, ...activeCustomModels])).filter(
       (m) => !removedModels.includes(m)
     ),
@@ -1308,6 +1377,8 @@ adminRouter.get("/settings", async (c) => {
       enableJinaReader: gs.enableJinaReader ?? c.env.ENABLE_JINA_READER !== "false",
       enableMcpServer: gs.enableMcpServer ?? c.env.ENABLE_MCP_SERVER === "true",
       enableQuotaSharing: gs.enableQuotaSharing ?? c.env.ENABLE_QUOTA_SHARING === "true",
+      enableCircuitBreaker: gs.enableCircuitBreaker ?? true,
+      disabledCircuitProviders: gs.disabledCircuitProviders || [],
     },
   });
 });
@@ -1326,6 +1397,12 @@ adminRouter.patch("/settings", async (c) => {
       ...(typeof body.enableJinaReader === "boolean" ? { enableJinaReader: body.enableJinaReader } : {}),
       ...(typeof body.enableMcpServer === "boolean" ? { enableMcpServer: body.enableMcpServer } : {}),
       ...(typeof body.enableQuotaSharing === "boolean" ? { enableQuotaSharing: body.enableQuotaSharing } : {}),
+      ...(typeof body.enableCircuitBreaker === "boolean"
+        ? { enableCircuitBreaker: body.enableCircuitBreaker }
+        : {}),
+      ...(Array.isArray(body.disabledCircuitProviders)
+        ? { disabledCircuitProviders: body.disabledCircuitProviders.map((p) => normalizeProviderId(p)) }
+        : {}),
     };
   });
   return c.json({ ok: true, settings: cfg.gatewaySettings });
@@ -1359,13 +1436,55 @@ adminRouter.get("/usage/:keyId", async (c) => {
 
 adminRouter.get("/circuits", async (c) => {
   const cfg = await getAdminConfig(c.env);
+  const globalEnabled = cfg.gatewaySettings?.enableCircuitBreaker !== false;
+  const disabledSet = new Set(cfg.gatewaySettings?.disabledCircuitProviders || []);
   const providers = Array.from(
     new Set([...Object.keys(PROVIDER_REGISTRY), ...Object.keys(cfg.customProviders || {})])
   );
   const results = await Promise.all(
-    providers.map(async (p) => ({ provider: p, ...(await getCircuitStatus(c.env, p)) }))
+    providers.map(async (p) => ({
+      provider: p,
+      enabled: globalEnabled && !disabledSet.has(p),
+      ...(await getCircuitStatus(c.env, p)),
+    }))
   );
-  return c.json({ circuits: results });
+  return c.json({ ok: true, globalEnabled, circuits: results });
+});
+
+adminRouter.post("/circuits/toggle", async (c) => {
+  const body = (await c.req.json().catch(() => ({}))) as { enabled?: boolean };
+  const cfg = await mutateAdminConfig(c.env, (mut) => {
+    const current = mut.gatewaySettings?.enableCircuitBreaker !== false;
+    const next = typeof body.enabled === "boolean" ? body.enabled : !current;
+    mut.gatewaySettings = {
+      ...(mut.gatewaySettings || {}),
+      enableCircuitBreaker: next,
+    };
+  });
+  const globalEnabled = cfg.gatewaySettings?.enableCircuitBreaker !== false;
+  return c.json({ ok: true, globalEnabled });
+});
+
+adminRouter.post("/circuits/:provider/toggle", async (c) => {
+  const provider = normalizeProviderId(c.req.param("provider"));
+  const body = (await c.req.json().catch(() => ({}))) as { enabled?: boolean };
+  const cfg = await mutateAdminConfig(c.env, (mut) => {
+    const list = new Set(mut.gatewaySettings?.disabledCircuitProviders || []);
+    const currentlyEnabled = !list.has(provider);
+    const next = typeof body.enabled === "boolean" ? body.enabled : !currentlyEnabled;
+    if (next) list.delete(provider);
+    else list.add(provider);
+    mut.gatewaySettings = {
+      ...(mut.gatewaySettings || {}),
+      disabledCircuitProviders: Array.from(list),
+    };
+  });
+  const disabledSet = new Set(cfg.gatewaySettings?.disabledCircuitProviders || []);
+  const enabled = (cfg.gatewaySettings?.enableCircuitBreaker !== false) && !disabledSet.has(provider);
+  if (!enabled) {
+    await resetCircuit(c.env, provider);
+  }
+  return c.json({ ok: true, provider, enabled, ...(await getCircuitStatus(c.env, provider)) });
 });
 
 adminRouter.post("/circuits/:provider/reset", async (c) => {
