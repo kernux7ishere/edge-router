@@ -4,15 +4,57 @@
 
 export type ProviderId =
   | "openai"
+  | "anthropic"
   | "azure"
   | "bedrock"
+  | "bedrock-xai"
+  | "vertex"
+  | "vertex-partner"
   | "alibaba"
+  | "alicode"
+  | "alicode-intl"
+  | "alims-intl"
+  | "alitp-intl"
   | "gemini"
+  | "gemini-cli"
   | "groq"
   | "kiro"
   | "cerebras"
   | "cloudflare-ai"
   | "antigravity"
+  | "claude"
+  | "codex"
+  | "github"
+  | "cline"
+  | "clinepass"
+  | "kilocode"
+  | "kilo-gateway"
+  | "glm"
+  | "glm-cn"
+  | "kimi"
+  | "grok-cli"
+  | "xai"
+  | "codebuddy-cn"
+  | "codebuddy-intl"
+  | "muse"
+  | "nous"
+  | "minimax"
+  | "minimax-cn"
+  | "minimax-code"
+  | "minimax-code-global"
+  | "kimchi"
+  | "xiaomi-mimo"
+  | "xiaomi-tokenplan"
+  | "trae"
+  | "zed"
+  | "ollama"
+  | "commandcode"
+  | "perplexity"
+  | "perplexity-agent"
+  | "opencode-go"
+  | "opencode-zen"
+  | "opendesign-go"
+  | "deeprelay"
   | "freeapikey"
   | "openrouter"
   | "sambanova"
@@ -24,7 +66,38 @@ export type ProviderId =
   | "bazaarlink"
   | "huggingface"
   | "nvidia"
-  | "custom";
+  | "agnes"
+  | "api-airforce"
+  | "atria"
+  | "bai"
+  | "baidu"
+  | "blackbox"
+  | "byteplus"
+  | "chutes"
+  | "cohere"
+  | "dahl"
+  | "featherless"
+  | "fireworks"
+  | "hyperbolic"
+  | "llm7"
+  | "morph"
+  | "nebius"
+  | "poolside"
+  | "qwencloud"
+  | "runcrate"
+  | "sensenova"
+  | "sensenova-intl"
+  | "siliconflow"
+  | "synthetic"
+  | "tencent"
+  | "together"
+  | "tokenharbor"
+  | "tokenrouter"
+  | "venice"
+  | "vercel-ai-gateway"
+  | "volcengine-ark"
+  | "custom"
+  | (string & {});
 
 export type RoutingStrategy =
   | "priority"
@@ -60,13 +133,49 @@ export interface ProviderHealthState {
   avgLatencyMs: number;
 }
 
+export type ProviderProtocol =
+  | "openai"
+  | "anthropic"
+  | "openai-responses"
+  | "gemini"
+  | "gemini-cli"
+  | "antigravity"
+  | "ollama"
+  | "kiro"
+  | "bedrock"
+  | "bedrock-xai"
+  | "vertex"
+  | "vertex-partner"
+  | "commandcode"
+  | "trae"
+  | "zed";
+
 export interface ProviderConfig {
   id: ProviderId;
   name: string;
   baseUrl?: string;
   authType: "bearer" | "apikey-header" | "query" | "oauth" | "native-binding" | "anthropic";
-  protocol?: "openai" | "anthropic";
+  authModes?: Array<"oauth" | "apikey">;
+  hasOAuth?: boolean;
+  category?: "oauth" | "freeTier" | "apikey";
+  protocol?: ProviderProtocol;
   headerName?: string;
+  headers?: Record<string, string>;
+  urlSuffix?: string;
+  validateUrl?: string;
+  modelsUrl?: string;
+  responsesUrl?: string;
+  messagesUrl?: string;
+  forceStream?: boolean;
+  headerHooks?: string[];
+  quirks?: {
+    clineEnvelope?: boolean;
+    dropClientMetadata?: boolean;
+    preserveCacheControl?: boolean;
+    stripReasoningContent?: boolean;
+    mergeSystem?: boolean;
+  };
+  modelProtocols?: Record<string, "openai" | "anthropic" | "openai-responses">;
   models: string[];
   freeTier: boolean;
   costPerMillionInput: number;
@@ -76,6 +185,14 @@ export interface ProviderConfig {
   supportsVision: boolean;
   rpmLimit?: number;
   envKey?: string;
+  alias?: string;
+  aliases?: string[];
+  website?: string;
+  apiKeyUrl?: string;
+  signupUrl?: string;
+  notice?: string;
+  regions?: Array<{ id: string; label: string }>;
+  defaultRegion?: string;
 }
 
 export interface ComboRule {

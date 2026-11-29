@@ -481,6 +481,8 @@ export default function ProviderDetailPage({
     ? Math.max(provider.keyCount, agyStatus?.accountCount || 0)
     : sortedCredentials.length;
   const isKeyless = provider.id === "cloudflare-ai" || provider.id === "pollinations";
+  const hasOAuth = Boolean(provider.hasOAuth || provider.authType === "oauth");
+  const supportsApiKey = !isAntigravity && (!hasOAuth || Boolean(provider.authModes?.includes("apikey")));
   const isConnected = connectionCount > 0 || Boolean(provider.hasEnvKey) || isKeyless;
   const nextPriority =
     sortedCredentials.reduce((max, c) => Math.max(max, c.priority ?? 1), 0) + 1;
@@ -544,7 +546,7 @@ export default function ProviderDetailPage({
       {/* Connections Card */}
       <Card
         title={t("providers.connections")}
-        icon={isAntigravity ? "verified_user" : "key"}
+        icon={hasOAuth ? "verified_user" : "key"}
         action={
           isAntigravity ? (
             <div className="flex flex-wrap items-center gap-2">
@@ -562,7 +564,18 @@ export default function ProviderDetailPage({
                 </Button>
               )}
             </div>
-          ) : (isKeyless || sortedCredentials.length > 0) ? (
+          ) : hasOAuth && sortedCredentials.length > 0 ? (
+            <div className="flex flex-wrap items-center gap-2">
+              <Button size="sm" icon="login" onClick={() => setOauthModalOpen(true)}>
+                Connect OAuth
+              </Button>
+              {supportsApiKey && (
+                <Button size="sm" variant="secondary" icon="add" onClick={() => setAddKeyModalOpen(true)}>
+                  Add API Key
+                </Button>
+              )}
+            </div>
+          ) : !hasOAuth && (isKeyless || sortedCredentials.length > 0) ? (
             <Button size="sm" icon="add" onClick={() => setAddKeyModalOpen(true)}>
               {t("common.add")}
             </Button>
@@ -772,7 +785,10 @@ export default function ProviderDetailPage({
                             #{cred.priority}
                           </span>
                         </div>
-                        <code className="text-xs font-mono text-text-muted">{cred.maskedKey}</code>
+                        <code className="text-xs font-mono text-text-muted">
+                          {cred.email ? `${cred.email} · ` : ""}
+                          {cred.maskedKey}
+                        </code>
                       </div>
                     </div>
 
@@ -822,13 +838,29 @@ export default function ProviderDetailPage({
                 <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 py-3 px-4 rounded-xl border border-dashed border-border">
                   <div className="flex items-center gap-3">
                     <div className="inline-flex items-center justify-center w-9 h-9 rounded-full bg-primary/10 text-primary shrink-0">
-                      <span className="material-symbols-outlined text-[18px]">key</span>
+                      <span className="material-symbols-outlined text-[18px]">
+                        {hasOAuth ? "lock" : "key"}
+                      </span>
                     </div>
                     <p className="text-sm text-text-muted">{t("providers.noKeysStored")}</p>
                   </div>
-                  <Button size="sm" icon="add" onClick={() => setAddKeyModalOpen(true)}>
-                    {t("common.add")}
-                  </Button>
+                  <div className="flex flex-wrap items-center gap-2">
+                    {hasOAuth && (
+                      <Button size="sm" icon="login" onClick={() => setOauthModalOpen(true)}>
+                        Connect OAuth
+                      </Button>
+                    )}
+                    {supportsApiKey && (
+                      <Button
+                        size="sm"
+                        variant={hasOAuth ? "secondary" : "primary"}
+                        icon="add"
+                        onClick={() => setAddKeyModalOpen(true)}
+                      >
+                        {hasOAuth ? "Add API Key" : t("common.add")}
+                      </Button>
+                    )}
+                  </div>
                 </div>
               )
             )}
@@ -1068,7 +1100,7 @@ export default function ProviderDetailPage({
       </Card>
 
       {/* Add API Key Modal */}
-      {!isAntigravity && (
+      {supportsApiKey && (
         <AddApiKeyModal
           isOpen={addKeyModalOpen}
           providerId={provider.id}
@@ -1084,7 +1116,7 @@ export default function ProviderDetailPage({
       <EditConnectionModal
         isOpen={Boolean(editingConnection)}
         providerId={provider.id}
-        isOAuth={isAntigravity}
+        isOAuth={isAntigravity || (hasOAuth && !supportsApiKey)}
         maxPriority={isAntigravity ? sortedAgyAccounts.length : sortedCredentials.length}
         connection={editingConnection}
         onSaved={loadAll}
@@ -1105,12 +1137,13 @@ export default function ProviderDetailPage({
         loading={deletingConnection}
       />
 
-      {/* Antigravity OAuth Modal */}
-      {isAntigravity && (
+      {/* OAuth Modal */}
+      {hasOAuth && (
         <OAuthModal
           isOpen={oauthModalOpen}
           onClose={() => setOauthModalOpen(false)}
           onSuccess={loadAll}
+          providerId={provider.id}
           providerName={provider.name}
         />
       )}

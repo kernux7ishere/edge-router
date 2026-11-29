@@ -1,6 +1,5 @@
 import { getAdminConfig } from "./store";
-import { executeOpenAICompatible } from "@/adapters/openai-compatible";
-import { executeCloudflareAI } from "@/adapters/cloudflare-ai";
+import { executeProviderRequest } from "@/adapters/dispatch";
 import { normalizeProviderId } from "@/config/providerAliases";
 import type { ChatCompletionRequest } from "@/types/openai";
 import type { EnvBindings } from "@/types/provider";
@@ -107,11 +106,17 @@ export async function executeDirectProviderTest(
           classification: "other_error",
         };
       }
-      resPromise = executeCloudflareAI(testReq, env.AI, model);
+      resPromise = executeProviderRequest({
+        request: testReq,
+        env,
+        providerId,
+        apiKey: "",
+        modelName: model,
+        signal: controller.signal,
+      });
     } else if (providerId === "antigravity") {
       const { getValidAntigravityAccessToken } = await import("@/oauth/antigravity");
-      const { executeAntigravityRequest } = await import("@/adapters/antigravity");
-      const antigravResult = await getValidAntigravityAccessToken(env, apiKey ? { apiKey } : undefined);
+      const antigravResult = await getValidAntigravityAccessToken(env, apiKey ? { apiKey } : undefined).catch(() => null);
       if (!antigravResult?.accessToken) {
         return {
           provider: providerId,
@@ -123,14 +128,15 @@ export async function executeDirectProviderTest(
           classification: "no_access",
         };
       }
-      resPromise = executeAntigravityRequest(
-        testReq,
-        antigravResult.accessToken,
-        antigravResult.projectId || "",
-        model,
-        overrideBaseUrl,
-        controller.signal
-      );
+      resPromise = executeProviderRequest({
+        request: testReq,
+        env,
+        providerId,
+        apiKey,
+        modelName: model,
+        customBaseUrl: overrideBaseUrl,
+        signal: controller.signal,
+      });
     } else {
       if (!apiKey && providerId !== "pollinations" && providerId !== "freeapikey") {
         return {
@@ -145,15 +151,16 @@ export async function executeDirectProviderTest(
       }
       const adminCfg = await getAdminConfig(env);
       const customProtocol = adminCfg.customProviders?.[providerId]?.protocol;
-      resPromise = executeOpenAICompatible(
-        testReq,
+      resPromise = executeProviderRequest({
+        request: testReq,
+        env,
         providerId,
         apiKey,
-        model,
-        overrideBaseUrl,
+        modelName: model,
+        customBaseUrl: overrideBaseUrl,
         customProtocol,
-        controller.signal
-      );
+        signal: controller.signal,
+      });
     }
 
     let res = (await Promise.race([
@@ -170,7 +177,14 @@ export async function executeDirectProviderTest(
           max_completion_tokens: 10,
           temperature: 1,
         };
-        const retryPromise = executeOpenAICompatible(retryReq, providerId, apiKey, model, overrideBaseUrl);
+        const retryPromise = executeProviderRequest({
+          request: retryReq,
+          env,
+          providerId,
+          apiKey,
+          modelName: model,
+          customBaseUrl: overrideBaseUrl,
+        });
         const retryRes = await Promise.race([
           retryPromise,
           new Promise<never>((_, reject) => armDeadline(reject)),

@@ -58,6 +58,7 @@ export interface ProviderCredentialItem {
   id: string;
   index: number;
   name: string;
+  email?: string;
   maskedKey: string;
   priority: number;
   enabled: boolean;
@@ -73,7 +74,14 @@ export interface ProviderItem {
   defaultBaseUrl: string;
   hasCustomEndpoint: boolean;
   authType: string;
-  protocol: "openai" | "anthropic";
+  hasOAuth?: boolean;
+  authModes?: Array<"oauth" | "apikey">;
+  category?: string;
+  website?: string;
+  apiKeyUrl?: string;
+  signupUrl?: string;
+  notice?: string;
+  protocol: string;
   models: string[];
   allModels: string[];
   freeTier: boolean;

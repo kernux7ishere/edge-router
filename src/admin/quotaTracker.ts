@@ -1,10 +1,11 @@
 import { ANTIGRAVITY_PUBLIC_CONFIG } from "@/config/constants";
 import { PROVIDER_REGISTRY } from "@/config/providers";
-import { isGoogleAiStudioKey, normalizeProviderId, stripTrailingSlashes } from "@/config/providerAliases";
+import { buildModelsUrl, isGoogleAiStudioKey, normalizeProviderId, stripTrailingSlashes } from "@/config/providerAliases";
 import { getValidAntigravityAccessToken, listAntigravityAccounts } from "@/oauth/antigravity";
 import type { EnvBindings } from "@/types/provider";
 import { maskSecret } from "./auth";
 import { getAdminConfig, getStoredProviderCredentials, type ProviderCredential } from "./store";
+import { fetchExtendedProviderQuota } from "./quotaProviders";
 
 export interface QuotaRow {
   key: string;
@@ -47,6 +48,28 @@ export interface ConnectionQuotaResult {
 
 const QUOTA_SUPPORTED_PROVIDERS = new Set([
   "antigravity",
+  "claude",
+  "codex",
+  "github",
+  "gemini-cli",
+  "kiro",
+  "kimi",
+  "glm",
+  "glm-cn",
+  "minimax",
+  "minimax-cn",
+  "clinepass",
+  "cline",
+  "codebuddy-cn",
+  "codebuddy-intl",
+  "commandcode",
+  "ollama",
+  "opencode-go",
+  "opencode-zen",
+  "synthetic",
+  "deeprelay",
+  "vercel-ai-gateway",
+  "grok-cli",
   "deepseek",
   "groq",
   "openrouter",
@@ -502,7 +525,7 @@ async function fetchOpenAICompatHeaderQuota(
   if (!cleanBase) {
     return { quotas: [], quotaSupported: false, message: "No endpoint configured." };
   }
-  const modelsUrl = cleanBase.endsWith("/models") ? cleanBase : `${cleanBase}/models`;
+  const modelsUrl = buildModelsUrl(cleanBase);
   const res = await fetch(modelsUrl, {
     headers: {
       Authorization: `Bearer ${apiKey}`,
@@ -571,13 +594,23 @@ export async function listQuotaConnections(env: EnvBindings): Promise<QuotaConne
 
     const stored = await getStoredProviderCredentials(env, prov.id);
     stored.forEach((cred, idx) => {
+      let email: string | undefined;
+      let rawForMask = cred.apiKey;
+      if (cred.apiKey.trim().startsWith("{")) {
+        try {
+          const p = JSON.parse(cred.apiKey);
+          if (typeof p.email === "string" && p.email) email = p.email;
+          rawForMask = String(p.accessToken || p.access_token || p.apiKey || p.refreshToken || cred.apiKey);
+        } catch {}
+      }
       results.push({
         connectionId: `${prov.id}:${cred.id || `idx_${idx}`}`,
         provider: prov.id,
         providerName: prov.name,
         index: idx,
-        name: cred.name || `Key #${idx + 1}`,
-        maskedKey: maskSecret(cred.apiKey),
+        name: cred.name || email || `Key #${idx + 1}`,
+        ...(email ? { email } : {}),
+        maskedKey: maskSecret(rawForMask),
         priority: cred.priority ?? idx + 1,
         enabled: cred.enabled !== false,
         authType: prov.authType,
@@ -627,6 +660,10 @@ export async function fetchConnectionQuota(
       const res = await fetchAntigravityQuota(env, cred, customBaseUrl);
       return { connectionId, provider: normId, fetchedAt, ...res };
     }
+    const extended = await fetchExtendedProviderQuota(env, normId, cred.apiKey);
+    if (extended) {
+      return { connectionId, provider: normId, fetchedAt, ...extended };
+    }
     if (normId === "deepseek") {
       const res = await fetchDeepseekQuota(cred.apiKey);
       return { connectionId, provider: normId, fetchedAt, ...res };
@@ -664,16 +701,7 @@ export async function fetchConnectionQuota(
         fetchedAt,
       };
     }
-    if (
-      normId === "groq" ||
-      normId === "cerebras" ||
-      normId === "sambanova" ||
-      normId === "mistral" ||
-      normId === "openai" ||
-      normId === "nvidia" ||
-      normId === "alibaba" ||
-      Boolean(cfg.customProviders?.[normId])
-    ) {
+    if (customBaseUrl && normId !== "cloudflare-ai") {
       const res = await fetchOpenAICompatHeaderQuota(normId, cred.apiKey, customBaseUrl);
       return { connectionId, provider: normId, fetchedAt, ...res };
     }

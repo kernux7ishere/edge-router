@@ -25,7 +25,7 @@ function isProviderKeyless(p: ProviderItem): boolean {
 
 function getProviderCategory(p: ProviderItem): "oauth" | "apikey" | "keyless" | "custom" {
   if (!p.isBuiltIn) return "custom";
-  if (p.authType === "oauth") return "oauth";
+  if (p.authType === "oauth" || p.hasOAuth) return "oauth";
   if (p.authType === "native-binding") return "keyless";
   return "apikey";
 }
@@ -213,6 +213,12 @@ export default function ProvidersPage({
               API Key
             </Badge>
           ) : null}
+
+          {p.freeTier && cat !== "keyless" && (
+            <Badge variant="success" size="sm">
+              Free Tier
+            </Badge>
+          )}
         </div>
 
         <div className="flex items-center justify-between pt-2 border-t border-border-subtle">

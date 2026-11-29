@@ -76,7 +76,14 @@ adminRouter.get("/config", async (c) => {
       defaultBaseUrl: staticCfg.baseUrl || "",
       hasCustomEndpoint: Boolean(customBaseUrl),
       authType: staticCfg.authType,
-      protocol: "openai",
+      hasOAuth: Boolean(staticCfg.hasOAuth),
+      authModes: staticCfg.authModes,
+      category: staticCfg.category,
+      website: staticCfg.website,
+      apiKeyUrl: staticCfg.apiKeyUrl,
+      signupUrl: staticCfg.signupUrl,
+      notice: staticCfg.notice,
+      protocol: staticCfg.protocol || "openai",
       models: finalModels,
       allModels: mergedModels,
       freeTier: staticCfg.freeTier,
@@ -86,15 +93,27 @@ adminRouter.get("/config", async (c) => {
       keyCount: keys.length,
       hasEnvKey: effectiveCreds.length > storedCreds.filter((c) => c.enabled !== false).length,
       keys: keys.map(maskSecret),
-      credentials: storedCreds.map((item, idx) => ({
-        id: item.id || `idx_${idx}`,
-        index: idx,
-        name: item.name || `Key #${idx + 1}`,
-        maskedKey: maskSecret(item.apiKey),
-        priority: item.priority ?? idx + 1,
-        enabled: item.enabled !== false,
-        createdAt: item.createdAt,
-      })),
+      credentials: storedCreds.map((item, idx) => {
+        let email: string | undefined;
+        let rawForMask = item.apiKey;
+        if (item.apiKey.trim().startsWith("{")) {
+          try {
+            const p = JSON.parse(item.apiKey);
+            if (typeof p.email === "string" && p.email) email = p.email;
+            rawForMask = String(p.accessToken || p.access_token || p.apiKey || p.refreshToken || item.apiKey);
+          } catch {}
+        }
+        return {
+          id: item.id || `idx_${idx}`,
+          index: idx,
+          name: item.name || email || `Key #${idx + 1}`,
+          ...(email ? { email } : {}),
+          maskedKey: maskSecret(rawForMask),
+          priority: item.priority ?? idx + 1,
+          enabled: item.enabled !== false,
+          createdAt: item.createdAt,
+        };
+      }),
     };
   });
 
@@ -421,8 +440,84 @@ adminRouter.post("/providers/:id/validate", async (c) => {
     }
   }
 
-  // AWS Bedrock native endpoint uses /model/<id>/converse (not /chat/completions or /models).
-  if (id === "bedrock" && (!baseUrl || baseUrl.includes("amazonaws.com"))) {
+  // Providers with dedicated authenticated validation endpoints (where /models may be public)
+  const dedicatedValidateMap: Record<string, string> = {
+    runcrate: "https://www.runcrate.ai/api/v1/billing/balance",
+    synthetic: "https://api.synthetic.new/v2/quotas",
+    "vercel-ai-gateway": "https://ai-gateway.vercel.sh/v1/credits",
+    commandcode: "https://api.commandcode.ai/alpha/whoami",
+    deeprelay: "https://api.deeprelay.ai/v1/billing/balance",
+    "opencode-go": "https://opencode.ai/inference/go/v1/usage",
+    "opencode-zen": "https://opencode.ai/zen/v1/usage",
+    ollama: "https://ollama.com/api/usage",
+  };
+  if (dedicatedValidateMap[id]) {
+    try {
+      const res = await fetch(dedicatedValidateMap[id], {
+        headers: { Authorization: `Bearer ${apiKey}`, Accept: "application/json" },
+        signal: AbortSignal.timeout(8000),
+      });
+      return c.json({
+        ok: true,
+        valid: res.ok,
+        error: res.ok ? null : `${id} rejected key (HTTP ${res.status})`,
+      });
+    } catch (err: unknown) {
+      return c.json({
+        ok: true,
+        valid: false,
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
+  }
+
+  // Vertex AI / Vertex Partner: validate SA JSON / ADC token minting or API key
+  if (id === "vertex" || id === "vertex-partner") {
+    try {
+      const { resolveVertexAuth } = await import("@/adapters/vertex");
+      const auth = await resolveVertexAuth(apiKey, c.env);
+      if (auth.accessToken) {
+        return c.json({ ok: true, valid: true });
+      }
+    } catch (err: unknown) {
+      return c.json({
+        ok: true,
+        valid: false,
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
+  }
+
+  // AWS Bedrock / Bedrock xAI: SigV4 ListFoundationModels or Bearer /converse
+  if ((id === "bedrock" || id === "bedrock-xai") && (!baseUrl || baseUrl.includes("amazonaws.com"))) {
+    const { parseAwsCredential, signAwsRequest } = await import("@/adapters/aws");
+    const awsCreds = parseAwsCredential(apiKey);
+    if (awsCreds) {
+      const region = awsCreds.region || "us-east-1";
+      const url = `https://bedrock.${region}.amazonaws.com/foundation-models`;
+      try {
+        const headers = signAwsRequest({
+          method: "GET",
+          url,
+          headers: { Accept: "application/json" },
+          region,
+          service: "bedrock",
+          credentials: awsCreds,
+        });
+        const res = await fetch(url, { headers, signal: AbortSignal.timeout(8000) });
+        return c.json({
+          ok: true,
+          valid: res.ok,
+          error: res.ok ? null : `Bedrock rejected IAM credentials (HTTP ${res.status})`,
+        });
+      } catch (err: unknown) {
+        return c.json({
+          ok: true,
+          valid: false,
+          error: err instanceof Error ? err.message : String(err),
+        });
+      }
+    }
     const cleanBase = (baseUrl || "https://bedrock-runtime.us-east-1.amazonaws.com").replace(/\/+$/, "");
     const modelId = body.model?.trim() || prov?.models?.[0] || "anthropic.claude-3-5-sonnet-20241022-v2:0";
     try {
@@ -452,8 +547,8 @@ adminRouter.post("/providers/:id/validate", async (c) => {
     }
   }
 
-  // Pollinations /models is public; validate via direct inference when a key is supplied.
-  if (id !== "pollinations") {
+  // Pollinations /models and Nous /models are public; validate via direct inference.
+  if (id !== "pollinations" && id !== "nous") {
     const discovery = await discoverModels(id, {
       apiKey,
       baseUrl,
@@ -472,11 +567,13 @@ adminRouter.post("/providers/:id/validate", async (c) => {
   }
 
   const fallbackModel =
-    body.model?.trim() ||
-    prov?.models?.[0] ||
-    getStaticCatalog(id)?.[0] ||
-    cfg.customModels?.[id]?.[0] ||
-    "gpt-4o-mini";
+    id === "nous"
+      ? "poolside/laguna-xs-2.1:free"
+      : body.model?.trim() ||
+        prov?.models?.[0] ||
+        getStaticCatalog(id)?.[0] ||
+        cfg.customModels?.[id]?.[0] ||
+        "gpt-4o-mini";
   const testRes = await executeDirectProviderTest(c.env, id, apiKey, fallbackModel, 12000, baseUrl);
   const valid = testRes.success;
   return c.json({

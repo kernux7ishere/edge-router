@@ -1,7 +1,16 @@
 import { Hono } from "hono";
 import { cors } from "hono/cors";
 import { listAllAvailableModels } from "./config/modelRegistry";
-import { formatAnthropicToOpenAI, createOpenAIToAnthropicTransformStream } from "./adapters/anthropic";
+import {
+  formatAnthropicToOpenAI,
+  formatOpenAIToAnthropic,
+  createOpenAIToAnthropicTransformStream,
+} from "./adapters/anthropic";
+import {
+  startProviderOAuth,
+  exchangeProviderOAuth,
+  pollProviderOAuth,
+} from "./oauth/providers";
 import { applyContextCompression } from "./compression/pipeline";
 import { applyModalityBridge } from "./modality/bridge";
 import { dispatchWithCascade, isRequestModelAllowed } from "./routing/cascade";
@@ -88,20 +97,9 @@ app.use("/v1/*", async (c, next) => {
   return next();
 });
 
-// AUTH MIDDLEWARE — /api/oauth/antigravity/* (admin-only)
-app.use("/api/oauth/antigravity/authorize", async (c, next) => {
-  const principal = await resolvePrincipal(c, extractBearer(c));
-  if (!principal || principal.kind !== "master") return unauthorized();
-  return next();
-});
-
-app.use("/api/oauth/antigravity/authorize-url", async (c, next) => {
-  const principal = await resolvePrincipal(c, extractBearer(c));
-  if (!principal || principal.kind !== "master") return unauthorized();
-  return next();
-});
-
-app.use("/api/oauth/antigravity/import", async (c, next) => {
+// AUTH MIDDLEWARE — /api/oauth/* (admin-only, except browser redirect callback)
+app.use("/api/oauth/*", async (c, next) => {
+  if (c.req.path === "/api/oauth/antigravity/callback") return next();
   const principal = await resolvePrincipal(c, extractBearer(c));
   if (!principal || principal.kind !== "master") return unauthorized();
   return next();
@@ -250,6 +248,9 @@ app.post("/v1/messages", async (c) => {
       });
     }
     const data = (await response.json()) as Record<string, unknown>;
+    if (response.ok) {
+      return c.json(formatOpenAIToAnthropic(data as any), 200);
+    }
     return c.json(data, response.status as any);
   } catch (err: unknown) {
     const msg = err instanceof Error ? err.message : String(err);
@@ -464,6 +465,62 @@ app.post("/api/oauth/antigravity/import", async (c) => {
     ok: true,
     message: `Antigravity credentials validated and saved.${email ? ` Account: ${email} ·` : ""} Project: ${projectId}`,
   });
+});
+
+// Unified OAuth endpoints for all OAuth providers
+app.post("/api/oauth/:provider/start", async (c) => {
+  try {
+    const provider = c.req.param("provider");
+    const body = (await c.req.json().catch(() => ({}))) as {
+      region?: string;
+      startUrl?: string;
+      authMethod?: string;
+    };
+    const result = await startProviderOAuth(c.env, provider, body);
+    return c.json(result);
+  } catch (err: unknown) {
+    return c.json(
+      { ok: false, error: err instanceof Error ? err.message : String(err) },
+      400
+    );
+  }
+});
+
+app.post("/api/oauth/:provider/exchange", async (c) => {
+  try {
+    const provider = c.req.param("provider");
+    const body = (await c.req.json().catch(() => ({}))) as {
+      callbackUrl?: string;
+      token?: string;
+      code?: string;
+      state?: string;
+    };
+    const input = body.callbackUrl || body.token || body.code || "";
+    const result = await exchangeProviderOAuth(c.env, provider, input, body.state);
+    return c.json(result);
+  } catch (err: unknown) {
+    return c.json(
+      { ok: false, error: err instanceof Error ? err.message : String(err) },
+      400
+    );
+  }
+});
+
+app.post("/api/oauth/:provider/poll", async (c) => {
+  try {
+    const provider = c.req.param("provider");
+    const body = (await c.req.json().catch(() => ({}))) as { deviceCode?: string };
+    if (!body.deviceCode) {
+      return c.json({ ok: false, error: "deviceCode is required" }, 400);
+    }
+    const result = await pollProviderOAuth(c.env, provider, body.deviceCode);
+    return c.json(result);
+  } catch (err: unknown) {
+    return c.json(
+      { ok: false, error: err instanceof Error ? err.message : String(err) },
+      400
+    );
+  }
 });
 
 // MCP Server

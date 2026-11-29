@@ -268,14 +268,148 @@ export async function discoverModels(
     };
   }
 
-  if (id === "bedrock" && (!baseUrl || baseUrl.includes("amazonaws.com"))) {
+  if ((id === "bedrock" || id === "bedrock-xai") && (!baseUrl || baseUrl.includes("amazonaws.com"))) {
+    const { parseAwsCredential, signAwsRequest } = await import("@/adapters/aws");
+    const awsCreds = parseAwsCredential(apiKey);
+    if (awsCreds) {
+      const region = awsCreds.region || "us-east-1";
+      const url = `https://bedrock.${region}.amazonaws.com/foundation-models`;
+      try {
+        const headers = signAwsRequest({
+          method: "GET",
+          url,
+          headers: { Accept: "application/json" },
+          region,
+          service: "bedrock",
+          credentials: awsCreds,
+        });
+        const res = await fetch(url, { headers, signal: AbortSignal.timeout(timeoutMs) });
+        if (res.ok) {
+          const json: any = await res.json().catch(() => ({}));
+          const summaries = Array.isArray(json?.modelSummaries) ? json.modelSummaries : [];
+          const models = summaries
+            .map((m: any) => m?.modelId)
+            .filter((m: unknown): m is string => typeof m === "string" && m.length > 0);
+          if (models.length > 0) {
+            return { models, error: null, source: "upstream", discoverySupported: true };
+          }
+        }
+        return {
+          models: getStaticCatalog(id),
+          error: `AWS Bedrock HTTP ${res.status}`,
+          source: "catalog",
+          discoverySupported: true,
+        };
+      } catch (err: any) {
+        return {
+          models: getStaticCatalog(id),
+          error: err?.message || String(err),
+          source: "catalog",
+          discoverySupported: true,
+        };
+      }
+    }
     return {
-      models: getStaticCatalog("bedrock"),
-      error: apiKey ? null : "AWS Bedrock: Foundation Models catalog available. Configure a proxy endpoint for live discovery.",
+      models: getStaticCatalog(id),
+      error: apiKey ? null : "AWS Bedrock: Foundation Models catalog available. Configure IAM keys or a proxy endpoint for live discovery.",
       source: "catalog",
       discoverySupported: false,
-      attempts: ["AWS Bedrock requires a proxy or SigV4 for dynamic discovery."],
+      attempts: ["AWS Bedrock requires IAM SigV4 keys or a proxy for dynamic discovery."],
     };
+  }
+
+  if (id === "ollama") {
+    const tagsUrl = "https://ollama.com/api/tags";
+    try {
+      const res = await fetch(tagsUrl, {
+        headers: { Accept: "application/json", ...(apiKey ? { Authorization: `Bearer ${apiKey}` } : {}) },
+        signal: AbortSignal.timeout(timeoutMs),
+      });
+      if (res.ok) {
+        const json: any = await res.json().catch(() => ({}));
+        const models = extractModelIds(json);
+        if (models.length > 0) {
+          return { models, error: null, source: "upstream", discoverySupported: true };
+        }
+      }
+      return {
+        models: getStaticCatalog("ollama"),
+        error: `Ollama HTTP ${res.status}`,
+        source: "catalog",
+        discoverySupported: true,
+      };
+    } catch (err: any) {
+      return {
+        models: getStaticCatalog("ollama"),
+        error: err?.message || String(err),
+        source: "catalog",
+        discoverySupported: true,
+      };
+    }
+  }
+
+  if (id === "github" && apiKey) {
+    try {
+      const { parseStoredOAuthCredential } = await import("@/oauth/config");
+      const { getCopilotToken } = await import("@/adapters/specialProviders");
+      const parsed = parseStoredOAuthCredential(apiKey);
+      const ghTok = parsed?.accessToken || parsed?.apiKey || apiKey;
+      const copilotTok = credentials.env ? await getCopilotToken(credentials.env, ghTok) : ghTok;
+      const res = await fetch("https://api.githubcopilot.com/models", {
+        headers: {
+          Authorization: `Bearer ${copilotTok}`,
+          Accept: "application/json",
+          "copilot-integration-id": "vscode-chat",
+          "editor-version": "vscode/1.110.0",
+          "editor-plugin-version": "copilot-chat/0.38.0",
+          "user-agent": "GitHubCopilotChat/0.38.0",
+        },
+        signal: AbortSignal.timeout(timeoutMs),
+      });
+      if (res.ok) {
+        const json: any = await res.json().catch(() => ({}));
+        const models = extractModelIds(json);
+        if (models.length > 0) {
+          return { models, error: null, source: "upstream", discoverySupported: true };
+        }
+      }
+    } catch {}
+  }
+
+  if (id === "zed" && apiKey && credentials.env) {
+    try {
+      const { parseStoredOAuthCredential } = await import("@/oauth/config");
+      const { getZedLlmToken } = await import("@/adapters/specialProviders");
+      const parsed = parseStoredOAuthCredential(apiKey) || {};
+      const llmTok = await getZedLlmToken(credentials.env, parsed);
+      const res = await fetch("https://cloud.zed.dev/models", {
+        headers: { Authorization: `Bearer ${llmTok}`, Accept: "application/json" },
+        signal: AbortSignal.timeout(timeoutMs),
+      });
+      if (res.ok) {
+        const json: any = await res.json().catch(() => ({}));
+        const models = extractModelIds(json);
+        if (models.length > 0) {
+          return { models, error: null, source: "upstream", discoverySupported: true };
+        }
+      }
+    } catch {}
+  }
+
+  if (id === "kimchi") {
+    try {
+      const res = await fetch("https://llm.kimchi.dev/v1/models/metadata?include_in_cli=true", {
+        headers: { Accept: "application/json", ...(apiKey ? { Authorization: `Bearer ${apiKey}` } : {}) },
+        signal: AbortSignal.timeout(timeoutMs),
+      });
+      if (res.ok) {
+        const json: any = await res.json().catch(() => ({}));
+        const models = extractModelIds(json);
+        if (models.length > 0) {
+          return { models, error: null, source: "upstream", discoverySupported: true };
+        }
+      }
+    } catch {}
   }
 
   // 2. Google Cloud Code Assist (Antigravity)
@@ -512,18 +646,29 @@ export async function discoverModels(
 
   // 6. Generic OpenAI-compatible / Anthropic / Custom Base URL
   if (baseUrl) {
+    const { getProviderConfig } = await import("@/config/providers");
+    const { parseStoredOAuthCredential } = await import("@/oauth/config");
+    const provCfg = getProviderConfig(id);
+    const parsedCred = parseStoredOAuthCredential(apiKey);
+    const effectiveToken = parsedCred?.accessToken || parsedCred?.access_token || parsedCred?.apiKey || apiKey;
+
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), timeoutMs);
-    const url = buildModelsUrl(baseUrl);
+    const url = provCfg?.modelsUrl || buildModelsUrl(baseUrl);
     const headers: Record<string, string> = { Accept: "application/json" };
 
-    if (credentials.authType === "anthropic" || credentials.protocol === "anthropic") {
-      headers["x-api-key"] = apiKey;
+    if (credentials.authType === "anthropic" || credentials.protocol === "anthropic" || provCfg?.protocol === "anthropic") {
+      if (id === "claude" && effectiveToken.includes("sk-ant-oat")) {
+        headers["Authorization"] = `Bearer ${effectiveToken}`;
+        headers["anthropic-beta"] = "oauth-2025-04-20";
+      } else {
+        headers["x-api-key"] = effectiveToken;
+      }
       headers["anthropic-version"] = "2023-06-01";
     } else if (credentials.authType === "apikey-header") {
-      headers[credentials.headerName || "api-key"] = apiKey;
-    } else if (apiKey) {
-      headers["Authorization"] = `Bearer ${apiKey}`;
+      headers[credentials.headerName || "api-key"] = effectiveToken;
+    } else if (effectiveToken) {
+      headers["Authorization"] = `Bearer ${effectiveToken}`;
     }
 
     try {

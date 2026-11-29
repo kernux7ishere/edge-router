@@ -4,64 +4,174 @@ import { useToast } from "@web/lib/toast";
 import Modal from "@web/components/ui/Modal";
 import Button from "@web/components/ui/Button";
 import Input from "@web/components/ui/Input";
+import Badge from "@web/components/ui/Badge";
+
+type StartResponse =
+  | {
+      ok: true;
+      flowType: "pkce" | "callback";
+      authUrl: string;
+      state: string;
+      redirectUri: string;
+      instructions?: string;
+    }
+  | {
+      ok: true;
+      flowType: "device_code";
+      deviceCode: string;
+      userCode: string;
+      verificationUri: string;
+      verificationUriComplete?: string;
+      expiresIn: number;
+      interval: number;
+    };
 
 export default function OAuthModal({
   isOpen,
   onClose,
   onSuccess,
+  providerId = "antigravity",
   providerName = "Antigravity",
 }: {
   isOpen: boolean;
   onClose: () => void;
   onSuccess: () => void | Promise<void>;
+  providerId?: string;
   providerName?: string;
 }) {
   const { notify } = useToast();
   const [step, setStep] = useState<"waiting" | "success" | "error">("waiting");
+  const [flowType, setFlowType] = useState<"pkce" | "callback" | "device_code">("callback");
   const [authUrl, setAuthUrl] = useState("");
+  const [oauthState, setOauthState] = useState("");
   const [callbackUrl, setCallbackUrl] = useState("");
+  const [instructions, setInstructions] = useState("");
+
+  // Device code state
+  const [deviceCode, setDeviceCode] = useState("");
+  const [userCode, setUserCode] = useState("");
+  const [verificationUri, setVerificationUri] = useState("");
+  const [pollIntervalSec, setPollIntervalSec] = useState(5);
+
   const [error, setError] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
   const [copied, setCopied] = useState(false);
+  const [copiedCode, setCopiedCode] = useState(false);
   const [successMsg, setSuccessMsg] = useState("");
   const popupRef = useRef<Window | null>(null);
+  const pollTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  const clearPollTimer = () => {
+    if (pollTimerRef.current) {
+      clearTimeout(pollTimerRef.current);
+      pollTimerRef.current = null;
+    }
+  };
 
   const startFlow = useCallback(async () => {
+    clearPollTimer();
     setStep("waiting");
     setError(null);
     setCallbackUrl("");
     setSuccessMsg("");
+    setAuthUrl("");
+    setDeviceCode("");
+    setUserCode("");
+    setVerificationUri("");
+    setInstructions("");
+
     try {
-      const res = await apiFetch<{ ok: boolean; authUrl: string; state: string }>(
-        "/api/oauth/antigravity/authorize-url"
+      const res = await apiFetch<StartResponse>(
+        `/api/oauth/${encodeURIComponent(providerId)}/start`,
+        { method: "POST", body: JSON.stringify({}) }
       );
-      setAuthUrl(res.authUrl || "");
-      if (res.authUrl && typeof window !== "undefined") {
-        try {
-          popupRef.current = window.open(
-            res.authUrl,
-            "antigravity_oauth",
-            "width=600,height=700"
-          );
-        } catch {
-          // Popup blocked — user can copy Step 1 URL manually
+      setFlowType(res.flowType);
+
+      if (res.flowType === "device_code") {
+        setDeviceCode(res.deviceCode);
+        setUserCode(res.userCode || "");
+        setVerificationUri(res.verificationUriComplete || res.verificationUri || "");
+        setPollIntervalSec(Math.max(2, res.interval || 5));
+      } else {
+        setAuthUrl(res.authUrl || "");
+        setOauthState(res.state || "");
+        setInstructions(res.instructions || "");
+        if (res.authUrl && typeof window !== "undefined") {
+          try {
+            popupRef.current = window.open(
+              res.authUrl,
+              `${providerId}_oauth`,
+              "width=600,height=700"
+            );
+          } catch {}
         }
       }
     } catch (err: any) {
       setError(err.message || "Failed to initialize OAuth flow");
       setStep("error");
     }
-  }, []);
+  }, [providerId]);
 
   useEffect(() => {
-    if (!isOpen) return;
+    if (!isOpen) {
+      clearPollTimer();
+      return;
+    }
     startFlow();
+    return () => clearPollTimer();
   }, [isOpen, startFlow]);
+
+  // Device code polling loop
+  useEffect(() => {
+    if (!isOpen || step !== "waiting" || flowType !== "device_code" || !deviceCode) return;
+    let cancelled = false;
+
+    const pollOnce = async () => {
+      if (cancelled) return;
+      try {
+        const res = await apiFetch<{
+          ok: boolean;
+          status: "pending" | "connected" | "error";
+          message?: string;
+          error?: string;
+        }>(`/api/oauth/${encodeURIComponent(providerId)}/poll`, {
+          method: "POST",
+          body: JSON.stringify({ deviceCode }),
+        });
+        if (cancelled) return;
+        if (res.status === "connected") {
+          setSuccessMsg(res.message || `${providerName} connected successfully.`);
+          setStep("success");
+          await onSuccess();
+          return;
+        }
+        if (res.status === "error") {
+          setError(res.error || "Authorization failed");
+          setStep("error");
+          return;
+        }
+      } catch (err: any) {
+        if (cancelled) return;
+        setError(err.message || "Polling failed");
+        setStep("error");
+        return;
+      }
+      if (!cancelled) {
+        pollTimerRef.current = setTimeout(pollOnce, pollIntervalSec * 1000);
+      }
+    };
+
+    pollTimerRef.current = setTimeout(pollOnce, pollIntervalSec * 1000);
+    return () => {
+      cancelled = true;
+      clearPollTimer();
+    };
+  }, [isOpen, step, flowType, deviceCode, pollIntervalSec, providerId, providerName, onSuccess]);
 
   useEffect(() => {
     if (!isOpen) return;
     const onMessage = (event: MessageEvent) => {
-      if (event.data?.type === "antigravity_oauth_success") {
+      if (event.data?.type === "antigravity_oauth_success" && providerId === "antigravity") {
         setSuccessMsg("Google account connected successfully.");
         setStep("success");
         onSuccess();
@@ -69,14 +179,19 @@ export default function OAuthModal({
     };
     window.addEventListener("message", onMessage);
     return () => window.removeEventListener("message", onMessage);
-  }, [isOpen, onSuccess]);
+  }, [isOpen, onSuccess, providerId]);
 
-  const handleCopyUrl = async () => {
-    if (!authUrl) return;
+  const handleCopy = async (text: string, isCode = false) => {
+    if (!text) return;
     try {
-      await navigator.clipboard.writeText(authUrl);
-      setCopied(true);
-      setTimeout(() => setCopied(false), 1800);
+      await navigator.clipboard.writeText(text);
+      if (isCode) {
+        setCopiedCode(true);
+        setTimeout(() => setCopiedCode(false), 1800);
+      } else {
+        setCopied(true);
+        setTimeout(() => setCopied(false), 1800);
+      }
     } catch {
       notify("warning", "Clipboard access blocked");
     }
@@ -89,16 +204,16 @@ export default function OAuthModal({
     setError(null);
     try {
       const res = await apiFetch<{ ok: boolean; message?: string; error?: string }>(
-        "/api/oauth/antigravity/import",
+        `/api/oauth/${encodeURIComponent(providerId)}/exchange`,
         {
           method: "POST",
-          body: JSON.stringify({ token }),
+          body: JSON.stringify({ callbackUrl: token, state: oauthState }),
         }
       );
       if (!res.ok) {
         throw new Error(res.error || "Failed to connect account");
       }
-      setSuccessMsg(res.message || "Google account connected successfully.");
+      setSuccessMsg(res.message || `${providerName} connected successfully.`);
       setStep("success");
       await onSuccess();
     } catch (err: any) {
@@ -112,7 +227,81 @@ export default function OAuthModal({
   return (
     <Modal isOpen={isOpen} onClose={onClose} title={`Connect ${providerName}`} size="lg">
       <div className="flex flex-col gap-4">
-        {step === "waiting" && (
+        {step === "waiting" && flowType === "device_code" && (
+          <>
+            <div className="flex items-center gap-2.5 px-3 py-2.5 border border-border-subtle rounded-[10px] bg-surface-2/60">
+              <span className="material-symbols-outlined text-[18px] text-primary animate-spin">
+                progress_activity
+              </span>
+              <span className="text-sm text-text-main">
+                Waiting for authorization in browser...
+              </span>
+            </div>
+
+            {userCode && (
+              <div className="p-4 rounded-xl border border-border-subtle bg-surface-2/40 flex flex-col items-center gap-2">
+                <span className="text-xs text-text-muted uppercase tracking-wider">
+                  Verification Code
+                </span>
+                <div className="flex items-center gap-2">
+                  <Badge variant="primary" size="md">
+                    <span className="font-mono text-base tracking-widest px-1">{userCode}</span>
+                  </Badge>
+                  <Button
+                    variant="secondary"
+                    size="sm"
+                    icon={copiedCode ? "check" : "content_copy"}
+                    onClick={() => handleCopy(userCode, true)}
+                  >
+                    {copiedCode ? "Copied" : "Copy"}
+                  </Button>
+                </div>
+              </div>
+            )}
+
+            <div>
+              <p className="text-sm font-medium text-text-main mb-2">
+                Open this verification URL in your browser:
+              </p>
+              <div className="flex items-center gap-2">
+                <Input
+                  value={verificationUri}
+                  readOnly
+                  className="flex-1 font-mono text-xs"
+                  placeholder="Generating verification URL..."
+                />
+                <Button
+                  variant="secondary"
+                  size="md"
+                  icon={copied ? "check" : "content_copy"}
+                  onClick={() => handleCopy(verificationUri)}
+                  disabled={!verificationUri}
+                >
+                  {copied ? "Copied" : "Copy"}
+                </Button>
+                <Button
+                  variant="primary"
+                  size="md"
+                  icon="open_in_new"
+                  onClick={() =>
+                    verificationUri && window.open(verificationUri, "_blank", "noopener,noreferrer")
+                  }
+                  disabled={!verificationUri}
+                >
+                  Open
+                </Button>
+              </div>
+            </div>
+
+            <div className="flex justify-end pt-1">
+              <Button onClick={onClose} variant="ghost">
+                Cancel
+              </Button>
+            </div>
+          </>
+        )}
+
+        {step === "waiting" && flowType !== "device_code" && (
           <>
             <div className="flex items-center gap-2.5 px-3 py-2.5 border border-border-subtle rounded-[10px] bg-surface-2/60">
               <span className="material-symbols-outlined text-[18px] text-primary animate-spin">
@@ -145,7 +334,7 @@ export default function OAuthModal({
                     variant="secondary"
                     size="md"
                     icon={copied ? "check" : "content_copy"}
-                    onClick={handleCopyUrl}
+                    onClick={() => handleCopy(authUrl)}
                     disabled={!authUrl}
                   >
                     {copied ? "Copied" : "Copy"}
@@ -166,13 +355,13 @@ export default function OAuthModal({
                   Step 2: Paste the callback URL here
                 </p>
                 <p className="text-xs text-text-muted mb-2">
-                  After authorization, copy the full callback URL from your browser (or paste a{" "}
-                  <code>refresh_token</code> / JSON credential).
+                  {instructions ||
+                    "After authorization, copy the full callback URL from your browser (or paste a token / JSON credential)."}
                 </p>
                 <Input
                   value={callbackUrl}
                   onChange={(e) => setCallbackUrl(e.target.value)}
-                  placeholder="http://127.0.0.1:443/callback?code=..."
+                  placeholder="http://127.0.0.1:.../callback?code=..."
                   className="font-mono text-xs"
                 />
               </div>
@@ -216,7 +405,7 @@ export default function OAuthModal({
               <span className="break-words">{error || "OAuth connection failed."}</span>
             </div>
             <div className="flex gap-2">
-              <Button onClick={() => setStep("waiting")} fullWidth>
+              <Button onClick={startFlow} fullWidth>
                 Try Again
               </Button>
               <Button onClick={onClose} variant="ghost" fullWidth>

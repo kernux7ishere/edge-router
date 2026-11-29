@@ -1,8 +1,5 @@
 import { enrichModelMetadata, getStaticCatalog } from "@/config/modelRegistry";
-import { executeAntigravityRequest } from "@/adapters/antigravity";
-import { executeCloudflareAI } from "@/adapters/cloudflare-ai";
-import { executeOpenAICompatible } from "@/adapters/openai-compatible";
-import { getValidAntigravityAccessToken } from "@/oauth/antigravity";
+import { executeProviderRequest } from "@/adapters/dispatch";
 import { markKeyModelUnavailable, markKeyRateLimited, selectCredentialForAttempt } from "./keyPool";
 import { classifyUpstreamFailure } from "./errorScope";
 import { getAdminConfig } from "@/admin/store";
@@ -342,31 +339,17 @@ export async function dispatchWithCascade(
         let response: Response;
         try {
           response = await withDeadline(async (signal) => {
-            if (candidate.provider === "cloudflare-ai") {
-              return executeCloudflareAI(outbound, env.AI, candidate.model);
-            }
-            if (candidate.provider === "antigravity") {
-              const antigravResult = await getValidAntigravityAccessToken(env, credential);
-              if (!antigravResult?.accessToken) throw new Error("Antigravity: no valid access token");
-              return executeAntigravityRequest(
-                outbound,
-                antigravResult.accessToken,
-                antigravResult.projectId || "",
-                candidate.model,
-                customBaseUrl,
-                signal
-              );
-            }
             const customProtocol = adminCfg.customProviders?.[candidate.provider]?.protocol;
-            return executeOpenAICompatible(
-              outbound,
-              candidate.provider,
+            return executeProviderRequest({
+              request: outbound,
+              env,
+              providerId: candidate.provider,
               apiKey,
-              candidate.model,
+              modelName: candidate.model,
               customBaseUrl,
               customProtocol,
-              signal
-            );
+              signal,
+            });
           }, candidateTimeout);
         } catch (err) {
           if (err instanceof UpstreamTimeout) {
