@@ -16,8 +16,28 @@ describe("classifyUpstreamFailure", () => {
     expect(f).toMatchObject({ scope: "quota", cooldownSec: 60 });
   });
 
-  it("401/402/403 penalize only the key", () => {
-    for (const s of [401, 402, 403]) expect(classifyUpstreamFailure(s).scope).toBe("key");
+  it("401/402 penalize only the key", () => {
+    for (const s of [401, 402]) {
+      expect(classifyUpstreamFailure(s)).toMatchObject({ scope: "key", cooldownSec: 1800 });
+    }
+  });
+
+  it("403 scopes to the (key, model) pair instead of the whole key", () => {
+    expect(classifyUpstreamFailure(403)).toMatchObject({ scope: "quota", cooldownSec: 60 });
+  });
+
+  it("403 daily quota cools down the (key, model) pair until Pacific midnight", () => {
+    const at = Date.parse("2026-10-09T19:00:00Z"); // 12:00 PDT
+    for (const body of [
+      '{"error":{"message":"Quota exceeded: per day"}}',
+      "You have exceeded your daily limit",
+      '{"quotaId":"GenerateRequestsPerDayPerProjectPerModel"}',
+    ]) {
+      expect(classifyUpstreamFailure(403, body, at)).toMatchObject({
+        scope: "quota",
+        cooldownSec: 12 * 3600,
+      });
+    }
   });
 
   it("404 scopes to (key, model) pair", () => {
@@ -108,6 +128,29 @@ describe("dispatchWithCascade — error scope", () => {
     calls.length = 0;
     expect((await dispatchWithCascade(req(), env())).status).toBe(200);
     expect(calls).toEqual(["AIzaKEY2"]);
+  });
+
+  it("403 on one model does NOT block the same key for another model", async () => {
+    const calls: string[] = [];
+    const fn = vi.fn(async (url: string) => {
+      const key = new URL(url).searchParams.get("key") || "";
+      const model = url.match(/models\/([^:]+):/)?.[1] ?? "";
+      calls.push(`${model}@${key}`);
+      if (model.includes("3.8") && key === "AIzaKEY1") {
+        return err(403, '{"error":{"message":"Model is not available for this account tier"}}');
+      }
+      return ok();
+    });
+    vi.stubGlobal("fetch", fn);
+
+    const first = await dispatchWithCascade(req(), env());
+    expect(first.status).toBe(200);
+    expect(calls).toEqual(["gemini-3.8-flash@AIzaKEY1", "gemini-3.8-flash@AIzaKEY2"]);
+
+    calls.length = 0;
+    const second = await dispatchWithCascade({ ...req(), model: "gemini/gemini-2.5-flash" }, env());
+    expect(second.status).toBe(200);
+    expect(calls[0]).toMatch(/gemini-2\.5-flash@AIzaKEY1$/);
   });
 
   it("503 transient error does not retry the same candidate with another key", async () => {

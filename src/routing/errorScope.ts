@@ -2,10 +2,12 @@
  * Classifies upstream failures by problem scope so the cascade knows what to
  * penalize and what to try next:
  *
- *  - "key":       invalid or unauthorized key/account (401, 402, 403).
+ *  - "key":       invalid or unauthorized key/account (401, 402).
  *                 Cools down the entire key for 30 min.
- *  - "quota":     quota exhausted for this (key, model) pair (429).
+ *  - "quota":     quota exhausted or access denied for this (key, model) pair (429, 403).
  *                 Only the (key, model) pair enters cooldown; the key keeps serving other models.
+ *                 403 is included because Google/Antigravity return it for per-model quota,
+ *                 tier restrictions, or policy blocks — not because the key itself is dead.
  *  - "model":     model unavailable for this key (404).
  *                 Blocks the (key, model) pair and tries another key.
  *  - "transient": provider instability (timeout, 5xx, 503).
@@ -49,7 +51,13 @@ export function classifyUpstreamFailure(status: number, body = "", now: number =
     }
     return { scope: "quota", cooldownSec: RATE_LIMIT_MINUTE_COOLDOWN_SEC, reason: "Rate limit" };
   }
-  if (status === 401 || status === 402 || status === 403) {
+  if (status === 403) {
+    if (DAILY_QUOTA_RE.test(text)) {
+      return { scope: "quota", cooldownSec: secondsUntilPacificMidnight(now), reason: "Daily quota exhausted" };
+    }
+    return { scope: "quota", cooldownSec: RATE_LIMIT_MINUTE_COOLDOWN_SEC, reason: "Model access denied" };
+  }
+  if (status === 401 || status === 402) {
     return { scope: "key", cooldownSec: KEY_INVALID_COOLDOWN_SEC, reason: `Unauthorized key (${status})` };
   }
   if (status === 404) {
