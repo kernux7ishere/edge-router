@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import app from "@/index";
-import { invalidateCache } from "@/admin/store";
+import { invalidateCache, setStoredProviderCredentials } from "@/admin/store";
 import { __resetKeyPoolStateForTests, selectActiveCredential } from "@/routing/keyPool";
 import type { EnvBindings } from "@/types/provider";
 
@@ -164,6 +164,54 @@ describe("Admin API & SPA Assets Routing", () => {
     expect(data.redirectUri).toBe("http://127.0.0.1:443/callback");
     expect(data.authUrl).toContain("accounts.google.com");
     expect(data.authUrl).toContain(encodeURIComponent(data.state));
+  });
+
+  it("deletes an Antigravity account by the id returned from status", async () => {
+    const { env } = createMockEnv();
+    await setStoredProviderCredentials(env, "antigravity", [
+      {
+        apiKey: JSON.stringify({
+          refresh_token: "rt-one",
+          project_id: "proj-1",
+          email: "one@example.com",
+          connected_at: "2026-01-01T00:00:00.000Z",
+        }),
+      },
+      {
+        apiKey: JSON.stringify({
+          refresh_token: "rt-two",
+          project_id: "proj-2",
+          email: "two@example.com",
+          connected_at: "2026-01-02T00:00:00.000Z",
+        }),
+      },
+    ]);
+
+    const statusRes = await app.request("/api/admin/antigravity/status", { headers: authHeaders }, env);
+    expect(statusRes.status).toBe(200);
+    const status = (await statusRes.json()) as {
+      accounts: Array<{ id: string; email: string }>;
+    };
+    expect(status.accounts).toHaveLength(2);
+    const target = status.accounts.find((a) => a.email === "one@example.com");
+    expect(target).toBeTruthy();
+
+    const delRes = await app.request(
+      `/api/admin/antigravity/accounts?id=${encodeURIComponent(target!.id)}`,
+      { method: "DELETE", headers: authHeaders },
+      env
+    );
+    expect(delRes.status).toBe(200);
+    const deleted = (await delRes.json()) as {
+      ok: boolean;
+      removed: number;
+      accountCount: number;
+      accounts: Array<{ email: string }>;
+    };
+    expect(deleted.ok).toBe(true);
+    expect(deleted.removed).toBe(1);
+    expect(deleted.accountCount).toBe(1);
+    expect(deleted.accounts.map((a) => a.email)).toEqual(["two@example.com"]);
   });
 
   it("deletes provider keys by index without exposing cleartext keys", async () => {

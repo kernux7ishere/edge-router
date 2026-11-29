@@ -1,7 +1,15 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import app from "@/index";
 import { PROVIDER_REGISTRY } from "@/config/providers";
-import { buildModelsUrl, normalizeProviderId } from "@/config/providerAliases";
+import {
+  GEMINI_NATIVE_BASE_URL,
+  GEMINI_OPENAI_COMPAT_BASE_URL,
+  buildModelsUrl,
+  isGoogleAiStudioKey,
+  normalizeProviderId,
+  resolveGeminiSurface,
+} from "@/config/providerAliases";
+import { formatOpenAIToGemini } from "@/adapters/gemini";
 import { resolveCandidates } from "@/routing/cascade";
 import {
   createAnthropicToOpenAITransformStream,
@@ -124,6 +132,76 @@ describe("9router Provider Expansion & Protocol Adapters", () => {
     expect(buildModelsUrl("https://api.perplexity.ai/v1/responses")).toBe("https://api.perplexity.ai/v1/models");
     expect(buildModelsUrl("https://api.anthropic.com/v1/messages")).toBe("https://api.anthropic.com/v1/models");
     expect(buildModelsUrl("https://api.openai.com/v1")).toBe("https://api.openai.com/v1/models");
+  });
+
+  it("routes Google AI Studio AQ.* keys to the OpenAI-compatible Gemini surface", () => {
+    expect(isGoogleAiStudioKey("AQ.Ab8RN6example")).toBe(true);
+    expect(resolveGeminiSurface(GEMINI_NATIVE_BASE_URL, "AQ.Ab8RN6example")).toBe("openai");
+    expect(resolveGeminiSurface(GEMINI_NATIVE_BASE_URL, "AIzaSyExample")).toBe("native");
+    expect(resolveGeminiSurface(GEMINI_OPENAI_COMPAT_BASE_URL, "AIzaSyExample")).toBe("openai");
+  });
+
+  it("sends AQ.* Gemini keys to the OpenAI-compatible endpoint with Bearer auth", async () => {
+    const seen: Array<{ url: string; auth?: string }> = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string, init?: RequestInit) => {
+        seen.push({
+          url,
+          auth: (init?.headers as Record<string, string> | undefined)?.Authorization,
+        });
+        return new Response(
+          JSON.stringify({ choices: [{ message: { role: "assistant", content: "ok" } }] }),
+          { status: 200, headers: { "Content-Type": "application/json" } }
+        );
+      })
+    );
+
+    const res = await executeOpenAICompatible(
+      { model: "gemini/gemini-3.8-flash", messages: [{ role: "user", content: "hi" }] },
+      "gemini",
+      "AQ.Ab8RN6example",
+      "gemini/gemini-3.8-flash"
+    );
+
+    expect(res.status).toBe(200);
+    expect(seen).toHaveLength(1);
+    expect(seen[0].url).toBe(`${GEMINI_OPENAI_COMPAT_BASE_URL}/chat/completions`);
+    expect(seen[0].auth).toBe("Bearer AQ.Ab8RN6example");
+  });
+
+  it("maps OpenAI tool results to Gemini functionResponse with the originating function name", () => {
+    const payload = formatOpenAIToGemini({
+      model: "gemini-3.8-flash",
+      messages: [
+        { role: "user", content: "What's the weather?" },
+        {
+          role: "assistant",
+          content: "",
+          tool_calls: [
+            {
+              id: "call_1",
+              type: "function",
+              function: { name: "get_weather", arguments: '{"city":"NYC"}' },
+            },
+          ],
+        },
+        { role: "tool", tool_call_id: "call_1", content: "72F" },
+      ],
+    });
+
+    const contents = payload.contents as Array<{ role: string; parts: any[] }>;
+    expect(contents).toHaveLength(3);
+    expect(contents[1]).toMatchObject({
+      role: "model",
+      parts: [{ functionCall: { name: "get_weather", args: { city: "NYC" } } }],
+    });
+    // Tool turns must contain only the functionResponse (no stray text part),
+    // and the name must match the functionCall above.
+    expect(contents[2]).toEqual({
+      role: "user",
+      parts: [{ functionResponse: { name: "get_weather", response: { content: "72F" } } }],
+    });
   });
 
   it("translates OpenAI <-> Anthropic outbound requests, JSON responses, and SSE streams", async () => {

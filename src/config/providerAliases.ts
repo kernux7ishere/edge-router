@@ -136,12 +136,17 @@ export function isGoogleAiStudioKey(apiKey: string): boolean {
 }
 
 /**
- * Selects the Gemini API surface from the base URL:
+ * Selects the Gemini API surface from the base URL and API key:
  *   "openai" -> {base}/models with Authorization: Bearer
  *   "native" -> {base}/models with ?key=
+ *
+ * Google AI Studio "AQ." keys are auth keys that only work on the
+ * OpenAI-compatible Bearer surface, even when the configured base URL is the
+ * native AI Studio endpoint.
  */
-export function resolveGeminiSurface(baseUrl: string, _apiKey: string): "openai" | "native" {
+export function resolveGeminiSurface(baseUrl: string, apiKey: string): "openai" | "native" {
   if (isOpenAICompatBaseUrl(baseUrl)) return "openai";
+  if (isGoogleAiStudioKey(apiKey)) return "openai";
   return "native";
 }
 

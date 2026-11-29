@@ -410,8 +410,18 @@ export async function removeAntigravityAccounts(
     const kept: typeof creds = [];
     for (let i = 0; i < creds.length; i++) {
       const p = parseAntigravityCredential(creds[i].apiKey);
-      const cid = p.refreshToken ? (await sha256Hex(p.refreshToken)).substring(0, 12) : `idx_${i}`;
-      const matchById = typeof target.id === "string" && target.id.trim() !== "" && cid === target.id.trim();
+      // `listAntigravityAccounts()` exposes the stored credential id when present
+      // (setStoredProviderCredentials assigns a random one), so accept that as well
+      // as the legacy token-hash / index ids. Without this, deleting by the id shown
+      // in the UI never matches and returns "Antigravity account not found".
+      const candidateIds = new Set<string>([
+        p.refreshToken ? (await sha256Hex(p.refreshToken)).substring(0, 12) : `idx_${i}`,
+        `idx_${i}`,
+      ]);
+      const storedId = creds[i].id;
+      if (storedId) candidateIds.add(storedId.trim());
+      const matchById =
+        typeof target.id === "string" && target.id.trim() !== "" && candidateIds.has(target.id.trim());
       const matchByIndex = typeof target.index === "number" && Number.isInteger(target.index) && i === target.index;
       if (matchById || matchByIndex) {
         if (p.refreshToken) toDeleteTokens.push(p.refreshToken);

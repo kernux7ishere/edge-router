@@ -35,6 +35,9 @@ function sanitizeGeminiSchema(schema: unknown): Record<string, unknown> {
 export function formatOpenAIToGemini(request: ChatCompletionRequest): Record<string, unknown> {
   const contents: Array<{ role: string; parts: Array<Record<string, unknown>> }> = [];
   let systemText = "";
+  // OpenAI `tool` messages only carry `tool_call_id`; Gemini requires the
+  // functionResponse name to match the originating functionCall name.
+  const toolNamesById = new Map<string, string>();
 
   for (const msg of request.messages) {
     if (msg.role === "system") {
@@ -46,8 +49,16 @@ export function formatOpenAIToGemini(request: ChatCompletionRequest): Record<str
     const geminiRole = msg.role === "assistant" ? "model" : "user";
     const parts: Array<Record<string, unknown>> = [];
 
+    if (msg.role === "tool") {
+      const toolName = msg.name || toolNamesById.get(msg.tool_call_id || "") || "function";
+      const content = typeof msg.content === "string" ? msg.content : JSON.stringify(msg.content ?? "");
+      parts.push({ functionResponse: { name: toolName, response: { content } } });
+      contents.push({ role: geminiRole, parts });
+      continue;
+    }
+
     if (typeof msg.content === "string") {
-      parts.push({ text: msg.content });
+      if (msg.content) parts.push({ text: msg.content });
     } else if (Array.isArray(msg.content)) {
       for (const part of msg.content) {
         if (part.type === "text") {
@@ -70,6 +81,7 @@ export function formatOpenAIToGemini(request: ChatCompletionRequest): Record<str
 
     if (msg.tool_calls && msg.tool_calls.length > 0) {
       for (const tc of msg.tool_calls) {
+        if (tc.id) toolNamesById.set(tc.id, tc.function.name);
         let args = {};
         try {
           args = JSON.parse(tc.function.arguments);
@@ -81,15 +93,6 @@ export function formatOpenAIToGemini(request: ChatCompletionRequest): Record<str
           },
         });
       }
-    }
-
-    if (msg.role === "tool" && msg.tool_call_id) {
-      parts.push({
-        functionResponse: {
-          name: msg.name || "function",
-          response: { content: msg.content },
-        },
-      });
     }
 
     if (parts.length > 0) {
