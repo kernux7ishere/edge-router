@@ -2,6 +2,7 @@ import { useEffect, useMemo, useState } from "react";
 import { apiFetch, type AdminConfigResponse, type ComboConfig, type VirtualKeyItem } from "@web/lib/api";
 import { useI18n } from "@web/i18n";
 import { useToast } from "@web/lib/toast";
+import { isProviderConfigured } from "@web/lib/availableModels";
 import Card from "@web/components/ui/Card";
 import Button from "@web/components/ui/Button";
 import Select from "@web/components/ui/Select";
@@ -266,12 +267,7 @@ export default function CliToolsPage() {
       if (c.enabled) opts.push({ value: c.id, label: `Combo: ${c.id}` });
     }
     for (const p of providers) {
-      const connected =
-        p.keyCount > 0 ||
-        Boolean(p.hasEnvKey) ||
-        p.id === "cloudflare-ai" ||
-        p.id === "pollinations";
-      if (!p.enabled || !connected) continue;
+      if (!isProviderConfigured(p)) continue;
       for (const m of p.models.slice(0, 8)) {
         const val = m.startsWith(`${p.id}/`) || m.startsWith("@cf/") ? m : `${p.id}/${m}`;
         opts.push({ value: val, label: val });

@@ -14,6 +14,7 @@ import {
 import { applyContextCompression } from "./compression/pipeline";
 import { applyModalityBridge } from "./modality/bridge";
 import { dispatchWithCascade, isRequestModelAllowed } from "./routing/cascade";
+import { getProviderCredentials } from "./routing/keyPool";
 import { registerCustomProvider } from "./config/providers";
 import { augmentRequestWithWebSearch, dispatchSearch } from "./search/dispatcher";
 import { fetchWithJinaReader } from "./search/jina";
@@ -37,6 +38,7 @@ import {
   unauthorized,
   forbidden,
   isModelAllowed,
+  isPrincipalRestricted,
 } from "./admin/auth";
 import { getAdminConfig, getAntigravityOAuthCredentials } from "./admin/store";
 import type { AnthropicMessagesRequest } from "./types/anthropic";
@@ -46,6 +48,8 @@ import type { SearchRequest } from "./types/search";
 
 type Variables = { principal: import("./admin/auth").AuthPrincipal };
 const app = new Hono<{ Bindings: EnvBindings; Variables: Variables }>();
+
+const KEYLESS_PROVIDERS = new Set(["cloudflare-ai", "pollinations"]);
 
 function safeExecutionCtx(c: any): ExecutionContext | undefined {
   try {
@@ -165,21 +169,42 @@ app.get("/v1/models", async (c) => {
     }));
 
   const activeModels = listAllAvailableModels(adminCfg)
-    .filter((m) => !principal || isModelAllowed(principal, m.modelId, m.providerId))
-    .map((m) => ({
-      id: m.modelId,
-      object: "model",
-      created: 1710000000,
-      owned_by: m.owned_by || m.providerId,
-      permission: [],
-      root: m.modelId,
-      parent: null,
-      pricing: m.pricing,
-      context_length: m.context_length,
-      capabilities: m.capabilities,
-    }));
+    .filter((m) => !principal || isModelAllowed(principal, m.modelId, m.providerId));
 
-  return c.json({ object: "list", data: [...comboModels, ...activeModels] });
+  // Unrestricted clients should only see models they can actually call.
+  // Providers without a stored or environment credential are not configured,
+  // so their catalog entries must not leak into the global model list.
+  let visibleModels = activeModels;
+  if (!principal || !isPrincipalRestricted(principal)) {
+    const providerIds = Array.from(new Set(activeModels.map((m) => m.providerId)));
+    const configured = new Set<string>();
+    await Promise.all(
+      providerIds.map(async (providerId) => {
+        if (KEYLESS_PROVIDERS.has(providerId)) {
+          configured.add(providerId);
+          return;
+        }
+        const credentials = await getProviderCredentials(c.env, providerId).catch(() => []);
+        if (credentials.length > 0) configured.add(providerId);
+      })
+    );
+    visibleModels = activeModels.filter((m) => configured.has(m.providerId));
+  }
+
+  const modelData = visibleModels.map((m) => ({
+    id: m.modelId,
+    object: "model",
+    created: 1710000000,
+    owned_by: m.owned_by || m.providerId,
+    permission: [],
+    root: m.modelId,
+    parent: null,
+    pricing: m.pricing,
+    context_length: m.context_length,
+    capabilities: m.capabilities,
+  }));
+
+  return c.json({ object: "list", data: [...comboModels, ...modelData] });
 });
 
 // POST /v1/chat/completions

@@ -622,6 +622,33 @@ describe("Auth Precedence & Fail-Closed Security (KV vs Worker env.AUTH_TOKEN)",
       expect(modelsJson.data[0].owned_by).toBe("edgerouter-combos");
     });
 
+    it("only lists models from configured providers for an unrestricted key", async () => {
+      const { env } = createTestEnv(
+        {
+          authToken: "master-token-123",
+          virtualKeys: { [ACTIVE_VIRTUAL_KEY.id]: ACTIVE_VIRTUAL_KEY },
+        },
+        undefined
+      );
+
+      const modelsRes = await app.request(
+        "/v1/models",
+        { headers: { Authorization: `Bearer ${ACTIVE_VIRTUAL_KEY.id}` } },
+        { ...env, GEMINI_API_KEYS: "AIzaTestKey123" }
+      );
+      expect(modelsRes.status).toBe(200);
+      const modelsJson = (await modelsRes.json()) as {
+        data: Array<{ id: string; owned_by: string }>;
+      };
+      const providerModels = modelsJson.data.filter((m) => m.owned_by !== "edgerouter-combos");
+      const owners = new Set(providerModels.map((m) => m.owned_by));
+      expect(providerModels.length).toBeGreaterThan(0);
+      expect(owners.has("Google Gemini (AI Studio)")).toBe(true);
+      expect(owners.has("Antigravity (Google Cloud Code Assist)")).toBe(false);
+      expect(owners.has("OpenAI")).toBe(false);
+      expect(owners.has("Groq")).toBe(false);
+    });
+
     it("enforces dailyBudgetUsd on virtual keys with HTTP 402", async () => {
       const budgetedKey: VirtualApiKey = {
         id: "sk-vr-budgeted00000000000006",

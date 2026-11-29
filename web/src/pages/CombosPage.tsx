@@ -8,6 +8,7 @@ import {
 } from "@web/lib/api";
 import { useI18n } from "@web/i18n";
 import { useToast } from "@web/lib/toast";
+import { isProviderConfigured } from "@web/lib/availableModels";
 import Card from "@web/components/ui/Card";
 import Button from "@web/components/ui/Button";
 import Input from "@web/components/ui/Input";
@@ -60,13 +61,7 @@ export default function CombosPage() {
         apiFetch<AdminConfigResponse>("/api/admin/config"),
       ]);
       setCombos(combosRes.combos || []);
-      const connectedProviders = (cfgRes.providers || []).filter(
-        (p) =>
-          p.keyCount > 0 ||
-          Boolean(p.hasEnvKey) ||
-          p.id === "cloudflare-ai" ||
-          p.id === "pollinations"
-      );
+      const connectedProviders = (cfgRes.providers || []).filter(isProviderConfigured);
       setProviders(connectedProviders);
       if (!addProvider && connectedProviders.length) {
         setAddProvider(connectedProviders[0].id);
@@ -85,7 +80,8 @@ export default function CombosPage() {
 
   const selectedProviderModels = useMemo(() => {
     const p = providers.find((item) => item.id === addProvider);
-    return p?.allModels || p?.models || [];
+    // Only offer enabled models; disabled ones are managed on the provider page.
+    return p?.models || [];
   }, [providers, addProvider]);
 
   const openCreate = () => {

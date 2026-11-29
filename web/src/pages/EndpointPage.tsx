@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import {
   apiFetch,
   type AdminConfigResponse,
@@ -6,6 +6,7 @@ import {
   type ProviderItem,
   type VirtualKeyItem,
 } from "@web/lib/api";
+import { listAvailableModels } from "@web/lib/availableModels";
 import { useI18n } from "@web/i18n";
 import { useToast } from "@web/lib/toast";
 import Card from "@web/components/ui/Card";
@@ -16,18 +17,71 @@ import Toggle from "@web/components/ui/Toggle";
 import Modal, { ConfirmModal } from "@web/components/ui/Modal";
 import KeyAccessControls from "@web/components/endpoint/KeyAccessControls";
 
-const GATEWAY_ENDPOINTS: Array<{ label: string; path: string }> = [
-  { label: "Base URL", path: "/v1" },
-  { label: "Chat", path: "/v1/chat/completions" },
-  { label: "Messages", path: "/v1/messages" },
-  { label: "Responses", path: "/v1/responses" },
-  { label: "Web Search", path: "/v1/search" },
-  { label: "Web Fetch", path: "/v1/web/fetch" },
-  { label: "Images", path: "/v1/images/generations" },
-  { label: "Text-to-Speech", path: "/v1/audio/speech" },
-  { label: "Speech-to-Text", path: "/v1/audio/transcriptions" },
-  { label: "MCP SSE", path: "/api/mcp/sse" },
+const BASE_URL_PATH = "/v1";
+
+const GATEWAY_ENDPOINTS: Array<{
+  label: string;
+  path: string;
+  icon: string;
+  iconClass: string;
+}> = [
+  {
+    label: "Chat",
+    path: "/v1/chat/completions",
+    icon: "chat",
+    iconClass: "bg-blue-500/10 text-blue-500",
+  },
+  {
+    label: "Messages",
+    path: "/v1/messages",
+    icon: "forum",
+    iconClass: "bg-violet-500/10 text-violet-500",
+  },
+  {
+    label: "Responses",
+    path: "/v1/responses",
+    icon: "code",
+    iconClass: "bg-indigo-500/10 text-indigo-500",
+  },
+  {
+    label: "Web Search",
+    path: "/v1/search",
+    icon: "travel_explore",
+    iconClass: "bg-cyan-500/10 text-cyan-500",
+  },
+  {
+    label: "Web Fetch",
+    path: "/v1/web/fetch",
+    icon: "public",
+    iconClass: "bg-teal-500/10 text-teal-500",
+  },
+  {
+    label: "Images",
+    path: "/v1/images/generations",
+    icon: "image",
+    iconClass: "bg-purple-500/10 text-purple-500",
+  },
+  {
+    label: "Text-to-Speech",
+    path: "/v1/audio/speech",
+    icon: "record_voice_over",
+    iconClass: "bg-rose-500/10 text-rose-500",
+  },
+  {
+    label: "Speech-to-Text",
+    path: "/v1/audio/transcriptions",
+    icon: "mic",
+    iconClass: "bg-amber-500/10 text-amber-500",
+  },
+  {
+    label: "MCP SSE",
+    path: "/api/mcp/sse",
+    icon: "hub",
+    iconClass: "bg-emerald-500/10 text-emerald-500",
+  },
 ];
+
+const MODEL_PREVIEW_LIMIT = 8;
 
 function maskKey(fullKey: string): string {
   if (!fullKey || fullKey.length <= 10) return fullKey || "";
@@ -44,6 +98,8 @@ function EndpointRow({
   label,
   path,
   fullUrl,
+  icon,
+  iconClass,
   copiedId,
   onCopy,
   copyLabel,
@@ -52,6 +108,8 @@ function EndpointRow({
   label: string;
   path: string;
   fullUrl: string;
+  icon: string;
+  iconClass: string;
   copiedId: string;
   onCopy: (text: string, id: string) => void;
   copyLabel: string;
@@ -59,14 +117,19 @@ function EndpointRow({
 }) {
   const isCopied = copiedId === path;
   return (
-    <div className="flex items-center justify-between gap-2.5 px-3 py-2 rounded-[10px] bg-surface-2/70 border border-border-subtle hover:border-brand-500/30 transition-colors">
+    <div className="flex items-center justify-between gap-2.5 px-3 py-2.5 rounded-[10px] bg-surface-2/70 border border-border-subtle hover:border-brand-500/30 transition-colors">
       <div className="flex items-center gap-2.5 min-w-0 flex-1">
-        <span className="text-xs font-medium px-2 py-0.5 rounded-md shrink-0 min-w-[108px] text-center bg-surface text-text-muted border border-border-subtle">
-          {label}
+        <span
+          className={`inline-flex h-8 w-8 items-center justify-center rounded-lg shrink-0 ${iconClass}`}
+        >
+          <span className="material-symbols-outlined text-[17px]">{icon}</span>
         </span>
-        <code className="text-xs sm:text-sm font-mono text-text-main truncate" title={fullUrl}>
-          {fullUrl}
-        </code>
+        <div className="min-w-0">
+          <p className="text-xs font-semibold text-text-main">{label}</p>
+          <code className="block text-[11px] sm:text-xs font-mono text-text-muted truncate" title={fullUrl}>
+            {fullUrl}
+          </code>
+        </div>
       </div>
       <button
         type="button"
@@ -94,6 +157,9 @@ export default function EndpointPage() {
   const [loading, setLoading] = useState(true);
   const [copiedId, setCopiedId] = useState("");
   const [visibleKeys, setVisibleKeys] = useState<Set<string>>(new Set());
+  const [expandedModelKeys, setExpandedModelKeys] = useState<Set<string>>(new Set());
+
+  const availableModels = useMemo(() => listAvailableModels(providers), [providers]);
 
   // Create / Edit modal
   const [modalOpen, setModalOpen] = useState(false);
@@ -146,6 +212,15 @@ export default function EndpointPage() {
 
   const toggleKeyVisibility = (keyId: string) => {
     setVisibleKeys((prev) => {
+      const next = new Set(prev);
+      if (next.has(keyId)) next.delete(keyId);
+      else next.add(keyId);
+      return next;
+    });
+  };
+
+  const toggleModelVisibility = (keyId: string) => {
+    setExpandedModelKeys((prev) => {
       const next = new Set(prev);
       if (next.has(keyId)) next.delete(keyId);
       else next.add(keyId);
@@ -301,19 +376,57 @@ export default function EndpointPage() {
         subtitle={t("endpoint.apiEndpointsDesc")}
         icon="api"
       >
-        <div className="grid grid-cols-1 lg:grid-cols-2 gap-2">
-          {GATEWAY_ENDPOINTS.map((ep) => (
-            <EndpointRow
-              key={ep.path}
-              label={ep.label}
-              path={ep.path}
-              fullUrl={`${origin}${ep.path}`}
-              copiedId={copiedId}
-              onCopy={handleCopy}
-              copyLabel={t("common.copy")}
-              copiedLabel={t("common.copied")}
-            />
-          ))}
+        <div className="flex flex-col gap-2">
+          {/* Base URL stands alone so clients can copy it without scanning the list. */}
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 p-3 rounded-xl bg-primary/5 border border-primary/25">
+            <div className="flex items-center gap-2.5 min-w-0">
+              <span className="inline-flex h-10 w-10 items-center justify-center rounded-xl bg-primary/15 text-primary shrink-0">
+                <span className="material-symbols-outlined text-[20px]">link</span>
+              </span>
+              <div className="min-w-0">
+                <p className="text-[11px] font-semibold uppercase tracking-wider text-primary/80">
+                  {t("endpoint.baseUrl")}
+                </p>
+                <code
+                  className="block text-xs sm:text-sm font-mono text-text-main truncate"
+                  title={`${origin}${BASE_URL_PATH}`}
+                >
+                  {origin}
+                  {BASE_URL_PATH}
+                </code>
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={() => handleCopy(`${origin}${BASE_URL_PATH}`, BASE_URL_PATH)}
+              className="inline-flex items-center justify-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold text-primary bg-primary/10 hover:bg-primary/15 transition-colors shrink-0 cursor-pointer"
+              title={`${origin}${BASE_URL_PATH}`}
+            >
+              <span className="material-symbols-outlined text-[16px]">
+                {copiedId === BASE_URL_PATH ? "check" : "content_copy"}
+              </span>
+              <span>
+                {copiedId === BASE_URL_PATH ? t("common.copied") : t("common.copy")}
+              </span>
+            </button>
+          </div>
+
+          <div className="grid grid-cols-1 lg:grid-cols-2 gap-2">
+            {GATEWAY_ENDPOINTS.map((ep) => (
+              <EndpointRow
+                key={ep.path}
+                label={ep.label}
+                path={ep.path}
+                fullUrl={`${origin}${ep.path}`}
+                icon={ep.icon}
+                iconClass={ep.iconClass}
+                copiedId={copiedId}
+                onCopy={handleCopy}
+                copyLabel={t("common.copy")}
+                copiedLabel={t("common.copied")}
+              />
+            ))}
+          </div>
         </div>
       </Card>
 
@@ -350,6 +463,18 @@ export default function EndpointPage() {
               const allowList = restricted
                 ? (vk.allowedModels || []).filter((m) => m && m !== "*")
                 : [];
+              // Unrestricted keys can call every model from a configured
+              // provider; disabled models are already absent from
+              // provider.models, so they never leak into this global list.
+              const keyModels = restricted
+                ? allowList
+                : availableModels.map((model) => model.value);
+              const modelsExpanded = expandedModelKeys.has(vk.id);
+              const previewModels = modelsExpanded
+                ? keyModels
+                : keyModels.slice(0, MODEL_PREVIEW_LIMIT);
+              const hiddenModelCount = Math.max(0, keyModels.length - MODEL_PREVIEW_LIMIT);
+              const canExpandModels = keyModels.length > MODEL_PREVIEW_LIMIT;
 
               return (
                 <div
@@ -403,6 +528,27 @@ export default function EndpointPage() {
                           {isVisible ? "visibility_off" : "visibility"}
                         </span>
                       </button>
+                      {canExpandModels && (
+                        <button
+                          type="button"
+                          onClick={() => toggleModelVisibility(vk.id)}
+                          className="p-1 rounded hover:bg-surface-2 text-text-muted hover:text-primary transition-colors cursor-pointer"
+                          title={
+                            modelsExpanded
+                              ? t("endpoint.hideAllModels")
+                              : t("endpoint.showAllModels")
+                          }
+                          aria-label={
+                            modelsExpanded
+                              ? t("endpoint.hideAllModels")
+                              : t("endpoint.showAllModels")
+                          }
+                        >
+                          <span className="material-symbols-outlined text-[16px]">
+                            {modelsExpanded ? "visibility_off" : "visibility"}
+                          </span>
+                        </button>
+                      )}
                       <button
                         type="button"
                         onClick={() => handleCopy(fullKey, `key:${vk.id}`)}
@@ -419,6 +565,75 @@ export default function EndpointPage() {
                     <p className="text-xs text-text-muted mt-1">
                       Created {new Date(vk.createdAt).toLocaleDateString()}
                     </p>
+
+                    <div className="mt-2.5 rounded-lg border border-border-subtle bg-surface-2/40 px-2.5 py-2">
+                      <div className="flex items-center gap-1.5 min-w-0">
+                        <span className="material-symbols-outlined text-[14px] text-text-muted shrink-0">
+                          smart_toy
+                        </span>
+                        <span className="text-[11px] font-medium text-text-muted truncate">
+                          {restricted
+                            ? t("endpoint.allowedModels", { count: keyModels.length })
+                            : t("endpoint.availableModels", { count: keyModels.length })}
+                        </span>
+                        {canExpandModels && (
+                          <button
+                            type="button"
+                            onClick={() => toggleModelVisibility(vk.id)}
+                            className="ml-auto p-0.5 rounded text-text-muted hover:text-primary hover:bg-surface transition-colors cursor-pointer shrink-0"
+                            title={
+                              modelsExpanded
+                                ? t("endpoint.hideAllModels")
+                                : t("endpoint.showAllModels")
+                            }
+                            aria-label={
+                              modelsExpanded
+                                ? t("endpoint.hideAllModels")
+                                : t("endpoint.showAllModels")
+                            }
+                          >
+                            <span className="material-symbols-outlined text-[14px]">
+                              {modelsExpanded ? "visibility_off" : "visibility"}
+                            </span>
+                          </button>
+                        )}
+                      </div>
+
+                      {keyModels.length === 0 ? (
+                        <p className="mt-1 text-[11px] text-text-muted">
+                          {restricted
+                            ? t("endpoint.noAllowedModels")
+                            : t("endpoint.noModelsAvailable")}
+                        </p>
+                      ) : (
+                        <div
+                          className={`mt-1.5 flex flex-wrap gap-1 ${
+                            modelsExpanded
+                              ? "max-h-44 overflow-y-auto custom-scrollbar pr-1"
+                              : ""
+                          }`}
+                        >
+                          {previewModels.map((model) => (
+                            <span
+                              key={model}
+                              className="inline-flex max-w-[240px] items-center rounded-md border border-border-subtle bg-surface px-1.5 py-0.5 font-mono text-[10px] text-text-muted"
+                              title={model}
+                            >
+                              <span className="truncate">{model}</span>
+                            </span>
+                          ))}
+                          {!modelsExpanded && hiddenModelCount > 0 && (
+                            <button
+                              type="button"
+                              onClick={() => toggleModelVisibility(vk.id)}
+                              className="inline-flex items-center rounded-md border border-dashed border-border px-1.5 py-0.5 text-[10px] font-medium text-primary hover:border-primary/50 hover:bg-primary/5 transition-colors cursor-pointer"
+                            >
+                              {t("endpoint.moreModels", { count: hiddenModelCount })}
+                            </button>
+                          )}
+                        </div>
+                      )}
+                    </div>
                   </div>
 
                   <div className="flex items-center gap-1.5 shrink-0 pt-0.5">

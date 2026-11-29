@@ -10,6 +10,7 @@ import {
 } from "@web/lib/api";
 import { useI18n } from "@web/i18n";
 import { useToast } from "@web/lib/toast";
+import { sortModelsByEnabled } from "@web/lib/availableModels";
 import Card from "@web/components/ui/Card";
 import Button from "@web/components/ui/Button";
 import Input from "@web/components/ui/Input";
@@ -453,12 +454,16 @@ export default function ProviderDetailPage({
       new Set([...(provider.allModels || provider.models || []), ...(syncInfo?.models || [])])
     );
     const q = modelSearch.trim().toLowerCase();
-    if (!q) return all;
-    return all.filter((m) => {
-      const full = m.startsWith(`${provider.id}/`) ? m : `${provider.id}/${m}`;
-      return m.toLowerCase().includes(q) || full.toLowerCase().includes(q);
-    });
-  }, [provider, syncInfo, modelSearch]);
+    const filtered = q
+      ? all.filter((m) => {
+          const full = m.startsWith(`${provider.id}/`) ? m : `${provider.id}/${m}`;
+          return m.toLowerCase().includes(q) || full.toLowerCase().includes(q);
+        })
+      : all;
+    // Models that were turned off stay visible for management, but sink to
+    // the bottom so the enabled catalog remains easy to scan.
+    return sortModelsByEnabled(filtered, provider.id, modelStates);
+  }, [provider, syncInfo, modelSearch, modelStates]);
 
   if (loading) {
     return <div className="py-12 text-center text-sm text-text-muted">{t("common.loading")}</div>;

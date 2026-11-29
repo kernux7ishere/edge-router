@@ -1,5 +1,6 @@
 import { useMemo, useState } from "react";
 import type { ComboConfig, ProviderItem } from "@web/lib/api";
+import { isProviderConfigured } from "@web/lib/availableModels";
 import { matchesSearch, parseSearchQuery } from "@web/lib/modelSearchFilter";
 import Modal from "@web/components/ui/Modal";
 import ProviderIcon from "@web/components/ui/ProviderIcon";
@@ -61,11 +62,7 @@ export default function ModelSelectModal({
   }, [enabledCombos, parsedQuery]);
 
   const groupedProviders = useMemo(() => {
-    const isConnected = (p: ProviderItem) =>
-      p.keyCount > 0 || Boolean(p.hasEnvKey) || p.id === "cloudflare-ai" || p.id === "pollinations";
-    const active = providers.filter(
-      (p) => p.enabled && isConnected(p) && (p.models?.length || 0) > 0
-    );
+    const active = providers.filter(isProviderConfigured);
     const sorted = [...active].sort((a, b) => a.name.localeCompare(b.name));
 
     return sorted
