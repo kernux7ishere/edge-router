@@ -142,52 +142,55 @@ export function resolveCandidates(
     }
   }
 
-  // 4. Unprefixed model: search active built-in providers
+  // 4. Search providers that serve this model id.
+  //
+  // For a bare id the same name can exist on several providers (e.g. a custom
+  // provider that proxies "gpt-6-astra" while the built-in `codex` also lists
+  // it). Picking the first built-in silently sent the request to the wrong
+  // provider. Rank all matches: custom providers first (adding a custom
+  // provider with that id is an explicit admin choice), then built-ins in
+  // registry order. Namespaced ids (e.g. "openai/gpt-oss-120b") keep the
+  // previous first-match behaviour: the namespace is part of the model name.
+  const namespaced = model.includes("/");
+  const matches: Array<{ provider: string; model: string; cost: number }> = [];
+
+  if (!namespaced && adminCfg?.customProviders) {
+  for (const [cpId, cp] of Object.entries(adminCfg.customProviders)) {
+  if (!isCandidateAllowed(cpId, model, adminCfg)) continue;
+  if (principal && !isModelAllowed(principal, model, cpId)) continue;
+  const allModels = [...(cp.models || []), ...(adminCfg.customModels?.[cpId] || [])];
+  if (allModels.includes(model)) {
+  matches.push({ provider: cpId, model, cost: cp.costPerMillionInput ?? 0 });
+  }
+  }
+  }
+
   for (const [pId, prov] of Object.entries(PROVIDER_REGISTRY)) {
-    if (!isCandidateAllowed(pId, model, adminCfg)) continue;
-    if (principal && !isModelAllowed(principal, model, pId)) continue;
+  if (!isCandidateAllowed(pId, model, adminCfg)) continue;
+  if (principal && !isModelAllowed(principal, model, pId)) continue;
 
-    const baseModels = prov.models?.length > 0 ? prov.models : getStaticCatalog(pId);
-    const customModels = adminCfg?.customModels?.[pId] || [];
-    if (baseModels.includes(model) || customModels.includes(model)) {
-      const enriched = enrichModelMetadata(pId, model);
-      return {
-        candidates: [
-          {
-            provider: pId,
-            model,
-            weight: 1,
-            priority: 1,
-            cost: enriched.pricing?.input_per_million ?? 0,
-          },
-        ],
-      };
-    }
+  const baseModels = prov.models?.length > 0 ? prov.models : getStaticCatalog(pId);
+  const customModels = adminCfg?.customModels?.[pId] || [];
+  if (baseModels.includes(model) || customModels.includes(model)) {
+  const enriched = enrichModelMetadata(pId, model);
+  matches.push({ provider: pId, model, cost: enriched.pricing?.input_per_million ?? 0 });
+  if (namespaced) break;
+  }
   }
 
-  // 5. Unprefixed model in active custom providers
-  if (adminCfg?.customProviders) {
-    for (const [cpId, cp] of Object.entries(adminCfg.customProviders)) {
-      if (!isCandidateAllowed(cpId, model, adminCfg)) continue;
-      if (principal && !isModelAllowed(principal, model, cpId)) continue;
-      const allModels = [...(cp.models || []), ...(adminCfg.customModels?.[cpId] || [])];
-      if (allModels.includes(model)) {
-        return {
-          candidates: [
-            {
-              provider: cpId,
-              model,
-              weight: 1,
-              priority: 1,
-              cost: cp.costPerMillionInput ?? 0,
-            },
-          ],
-        };
-      }
-    }
+  if (matches.length > 0) {
+  return {
+  candidates: matches.map((match) => ({
+  provider: match.provider,
+  model: match.model,
+  weight: 1,
+  priority: 1,
+  cost: match.cost,
+  })),
+  };
   }
 
-  // 6. No silent fallback to gpt-4o: return empty list -> 400 Bad Request
+  // 5. No silent fallback to gpt-4o: return empty list -> 400 Bad Request
   return { candidates: [] };
 }
 

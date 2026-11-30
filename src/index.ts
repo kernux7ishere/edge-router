@@ -191,18 +191,30 @@ app.get("/v1/models", async (c) => {
     visibleModels = activeModels.filter((m) => configured.has(m.providerId));
   }
 
-  const modelData = visibleModels.map((m) => ({
-    id: m.modelId,
-    object: "model",
-    created: 1710000000,
-    owned_by: m.owned_by || m.providerId,
-    permission: [],
-    root: m.modelId,
-    parent: null,
-    pricing: m.pricing,
-    context_length: m.context_length,
-    capabilities: m.capabilities,
-  }));
+  // A bare model id served by several providers is ambiguous: a client cannot
+  // know which provider it will reach. Expose those as `provider/model` so the
+  // id round-trips unambiguously (resolveCandidates honours the prefix).
+  const idCounts = new Map<string, number>();
+  for (const m of visibleModels) {
+  idCounts.set(m.modelId, (idCounts.get(m.modelId) || 0) + 1);
+  }
+
+  const modelData = visibleModels.map((m) => {
+  const ambiguous = (idCounts.get(m.modelId) || 0) > 1;
+  const publicId = ambiguous ? `${m.providerId}/${m.modelId}` : m.modelId;
+  return {
+  id: publicId,
+  object: "model",
+  created: 1710000000,
+  owned_by: m.owned_by || m.providerId,
+  permission: [],
+  root: publicId,
+  parent: null,
+  pricing: m.pricing,
+  context_length: m.context_length,
+  capabilities: m.capabilities,
+  };
+  });
 
   return c.json({ object: "list", data: [...comboModels, ...modelData] });
 });
