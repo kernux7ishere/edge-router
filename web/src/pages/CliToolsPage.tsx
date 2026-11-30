@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from "react";
-import { apiFetch, type AdminConfigResponse, type ComboConfig, type VirtualKeyItem } from "@web/lib/api";
+import { apiFetch, type AdminConfigResponse, type ComboConfig, type ApiKeyItem } from "@web/lib/api";
 import { useI18n } from "@web/i18n";
 import { useToast } from "@web/lib/toast";
 import { isProviderConfigured } from "@web/lib/availableModels";
@@ -238,7 +238,7 @@ export default function CliToolsPage() {
   const { notify } = useToast();
   const origin = typeof window !== "undefined" ? window.location.origin : "";
 
-  const [virtualKeys, setVirtualKeys] = useState<VirtualKeyItem[]>([]);
+  const [keyItems, setKeyItems] = useState<ApiKeyItem[]>([]);
   const [combos, setCombos] = useState<ComboConfig[]>([]);
   const [providers, setProviders] = useState<AdminConfigResponse["providers"]>([]);
 
@@ -249,12 +249,12 @@ export default function CliToolsPage() {
 
   useEffect(() => {
     Promise.all([
-      apiFetch<{ keys: VirtualKeyItem[] }>("/api/admin/virtual-keys"),
+      apiFetch<{ keys: ApiKeyItem[] }>("/api/admin/virtual-keys"),
       apiFetch<{ combos: ComboConfig[] }>("/api/admin/combos"),
       apiFetch<AdminConfigResponse>("/api/admin/config"),
     ])
       .then(([vkRes, comboRes, cfgRes]) => {
-        setVirtualKeys(vkRes.keys || []);
+        setKeyItems(vkRes.keys || []);
         setCombos(comboRes.combos || []);
         setProviders(cfgRes.providers || []);
       })
@@ -356,7 +356,7 @@ export default function CliToolsPage() {
                 />
                 <datalist id="cli-key-suggestions">
                   <option value="<YOUR_AUTH_TOKEN_OR_VIRTUAL_KEY>" />
-                  {virtualKeys.map((vk) => (
+                  {keyItems.map((vk) => (
                     <option key={vk.id} value={vk.id}>
                       {vk.name} ({vk.keyPreview})
                     </option>

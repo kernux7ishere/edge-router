@@ -77,14 +77,25 @@ describe("Admin API & SPA Assets Routing", () => {
       };
     };
     expect(created.ok).toBe(true);
-    expect(created.key.key).toMatch(/^sk-vr-/);
+    expect(created.key.key).toMatch(/^sk-(?!vr-|er-)[0-9a-f]{24}$/);
     expect(created.key.restricted).toBe(true);
     expect(created.key.allowedModels).toEqual(["groq/*"]);
     expect(created.key.rpmLimit).toBe(30);
     expect(created.key.dailyBudgetUsd).toBe(5.5);
     expect(created.key.monthlyBudgetUsd).toBe(50);
 
-    const listRes = await app.request("/api/admin/virtual-keys", { headers: authHeaders }, env);
+    const createdKeyId = created.key.id;
+  expect(createdKeyId).toMatch(/^sk-(?!vr-|er-)[0-9a-f]{24}$/);
+
+  // Newly generated `sk-` keys authenticate exactly like legacy `sk-vr-` keys.
+  const authWithNewKey = await app.request(
+  "/v1/models",
+  { headers: { Authorization: `Bearer ${createdKeyId}` } },
+  env
+  );
+  expect(authWithNewKey.status).toBe(200);
+
+  const listRes = await app.request("/api/admin/virtual-keys", { headers: authHeaders }, env);
     expect(listRes.status).toBe(200);
     const listed = (await listRes.json()) as {
       keys: Array<{

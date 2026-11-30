@@ -104,7 +104,7 @@ export interface AdminConfigResponse {
   removedModels: Record<string, string[]>;
 }
 
-export interface VirtualKeyItem {
+export interface ApiKeyItem {
   id: string;
   name: string;
   key?: string;

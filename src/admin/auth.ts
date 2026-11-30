@@ -43,7 +43,9 @@ export async function resolvePrincipal(
     return { kind: "master", id: "master" };
   }
 
-  if (token.startsWith("sk-vr-") || token.startsWith("sk-er-")) {
+  // Virtual (client) API keys are self-issued: `sk-` plus legacy `sk-vr-`/`sk-er-`.
+  // Matching is prefix-only; the exact key must still exist in the key store.
+  if (token.startsWith("sk-")) {
     const vk = cfg.virtualKeys?.[token];
     if (vk && vk.enabled !== false) {
       return {

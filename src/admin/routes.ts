@@ -1102,7 +1102,7 @@ adminRouter.post("/virtual-keys", async (c) => {
     monthlyBudgetUsd?: number;
   };
   const name = body.name?.trim() || "EdgeRouter Client";
-  const keyId = "sk-vr-" + crypto.randomUUID().replace(/-/g, "").slice(0, 24);
+  const keyId = "sk-" + crypto.randomUUID().replace(/-/g, "").slice(0, 24);
   const hasExplicitRestricted = typeof body.restricted === "boolean";
   const restricted = hasExplicitRestricted
     ? Boolean(body.restricted)

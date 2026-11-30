@@ -1,12 +1,11 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useState } from "react";
 import {
   apiFetch,
   type AdminConfigResponse,
   type ComboConfig,
   type ProviderItem,
-  type VirtualKeyItem,
+  type ApiKeyItem,
 } from "@web/lib/api";
-import { listAvailableModels } from "@web/lib/availableModels";
 import { useI18n } from "@web/i18n";
 import { useToast } from "@web/lib/toast";
 import Card from "@web/components/ui/Card";
@@ -88,7 +87,7 @@ function maskKey(fullKey: string): string {
   return fullKey.slice(0, 6) + "•".repeat(Math.min(12, fullKey.length - 10)) + fullKey.slice(-4);
 }
 
-function isKeyRestricted(vk: VirtualKeyItem): boolean {
+function isKeyRestricted(vk: ApiKeyItem): boolean {
   if (typeof vk.restricted === "boolean") return vk.restricted;
   const list = vk.allowedModels || [];
   return list.length > 0 && !list.includes("*");
@@ -151,7 +150,7 @@ export default function EndpointPage() {
   const { notify } = useToast();
   const origin = typeof window !== "undefined" ? window.location.origin : "";
 
-  const [keys, setKeys] = useState<VirtualKeyItem[]>([]);
+  const [keys, setKeys] = useState<ApiKeyItem[]>([]);
   const [providers, setProviders] = useState<ProviderItem[]>([]);
   const [combos, setCombos] = useState<ComboConfig[]>([]);
   const [loading, setLoading] = useState(true);
@@ -159,11 +158,9 @@ export default function EndpointPage() {
   const [visibleKeys, setVisibleKeys] = useState<Set<string>>(new Set());
   const [expandedModelKeys, setExpandedModelKeys] = useState<Set<string>>(new Set());
 
-  const availableModels = useMemo(() => listAvailableModels(providers), [providers]);
-
   // Create / Edit modal
   const [modalOpen, setModalOpen] = useState(false);
-  const [editingKey, setEditingKey] = useState<VirtualKeyItem | null>(null);
+  const [editingKey, setEditingKey] = useState<ApiKeyItem | null>(null);
   const [formName, setFormName] = useState("");
   const [formRpm, setFormRpm] = useState("");
   const [formDailyBudget, setFormDailyBudget] = useState("");
@@ -176,13 +173,13 @@ export default function EndpointPage() {
   const [revealedKey, setRevealedKey] = useState<string | null>(null);
 
   // Confirm delete modal
-  const [deleteTarget, setDeleteTarget] = useState<VirtualKeyItem | null>(null);
+  const [deleteTarget, setDeleteTarget] = useState<ApiKeyItem | null>(null);
   const [deleting, setDeleting] = useState(false);
 
   const loadAll = async () => {
     try {
       const [keysRes, cfgRes, combosRes] = await Promise.all([
-        apiFetch<{ keys: VirtualKeyItem[] }>("/api/admin/virtual-keys"),
+        apiFetch<{ keys: ApiKeyItem[] }>("/api/admin/virtual-keys"),
         apiFetch<AdminConfigResponse>("/api/admin/config"),
         apiFetch<{ combos: ComboConfig[] }>("/api/admin/combos"),
       ]);
@@ -239,7 +236,7 @@ export default function EndpointPage() {
     setModalOpen(true);
   };
 
-  const openEdit = (vk: VirtualKeyItem) => {
+  const openEdit = (vk: ApiKeyItem) => {
     const restricted = isKeyRestricted(vk);
     setEditingKey(vk);
     setFormName(vk.name);
@@ -279,7 +276,7 @@ export default function EndpointPage() {
         });
         notify("success", "API key updated");
       } else {
-        const res = await apiFetch<{ ok: boolean; key: VirtualKeyItem }>("/api/admin/virtual-keys", {
+        const res = await apiFetch<{ ok: boolean; key: ApiKeyItem }>("/api/admin/virtual-keys", {
           method: "POST",
           body: JSON.stringify({
             name: formName.trim() || "EdgeRouter Client",
@@ -304,7 +301,7 @@ export default function EndpointPage() {
     }
   };
 
-  const handleToggleKey = async (vk: VirtualKeyItem, enabled: boolean) => {
+  const handleToggleKey = async (vk: ApiKeyItem, enabled: boolean) => {
     try {
       await apiFetch(`/api/admin/virtual-keys/${encodeURIComponent(vk.id)}`, {
         method: "PATCH",
@@ -432,8 +429,8 @@ export default function EndpointPage() {
 
       {/* API Keys */}
       <Card
-        title={t("endpoint.virtualKeys")}
-        subtitle={t("endpoint.virtualKeysDesc")}
+        title={t("endpoint.apiKeys")}
+        subtitle={t("endpoint.apiKeysDesc")}
         icon="vpn_key"
         action={
           <Button size="sm" icon="add" onClick={openCreate}>
@@ -463,12 +460,9 @@ export default function EndpointPage() {
               const allowList = restricted
                 ? (vk.allowedModels || []).filter((m) => m && m !== "*")
                 : [];
-              // Unrestricted keys can call every model from a configured
-              // provider; disabled models are already absent from
-              // provider.models, so they never leak into this global list.
-              const keyModels = restricted
-                ? allowList
-                : availableModels.map((model) => model.value);
+              // Unrestricted keys can call every available model, so there is
+              // nothing per-key to list; only restricted keys show their allowlist.
+              const keyModels = allowList;
               const modelsExpanded = expandedModelKeys.has(vk.id);
               const previewModels = modelsExpanded
                 ? keyModels
@@ -528,27 +522,6 @@ export default function EndpointPage() {
                           {isVisible ? "visibility_off" : "visibility"}
                         </span>
                       </button>
-                      {canExpandModels && (
-                        <button
-                          type="button"
-                          onClick={() => toggleModelVisibility(vk.id)}
-                          className="p-1 rounded hover:bg-surface-2 text-text-muted hover:text-primary transition-colors cursor-pointer"
-                          title={
-                            modelsExpanded
-                              ? t("endpoint.hideAllModels")
-                              : t("endpoint.showAllModels")
-                          }
-                          aria-label={
-                            modelsExpanded
-                              ? t("endpoint.hideAllModels")
-                              : t("endpoint.showAllModels")
-                          }
-                        >
-                          <span className="material-symbols-outlined text-[16px]">
-                            {modelsExpanded ? "visibility_off" : "visibility"}
-                          </span>
-                        </button>
-                      )}
                       <button
                         type="button"
                         onClick={() => handleCopy(fullKey, `key:${vk.id}`)}
@@ -566,74 +539,72 @@ export default function EndpointPage() {
                       Created {new Date(vk.createdAt).toLocaleDateString()}
                     </p>
 
-                    <div className="mt-2.5 rounded-lg border border-border-subtle bg-surface-2/40 px-2.5 py-2">
-                      <div className="flex items-center gap-1.5 min-w-0">
-                        <span className="material-symbols-outlined text-[14px] text-text-muted shrink-0">
-                          smart_toy
-                        </span>
-                        <span className="text-[11px] font-medium text-text-muted truncate">
-                          {restricted
-                            ? t("endpoint.allowedModels", { count: keyModels.length })
-                            : t("endpoint.availableModels", { count: keyModels.length })}
-                        </span>
-                        {canExpandModels && (
-                          <button
-                            type="button"
-                            onClick={() => toggleModelVisibility(vk.id)}
-                            className="ml-auto p-0.5 rounded text-text-muted hover:text-primary hover:bg-surface transition-colors cursor-pointer shrink-0"
-                            title={
-                              modelsExpanded
-                                ? t("endpoint.hideAllModels")
-                                : t("endpoint.showAllModels")
-                            }
-                            aria-label={
-                              modelsExpanded
-                                ? t("endpoint.hideAllModels")
-                                : t("endpoint.showAllModels")
-                            }
-                          >
-                            <span className="material-symbols-outlined text-[14px]">
-                              {modelsExpanded ? "visibility_off" : "visibility"}
-                            </span>
-                          </button>
-                        )}
-                      </div>
-
-                      {keyModels.length === 0 ? (
-                        <p className="mt-1 text-[11px] text-text-muted">
-                          {restricted
-                            ? t("endpoint.noAllowedModels")
-                            : t("endpoint.noModelsAvailable")}
-                        </p>
-                      ) : (
-                        <div
-                          className={`mt-1.5 flex flex-wrap gap-1 ${
-                            modelsExpanded
-                              ? "max-h-44 overflow-y-auto custom-scrollbar pr-1"
-                              : ""
-                          }`}
-                        >
-                          {previewModels.map((model) => (
-                            <span
-                              key={model}
-                              className="inline-flex max-w-[240px] items-center rounded-md border border-border-subtle bg-surface px-1.5 py-0.5 font-mono text-[10px] text-text-muted"
-                              title={model}
-                            >
-                              <span className="truncate">{model}</span>
-                            </span>
-                          ))}
-                          {!modelsExpanded && hiddenModelCount > 0 && (
+                    {restricted && (
+                      <div className="mt-2.5 rounded-lg border border-border-subtle bg-surface-2/40 px-2.5 py-2">
+                        <div className="flex items-center gap-1.5 min-w-0">
+                          <span className="material-symbols-outlined text-[14px] text-text-muted shrink-0">
+                            smart_toy
+                          </span>
+                          <span className="text-[11px] font-medium text-text-muted truncate">
+                            {t("endpoint.allowedModels", { count: keyModels.length })}
+                          </span>
+                          {canExpandModels && (
                             <button
                               type="button"
                               onClick={() => toggleModelVisibility(vk.id)}
-                              className="inline-flex items-center rounded-md border border-dashed border-border px-1.5 py-0.5 text-[10px] font-medium text-primary hover:border-primary/50 hover:bg-primary/5 transition-colors cursor-pointer"
+                              className="ml-auto p-0.5 rounded text-text-muted hover:text-primary hover:bg-surface transition-colors cursor-pointer shrink-0"
+                              title={
+                                modelsExpanded
+                                  ? t("endpoint.hideAllModels")
+                                  : t("endpoint.showAllModels")
+                              }
+                              aria-label={
+                                modelsExpanded
+                                  ? t("endpoint.hideAllModels")
+                                  : t("endpoint.showAllModels")
+                              }
                             >
-                              {t("endpoint.moreModels", { count: hiddenModelCount })}
+                              <span className="material-symbols-outlined text-[14px]">
+                                {modelsExpanded ? "visibility_off" : "visibility"}
+                              </span>
                             </button>
                           )}
                         </div>
-                      )}
-                    </div>
+
+                        {keyModels.length === 0 ? (
+                          <p className="mt-1 text-[11px] text-text-muted">
+                            {t("endpoint.noAllowedModels")}
+                          </p>
+                        ) : (
+                          <div
+                            className={`mt-1.5 flex flex-wrap gap-1 ${
+                              modelsExpanded
+                                ? "max-h-44 overflow-y-auto custom-scrollbar pr-1"
+                                : ""
+                            }`}
+                          >
+                            {previewModels.map((model) => (
+                              <span
+                                key={model}
+                                className="inline-flex max-w-[240px] items-center rounded-md border border-border-subtle bg-surface px-1.5 py-0.5 font-mono text-[10px] text-text-muted"
+                                title={model}
+                              >
+                                <span className="truncate">{model}</span>
+                              </span>
+                            ))}
+                            {!modelsExpanded && hiddenModelCount > 0 && (
+                              <button
+                                type="button"
+                                onClick={() => toggleModelVisibility(vk.id)}
+                                className="inline-flex items-center rounded-md border border-dashed border-border px-1.5 py-0.5 text-[10px] font-medium text-primary hover:border-primary/50 hover:bg-primary/5 transition-colors cursor-pointer"
+                              >
+                                {t("endpoint.moreModels", { count: hiddenModelCount })}
+                              </button>
+                            )}
+                          </div>
+                        )}
+                      </div>
+                    )}
                   </div>
 
                   <div className="flex items-center gap-1.5 shrink-0 pt-0.5">

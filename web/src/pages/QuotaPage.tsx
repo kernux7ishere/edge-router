@@ -5,7 +5,7 @@ import {
   type QuotaConnectionSummary,
   type QuotaRow,
   type UsageSummaryItem,
-  type VirtualKeyItem,
+  type ApiKeyItem,
 } from "@web/lib/api";
 import { useI18n } from "@web/i18n";
 import { useToast } from "@web/lib/toast";
@@ -162,7 +162,7 @@ export default function QuotaPage() {
   const [connections, setConnections] = useState<QuotaConnectionSummary[]>([]);
   const [quotaMap, setQuotaMap] = useState<Record<string, ConnectionQuotaResult>>({});
   const [loadingMap, setLoadingMap] = useState<Record<string, boolean>>({});
-  const [virtualKeys, setVirtualKeys] = useState<VirtualKeyItem[]>([]);
+  const [keyItems, setKeyItems] = useState<ApiKeyItem[]>([]);
   const [usageSummaries, setUsageSummaries] = useState<UsageSummaryItem[]>([]);
   const [initialLoading, setInitialLoading] = useState(true);
   const [refreshingAll, setRefreshingAll] = useState(false);
@@ -211,12 +211,12 @@ export default function QuotaPage() {
     try {
       const [quotasRes, keysRes, usageRes] = await Promise.all([
         apiFetch<{ ok: boolean; connections: QuotaConnectionSummary[] }>("/api/admin/quotas"),
-        apiFetch<{ keys: VirtualKeyItem[] }>("/api/admin/virtual-keys"),
+        apiFetch<{ keys: ApiKeyItem[] }>("/api/admin/virtual-keys"),
         apiFetch<{ summaries: UsageSummaryItem[] }>("/api/admin/usage"),
       ]);
       const list = quotasRes.connections || [];
       setConnections(list);
-      setVirtualKeys(keysRes.keys || []);
+      setKeyItems(keysRes.keys || []);
       setUsageSummaries(usageRes.summaries || []);
       setInitialLoading(false);
 
@@ -298,8 +298,8 @@ export default function QuotaPage() {
   }, [connections, providerFilter, statusFilter, expiringFirst, quotaMap]);
 
   const budgetedKeys = useMemo(
-    () => virtualKeys.filter((vk) => vk.dailyBudgetUsd || vk.monthlyBudgetUsd),
-    [virtualKeys]
+    () => keyItems.filter((vk) => vk.dailyBudgetUsd || vk.monthlyBudgetUsd),
+    [keyItems]
   );
 
   if (initialLoading) {
@@ -488,11 +488,11 @@ export default function QuotaPage() {
         </div>
       )}
 
-      {/* Virtual Key Budgets */}
+      {/* API Key Budgets */}
       {budgetedKeys.length > 0 && (
         <Card
-          title={t("quota.virtualKeyBudgets")}
-          subtitle={t("quota.virtualKeyBudgetsDesc")}
+          title={t("quota.apiKeyBudgets")}
+          subtitle={t("quota.apiKeyBudgetsDesc")}
           icon="account_balance_wallet"
         >
           <div className="divide-y divide-border-subtle">
