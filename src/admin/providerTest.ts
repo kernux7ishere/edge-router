@@ -50,9 +50,12 @@ export async function executeDirectProviderTest(
   apiKey: string,
   model: string,
   timeoutMs = 30000,
-  overrideBaseUrl?: string
+  overrideBaseUrl?: string,
+  proxyUrl?: string
 ): Promise<DirectTestResult> {
   providerId = normalizeProviderId(providerId);
+  const adminCfg = await getAdminConfig(env).catch(() => null);
+  const effectiveProxy = proxyUrl?.trim() || adminCfg?.providerProxyUrls?.[providerId] || "";
 
   const isReasoningOrNewOpenAI =
     model.includes("o1") ||
@@ -135,6 +138,7 @@ export async function executeDirectProviderTest(
         apiKey,
         modelName: model,
         customBaseUrl: overrideBaseUrl,
+        proxyUrl: effectiveProxy,
         signal: controller.signal,
       });
     } else {
@@ -149,8 +153,7 @@ export async function executeDirectProviderTest(
           classification: "no_access",
         };
       }
-      const adminCfg = await getAdminConfig(env);
-      const customProtocol = adminCfg.customProviders?.[providerId]?.protocol;
+      const customProtocol = adminCfg?.customProviders?.[providerId]?.protocol;
       resPromise = executeProviderRequest({
         request: testReq,
         env,
@@ -159,6 +162,7 @@ export async function executeDirectProviderTest(
         modelName: model,
         customBaseUrl: overrideBaseUrl,
         customProtocol,
+        proxyUrl: effectiveProxy,
         signal: controller.signal,
       });
     }
@@ -184,6 +188,7 @@ export async function executeDirectProviderTest(
           apiKey,
           modelName: model,
           customBaseUrl: overrideBaseUrl,
+          proxyUrl: effectiveProxy,
         });
         const retryRes = await Promise.race([
           retryPromise,

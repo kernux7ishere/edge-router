@@ -1,3 +1,4 @@
+import { getAdminConfig } from "@/admin/store";
 import { executeOpenAICompatible } from "@/adapters/openai-compatible";
 import { selectActiveCredential } from "@/routing/keyPool";
 import type { ChatCompletionRequest, ChatMessage, ChatMessageContentPart } from "@/types/openai";
@@ -99,7 +100,17 @@ async function describeImageWithVision(imageUrl: string, env: EnvBindings): Prom
     stream: false,
   };
 
-  const res = await executeOpenAICompatible(visionReq, "gemini", geminiKey, "gemini-2.5-flash");
+  const adminCfg = await getAdminConfig(env).catch(() => null);
+  const res = await executeOpenAICompatible(
+    visionReq,
+    "gemini",
+    geminiKey,
+    "gemini-2.5-flash",
+    undefined,
+    undefined,
+    undefined,
+    adminCfg?.providerProxyUrls?.["gemini"]
+  );
   if (!res.ok) return "Unable to transcribe image.";
 
   const data = (await res.json()) as any;

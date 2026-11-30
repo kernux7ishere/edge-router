@@ -73,6 +73,9 @@ export interface ProviderItem {
   baseUrl: string;
   defaultBaseUrl: string;
   hasCustomEndpoint: boolean;
+  proxyUrl?: string;
+  hasProxy?: boolean;
+  supportsProxy?: boolean;
   authType: string;
   hasOAuth?: boolean;
   authModes?: Array<"oauth" | "apikey">;

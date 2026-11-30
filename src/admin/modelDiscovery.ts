@@ -19,6 +19,7 @@ import {
   resolveGeminiSurface,
   stripTrailingSlashes,
 } from "@/config/providerAliases";
+import { proxiedFetch } from "@/config/upstreamProxy";
 import type { EnvBindings } from "@/types/provider";
 
 export { GEMINI_NATIVE_BASE_URL, GEMINI_OPENAI_COMPAT_BASE_URL };
@@ -38,6 +39,8 @@ export interface DiscoverCredentials {
   headerName?: string;
   protocol?: string;
   env?: EnvBindings;
+  /** Optional egress relay for this provider (see config/upstreamProxy). */
+  proxyUrl?: string;
 }
 
 const ANTIGRAVITY_DISCOVERY_HOSTS = [
@@ -191,19 +194,20 @@ export async function fetchAntigravityAvailableModels(
 export async function fetchGeminiOpenAICompatModels(
   baseUrl: string,
   apiKey: string,
-  timeoutMs = 8000
+  timeoutMs = 8000,
+  proxyUrl?: string
 ): Promise<DiscoveryResult> {
   const url = buildModelsUrl(baseUrl || GEMINI_OPENAI_COMPAT_BASE_URL);
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
-    const res = await fetch(url, {
+    const res = await proxiedFetch(url, {
       headers: {
         Accept: "application/json",
         Authorization: apiKey ? `Bearer ${apiKey}` : "",
       },
       signal: controller.signal,
-    });
+    }, proxyUrl);
 
     if (!res.ok) {
       const errJson: any = await res.json().catch(() => ({}));
@@ -246,6 +250,7 @@ export async function discoverModels(
   const id = normalizeProviderId(providerId);
   const apiKey = credentials.apiKey?.trim() || "";
   const baseUrl = stripTrailingSlashes(credentials.baseUrl || "");
+  const proxyUrl = credentials.proxyUrl?.trim() || "";
 
   // 1. Providers without dynamic upstream listing
   if (id === "cloudflare-ai" || baseUrl === "workers-ai") {
@@ -474,17 +479,17 @@ export async function discoverModels(
         : requestedGeminiBaseUrl;
 
     if (apiKey && geminiUsesOpenAICompat) {
-      return fetchGeminiOpenAICompatModels(effectiveBaseUrl, apiKey, timeoutMs);
+      return fetchGeminiOpenAICompatModels(effectiveBaseUrl, apiKey, timeoutMs, proxyUrl);
     }
 
     if (apiKey) {
       const controller = new AbortController();
       const timer = setTimeout(() => controller.abort(), timeoutMs);
       try {
-        const res = await fetch(`${effectiveBaseUrl}/models?key=${encodeURIComponent(apiKey)}`, {
+        const res = await proxiedFetch(`${effectiveBaseUrl}/models?key=${encodeURIComponent(apiKey)}`, {
           headers: { Accept: "application/json" },
           signal: controller.signal,
-        });
+        }, proxyUrl);
         clearTimeout(timer);
         if (res.ok) {
           const json: any = await res.json().catch(() => ({}));
@@ -500,7 +505,7 @@ export async function discoverModels(
         }
       } catch {}
 
-      return fetchGeminiOpenAICompatModels(GEMINI_OPENAI_COMPAT_BASE_URL, apiKey, timeoutMs);
+      return fetchGeminiOpenAICompatModels(GEMINI_OPENAI_COMPAT_BASE_URL, apiKey, timeoutMs, proxyUrl);
     }
 
     return {
@@ -672,7 +677,7 @@ export async function discoverModels(
     }
 
     try {
-      const res = await fetch(url, { headers, signal: controller.signal });
+      const res = await proxiedFetch(url, { headers, signal: controller.signal }, proxyUrl);
       clearTimeout(timer);
       if (res.ok) {
         const json: any = await res.json().catch(() => ({}));

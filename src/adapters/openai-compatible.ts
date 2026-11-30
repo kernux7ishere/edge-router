@@ -1,5 +1,6 @@
 import { getProviderConfig } from "@/config/providers";
 import { GEMINI_OPENAI_COMPAT_BASE_URL, normalizeProviderId, resolveGeminiSurface } from "@/config/providerAliases";
+import { proxiedFetch } from "@/config/upstreamProxy";
 import { formatGeminiSSEChunkToOpenAI, formatGeminiToOpenAI, formatOpenAIToGemini } from "./gemini";
 import { buildGeminiThinkingConfig, geminiCompatReasoningEffort } from "./geminiThinking";
 import {
@@ -175,7 +176,8 @@ export async function executeOpenAICompatible(
   modelName: string,
   overrideBaseUrl?: string,
   overrideProtocol?: string,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  proxyUrl?: string
 ): Promise<Response> {
   providerId = normalizeProviderId(providerId);
   const provider = getProviderConfig(providerId);
@@ -223,7 +225,7 @@ export async function executeOpenAICompatible(
     }
     const compatReasoningEffort = geminiCompatReasoningEffort(cleanModel, request.reasoning_effort);
 
-    const res = await fetch(url, {
+    const res = await proxiedFetch(url, {
       method: "POST",
       headers: useOpenAICompat
         ? { "Content-Type": "application/json", Authorization: `Bearer ${token}` }
@@ -244,7 +246,7 @@ export async function executeOpenAICompatible(
           : geminiBody
       ),
       signal,
-    });
+    }, proxyUrl);
 
     if (!res.ok) {
       const errText = await res.text();
@@ -377,6 +379,7 @@ export async function executeOpenAICompatible(
       includeTemperature: providerId !== "codex",
       includeMaxOutputTokens: providerId !== "codex",
       signal,
+      proxyUrl,
     });
   }
 
@@ -416,7 +419,7 @@ export async function executeOpenAICompatible(
       dropOutputConfig: providerId === "minimax" || providerId === "minimax-cn",
     });
 
-    const upstreamRes = await fetch(endpoint, {
+    const upstreamRes = await proxiedFetch(endpoint, {
       method: "POST",
       headers: {
         ...headers,
@@ -424,7 +427,7 @@ export async function executeOpenAICompatible(
       },
       body: JSON.stringify(anthropicBody),
       signal,
-    });
+    }, proxyUrl);
 
     if (!upstreamRes.ok) {
       const errText = await upstreamRes.text().catch(() => "");
@@ -488,7 +491,7 @@ export async function executeOpenAICompatible(
   };
   const bodyPayload = applyBodyQuirks(providerId, rawPayload, provider?.quirks, provider?.headerHooks);
 
-  const upstreamResponse = await fetch(endpoint, {
+  const upstreamResponse = await proxiedFetch(endpoint, {
     method: "POST",
     headers: {
       ...headers,
@@ -496,7 +499,7 @@ export async function executeOpenAICompatible(
     },
     body: JSON.stringify(bodyPayload),
     signal,
-  });
+  }, proxyUrl);
 
   if (!upstreamResponse.ok) {
     const errBody = await upstreamResponse.text().catch(() => "");

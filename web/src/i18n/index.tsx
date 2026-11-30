@@ -157,6 +157,11 @@ const EN = {
   "providers.addModelPlaceholder": "Add custom model ID...",
   "providers.customEndpointLabel": "Custom Base URL Override",
   "providers.resetEndpoint": "Reset to Default",
+  "providers.proxyLabel": "Egress Proxy URL",
+  "providers.proxyHint":
+    "Route this provider through a relay when its host blocks Cloudflare egress (e.g. Google Gemini \"User location is not supported\"). Use a relay URL, optionally with {url}, e.g. https://relay.example.com/?url={url}.",
+  "providers.proxyPlaceholder": "https://relay.example.com/?url={url}",
+  "providers.resetProxy": "Clear Proxy",
   "providers.deleteProvider": "Delete Custom Provider",
 
   // Quota Tracker
@@ -387,6 +392,11 @@ const VI: Record<TranslationKey, string> = {
   "providers.addModelPlaceholder": "Thêm ID model tùy chỉnh...",
   "providers.customEndpointLabel": "Ghi đè Base URL tùy chỉnh",
   "providers.resetEndpoint": "Khôi phục mặc định",
+  "providers.proxyLabel": "URL proxy (egress)",
+  "providers.proxyHint":
+    "Đi qua relay khi host chặn IP Cloudflare (ví dụ Google Gemini báo \"User location is not supported\"). Nhập URL relay, có thể dùng {url}, ví dụ https://relay.example.com/?url={url}.",
+  "providers.proxyPlaceholder": "https://relay.example.com/?url={url}",
+  "providers.resetProxy": "Xóa proxy",
   "providers.deleteProvider": "Xóa nhà cung cấp tùy chỉnh",
 
   "quota.allProviders": "Tất cả nhà cung cấp",

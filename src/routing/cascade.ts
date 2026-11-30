@@ -335,6 +335,7 @@ export async function dispatchWithCascade(
           adminCfg.providerBaseUrls?.[candidate.provider] ||
           adminCfg.customProviders?.[candidate.provider]?.baseUrl ||
           (candidate.provider === "azure" ? env.AZURE_OPENAI_ENDPOINT : undefined);
+        const proxyUrl = adminCfg.providerProxyUrls?.[candidate.provider];
 
         let response: Response;
         try {
@@ -348,6 +349,7 @@ export async function dispatchWithCascade(
               modelName: candidate.model,
               customBaseUrl,
               customProtocol,
+              proxyUrl,
               signal,
             });
           }, candidateTimeout);

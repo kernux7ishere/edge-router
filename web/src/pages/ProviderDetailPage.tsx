@@ -57,7 +57,9 @@ export default function ProviderDetailPage({
 
   // Endpoint state
   const [customBaseUrl, setCustomBaseUrl] = useState("");
+  const [proxyUrl, setProxyUrl] = useState("");
   const [savingEndpoint, setSavingEndpoint] = useState(false);
+  const [savingProxy, setSavingProxy] = useState(false);
   const [confirmDeleteProvider, setConfirmDeleteProvider] = useState(false);
 
   // Models state
@@ -92,6 +94,7 @@ export default function ProviderDetailPage({
       const found = cfgRes.providers.find((p) => p.id === providerId);
       if (found) {
         setCustomBaseUrl(found.baseUrl || "");
+        setProxyUrl(found.proxyUrl || "");
       }
     } catch (err: any) {
       notify("error", err.message || "Failed to load provider details");
@@ -284,6 +287,44 @@ export default function ProviderDetailPage({
       notify("error", err.message || "Failed to reset endpoint");
     } finally {
       setSavingEndpoint(false);
+    }
+  };
+
+  const handleSaveProxy = async () => {
+    if (!provider) return;
+    setSavingProxy(true);
+    try {
+      const res = await apiFetch<{ proxyUrl: string }>(
+        `/api/admin/providers/${encodeURIComponent(provider.id)}/proxy`,
+        {
+          method: "POST",
+          body: JSON.stringify({ proxyUrl: proxyUrl.trim() }),
+        }
+      );
+      setProxyUrl(res.proxyUrl || "");
+      notify("success", res.proxyUrl ? "Proxy enabled for this provider" : "Proxy disabled");
+      await loadAll();
+    } catch (err: any) {
+      notify("error", err.message || "Failed to save proxy");
+    } finally {
+      setSavingProxy(false);
+    }
+  };
+
+  const handleResetProxy = async () => {
+    if (!provider) return;
+    setSavingProxy(true);
+    try {
+      await apiFetch(`/api/admin/providers/${encodeURIComponent(provider.id)}/proxy`, {
+        method: "DELETE",
+      });
+      setProxyUrl("");
+      notify("success", "Proxy cleared");
+      await loadAll();
+    } catch (err: any) {
+      notify("error", err.message || "Failed to clear proxy");
+    } finally {
+      setSavingProxy(false);
     }
   };
 
@@ -910,6 +951,38 @@ export default function ProviderDetailPage({
               </Button>
             )}
           </div>
+
+          {provider.supportsProxy !== false && (
+            <div className="pt-4 border-t border-border-subtle flex flex-col gap-3">
+              <Input
+                label={t("providers.proxyLabel")}
+                placeholder={t("providers.proxyPlaceholder")}
+                hint={t("providers.proxyHint")}
+                value={proxyUrl}
+                onChange={(e) => setProxyUrl(e.target.value)}
+              />
+              <div className="flex flex-wrap items-center gap-2">
+                <Button size="sm" onClick={handleSaveProxy} loading={savingProxy}>
+                  {t("common.save")}
+                </Button>
+                {provider.hasProxy && (
+                  <Button
+                    size="sm"
+                    variant="secondary"
+                    onClick={handleResetProxy}
+                    loading={savingProxy}
+                  >
+                    {t("providers.resetProxy")}
+                  </Button>
+                )}
+                {provider.hasProxy && (
+                  <Badge variant="success" size="sm">
+                    Proxy active
+                  </Badge>
+                )}
+              </div>
+            </div>
+          )}
         </div>
       </Card>
 

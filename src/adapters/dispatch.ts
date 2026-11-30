@@ -26,10 +26,12 @@ export async function executeProviderRequest(opts: {
   modelName: string;
   customBaseUrl?: string;
   customProtocol?: string;
+  /** Optional egress relay URL for this provider (see config/upstreamProxy). */
+  proxyUrl?: string;
   signal?: AbortSignal;
 }): Promise<Response> {
   const providerId = normalizeProviderId(opts.providerId);
-  const { request, env, modelName, customBaseUrl, customProtocol, signal } = opts;
+  const { request, env, modelName, customBaseUrl, customProtocol, proxyUrl, signal } = opts;
 
   if (providerId === "cloudflare-ai") {
     return executeCloudflareAI(request, env.AI, modelName);
@@ -127,6 +129,7 @@ export async function executeProviderRequest(opts: {
     modelName,
     customBaseUrl,
     customProtocol,
-    signal
+    signal,
+    proxyUrl
   );
 }

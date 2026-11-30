@@ -1,4 +1,5 @@
 import type { ChatCompletionRequest, ChatCompletionResponse } from "@/types/openai";
+import { proxiedFetch } from "@/config/upstreamProxy";
 import { aggregateOpenAISseToJson } from "./sseAggregate";
 
 const CODEX_DEFAULT_INSTRUCTIONS =
@@ -356,6 +357,7 @@ export async function executeResponsesUpstream(opts: {
   includeTemperature?: boolean;
   includeMaxOutputTokens?: boolean;
   signal?: AbortSignal;
+  proxyUrl?: string;
 }): Promise<Response> {
   const body = formatOpenAIToResponsesRequest(opts.request, opts.modelName, {
     defaultInstructions: opts.defaultInstructions ?? CODEX_DEFAULT_INSTRUCTIONS,
@@ -364,7 +366,7 @@ export async function executeResponsesUpstream(opts: {
     includeMaxOutputTokens: opts.includeMaxOutputTokens,
   });
 
-  const upstreamRes = await fetch(opts.url, {
+  const upstreamRes = await proxiedFetch(opts.url, {
     method: "POST",
     headers: {
       ...opts.headers,
@@ -372,7 +374,7 @@ export async function executeResponsesUpstream(opts: {
     },
     body: JSON.stringify(body),
     signal: opts.signal,
-  });
+  }, opts.proxyUrl);
 
   if (!upstreamRes.ok) {
     const errText = await upstreamRes.text().catch(() => "");

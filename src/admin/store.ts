@@ -124,6 +124,8 @@ export interface AdminConfig {
   combos: Record<string, ComboConfig>;
   antigravityConfig?: AntigravityOAuthConfig;
   providerBaseUrls?: Record<string, string>;
+  /** Per-provider egress relay URL (see src/config/upstreamProxy.ts). */
+  providerProxyUrls?: Record<string, string>;
   gatewaySettings?: GatewaySettings;
   /**
    * AUTH_TOKEN persisted in KV by the admin via the dashboard.
@@ -290,6 +292,7 @@ const DEFAULT_ADMIN_CONFIG: AdminConfig = {
   virtualKeys: {},
   combos: {},
   providerBaseUrls: {},
+  providerProxyUrls: {},
   gatewaySettings: {},
 };
 
@@ -339,6 +342,7 @@ export async function migrateAdminConfigToV2(
   cfg.combos = cfg.combos || {};
   cfg.virtualKeys = cfg.virtualKeys || {};
   cfg.providerBaseUrls = cfg.providerBaseUrls || {};
+  cfg.providerProxyUrls = cfg.providerProxyUrls || {};
   cfg.modelStates = cfg.modelStates || {};
 
   const kv = env?.OMNI_KEYS;
@@ -550,6 +554,7 @@ export async function getAdminConfig(env: EnvBindings): Promise<AdminConfig> {
         combos: mergeCombos(p),
         antigravityConfig: p.antigravityConfig,
         providerBaseUrls: { ...(p.providerBaseUrls ?? {}) },
+        providerProxyUrls: { ...(p.providerProxyUrls ?? {}) },
         gatewaySettings: { ...(p.gatewaySettings ?? {}) },
       };
 
@@ -948,6 +953,23 @@ export async function setProviderBaseUrl(
     }
     if (cfg.customProviders[providerId] && trimmed) {
       cfg.customProviders[providerId].baseUrl = trimmed;
+    }
+  });
+}
+
+export async function setProviderProxyUrl(
+  env: EnvBindings,
+  providerId: string,
+  proxyUrl?: string
+): Promise<AdminConfig> {
+  providerId = normalizeProviderId(providerId);
+  return mutateAdminConfig(env, (cfg) => {
+    if (!cfg.providerProxyUrls) cfg.providerProxyUrls = {};
+    const trimmed = (proxyUrl || "").trim();
+    if (trimmed) {
+      cfg.providerProxyUrls[providerId] = trimmed;
+    } else {
+      delete cfg.providerProxyUrls[providerId];
     }
   });
 }

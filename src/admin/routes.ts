@@ -15,6 +15,7 @@ import {
   removeProviderKeyByIndex,
   getCustomProviderKeys,
   setProviderBaseUrl,
+  setProviderProxyUrl,
   getAntigravityOAuthCredentials,
   type CustomProvider,
   type ComboConfig,
@@ -27,6 +28,7 @@ import { getUsageSummary } from "@/routing/costTracker";
 import { getCircuitStatus, resetCircuit } from "@/routing/circuitBreaker";
 import { getStaticCatalog } from "@/config/modelRegistry";
 import { normalizeProviderId } from "@/config/providerAliases";
+import { isValidProxyUrl, supportsUpstreamProxy } from "@/config/upstreamProxy";
 import { discoverModels } from "./modelDiscovery";
 import { classifyError, executeDirectProviderTest } from "./providerTest";
 import { fetchConnectionQuota, listQuotaConnections } from "./quotaTracker";
@@ -75,6 +77,9 @@ adminRouter.get("/config", async (c) => {
       baseUrl: effectiveBaseUrl,
       defaultBaseUrl: staticCfg.baseUrl || "",
       hasCustomEndpoint: Boolean(customBaseUrl),
+      proxyUrl: cfg.providerProxyUrls?.[id] || "",
+      hasProxy: Boolean(cfg.providerProxyUrls?.[id]),
+      supportsProxy: supportsUpstreamProxy(id, staticCfg.protocol),
       authType: staticCfg.authType,
       hasOAuth: Boolean(staticCfg.hasOAuth),
       authModes: staticCfg.authModes,
@@ -133,6 +138,9 @@ adminRouter.get("/config", async (c) => {
       baseUrl: customBaseUrl || cp.baseUrl,
       defaultBaseUrl: cp.baseUrl,
       hasCustomEndpoint: Boolean(customBaseUrl),
+      proxyUrl: cfg.providerProxyUrls?.[id] || "",
+      hasProxy: Boolean(cfg.providerProxyUrls?.[id]),
+      supportsProxy: supportsUpstreamProxy(id, cp.protocol),
       authType: cp.protocol === "anthropic" ? "anthropic" : "bearer",
       protocol: cp.protocol,
       models: finalModels,
@@ -218,6 +226,37 @@ adminRouter.delete("/providers/:id/endpoint", async (c) => {
     baseUrl: staticCfg?.baseUrl || "",
     hasCustomEndpoint: false,
   });
+});
+
+adminRouter.post("/providers/:id/proxy", async (c) => {
+  const id = normalizeProviderId(c.req.param("id"));
+  const body = (await c.req.json().catch(() => ({}))) as { proxyUrl?: string };
+  const rawProxy = (body.proxyUrl || "").trim();
+  if (!isValidProxyUrl(rawProxy)) {
+    return c.json(
+      {
+        error: {
+          message:
+            "Invalid proxy URL. Use an http(s) relay URL, optionally with a {url} placeholder (e.g. https://relay.example.com/?url={url}).",
+          type: "validation",
+        },
+      },
+      400
+    );
+  }
+  const cfg = await setProviderProxyUrl(c.env, id, rawProxy);
+  return c.json({
+    ok: true,
+    id,
+    proxyUrl: cfg.providerProxyUrls?.[id] || "",
+    hasProxy: Boolean(cfg.providerProxyUrls?.[id]),
+  });
+});
+
+adminRouter.delete("/providers/:id/proxy", async (c) => {
+  const id = normalizeProviderId(c.req.param("id"));
+  await setProviderProxyUrl(c.env, id, undefined);
+  return c.json({ ok: true, id, proxyUrl: "", hasProxy: false });
 });
 
 adminRouter.post("/providers", async (c) => {
@@ -395,6 +434,7 @@ adminRouter.post("/providers/:id/validate", async (c) => {
     apiKey?: string;
     baseUrl?: string;
     model?: string;
+    proxyUrl?: string;
   };
   const apiKey = body.apiKey?.trim() || "";
   if (!apiKey && id !== "cloudflare-ai" && id !== "pollinations" && id !== "freeapikey") {
@@ -409,6 +449,7 @@ adminRouter.post("/providers/:id/validate", async (c) => {
     (id === "azure" ? c.env.AZURE_OPENAI_ENDPOINT : undefined) ||
     prov?.baseUrl ||
     "";
+  const proxyUrl = body.proxyUrl?.trim() || cfg.providerProxyUrls?.[id] || "";
   const authType: string =
     (prov && "authType" in prov && typeof (prov as any).authType === "string"
       ? (prov as any).authType
@@ -556,6 +597,7 @@ adminRouter.post("/providers/:id/validate", async (c) => {
       headerName,
       protocol,
       env: c.env,
+      proxyUrl,
     });
 
     if (discovery.source === "upstream") {
@@ -574,7 +616,7 @@ adminRouter.post("/providers/:id/validate", async (c) => {
         getStaticCatalog(id)?.[0] ||
         cfg.customModels?.[id]?.[0] ||
         "gpt-4o-mini";
-  const testRes = await executeDirectProviderTest(c.env, id, apiKey, fallbackModel, 12000, baseUrl);
+  const testRes = await executeDirectProviderTest(c.env, id, apiKey, fallbackModel, 12000, baseUrl, proxyUrl);
   const valid = testRes.success;
   return c.json({
     ok: true,
@@ -656,6 +698,7 @@ adminRouter.post("/providers/:id/fetch-models", async (c) => {
     apiKey?: string;
     baseUrl?: string;
     apply?: boolean;
+    proxyUrl?: string;
   };
   const cfg = await getAdminConfig(c.env);
   const prov = cfg.customProviders[id] || PROVIDER_REGISTRY[id];
@@ -679,6 +722,7 @@ adminRouter.post("/providers/:id/fetch-models", async (c) => {
       ? (prov as any).headerName
       : "api-key";
   const protocol = (prov as any)?.protocol;
+  const proxyUrl = body.proxyUrl?.trim() || cfg.providerProxyUrls?.[id] || "";
 
   const discovery = await discoverModels(id, {
     apiKey,
@@ -687,6 +731,7 @@ adminRouter.post("/providers/:id/fetch-models", async (c) => {
     headerName,
     protocol,
     env: c.env,
+    proxyUrl,
   });
 
   const upstreamModels = Array.from(new Set(discovery.models.map((m) => m.trim()).filter(Boolean)));
