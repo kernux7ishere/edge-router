@@ -8,6 +8,7 @@ import type { ChatCompletionRequest } from "@/types/openai";
  */
 
 const DEFAULT_TTL = 3600;
+const HEX_BYTE = Array.from({ length: 256 }, (_, b) => b.toString(16).padStart(2, "0"));
 
 async function computeCacheKey(request: ChatCompletionRequest): Promise<string> {
   const payload = JSON.stringify({
@@ -18,7 +19,9 @@ async function computeCacheKey(request: ChatCompletionRequest): Promise<string> 
     tools: request.tools?.map((t) => t.function.name).sort(),
   });
   const hash = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(payload));
-  const hex = [...new Uint8Array(hash)].map((b) => b.toString(16).padStart(2, "0")).join("");
+  const bytes = new Uint8Array(hash);
+  let hex = "";
+  for (let i = 0; i < bytes.length; i++) hex += HEX_BYTE[bytes[i]];
   return `https://cache.edgerouter.internal/v1/completions/${hex}`;
 }
 

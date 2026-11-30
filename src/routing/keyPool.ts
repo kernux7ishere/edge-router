@@ -1,5 +1,5 @@
 import type { EnvBindings } from "@/types/provider";
-import { getStoredProviderCredentials } from "@/admin/store";
+import { getStoredProviderCredentials, onCredentialsChanged } from "@/admin/store";
 import type { ProviderCredential } from "@/admin/store";
 import { normalizeProviderId } from "@/config/providerAliases";
 
@@ -43,26 +43,63 @@ function environmentCredentials(env: EnvBindings, providerId: string): ProviderC
     .map((apiKey) => ({ apiKey }));
 }
 
+// Very short TTL cache: credentials are read multiple times per request (each
+// cascade attempt) and each read costs a KV get + JSON parse + sort.
+// Scoped per `env` (WeakMap) so distinct bindings never share entries — this
+// matters for tests and any multi-env isolate.
+const CRED_CACHE_TTL_MS = 1_000;
+const credCaches = new WeakMap<object, Map<string, { data: ProviderCredential[]; ts: number }>>();
+// Track caches so provider-scoped invalidation can reach all of them.
+const knownCredCaches = new Set<Map<string, { data: ProviderCredential[]; ts: number }>>();
+
+function credCacheFor(env: EnvBindings): Map<string, { data: ProviderCredential[]; ts: number }> {
+  let m = credCaches.get(env as unknown as object);
+  if (!m) {
+  m = new Map();
+  credCaches.set(env as unknown as object, m);
+  knownCredCaches.add(m);
+  }
+  return m;
+}
+
+export function invalidateCredentialCache(providerId?: string): void {
+  // Provider-scoped invalidation is applied to every known env cache.
+  if (providerId) {
+  const id = normalizeProviderId(providerId);
+  for (const m of knownCredCaches) m.delete(id);
+  return;
+  }
+  for (const m of knownCredCaches) m.clear();
+}
+
+// Drop cached credentials the moment keys are written in this isolate.
+onCredentialsChanged((providerId) => invalidateCredentialCache(providerId));
+
 export async function getProviderCredentials(env: EnvBindings, providerId: string): Promise<ProviderCredential[]> {
   providerId = normalizeProviderId(providerId);
+  const credCache = credCacheFor(env);
+  const cached = credCache.get(providerId);
+  if (cached && Date.now() - cached.ts < CRED_CACHE_TTL_MS) return cached.data;
   const stored = (await getStoredProviderCredentials(env, providerId)).filter((entry) => entry.enabled !== false);
   const envCreds = environmentCredentials(env, providerId).map((entry, idx) => ({
-    ...entry,
-    priority: entry.priority ?? idx + 1,
-    enabled: true,
+  ...entry,
+  priority: entry.priority ?? idx + 1,
+  enabled: true,
   }));
   const all = [...stored, ...envCreds];
   const seen = new Set<string>();
   const deduped = all.filter((entry) => {
-    const id = entry.apiKey;
-    if (seen.has(id)) return false;
-    seen.add(id);
-    return true;
+  const id = entry.apiKey;
+  if (seen.has(id)) return false;
+  seen.add(id);
+  return true;
   });
-  return deduped
-    .map((entry, idx) => ({ entry, idx, priority: entry.priority ?? idx + 1 }))
-    .sort((a, b) => a.priority - b.priority || a.idx - b.idx)
-    .map((item) => item.entry);
+  const sorted = deduped
+  .map((entry, idx) => ({ entry, idx, priority: entry.priority ?? idx + 1 }))
+  .sort((a, b) => a.priority - b.priority || a.idx - b.idx)
+  .map((item) => item.entry);
+  credCache.set(providerId, { data: sorted, ts: Date.now() });
+  return sorted;
 }
 
 export async function getProviderKeys(env: EnvBindings, providerId: string): Promise<string[]> {
@@ -126,13 +163,24 @@ export async function markKeyRateLimited(env: EnvBindings, apiKey: string, coold
 const KV_MODEL_BLOCK_PREFIX = "cooldown_model:";
 const keyModelBlocks: Map<string, number> = new Map();
 
-async function keyModelId(apiKey: string, model: string): Promise<string> {
+// apiKey -> 12-byte hex prefix. API keys never change, so the SHA-256 digest
+// is computed once per key instead of on every attempt/block check.
+const keyDigestCache = new Map<string, string>();
+const HEX_BYTE = Array.from({ length: 256 }, (_, b) => b.toString(16).padStart(2, "0"));
+
+async function keyDigest(apiKey: string): Promise<string> {
+  const cached = keyDigestCache.get(apiKey);
+  if (cached !== undefined) return cached;
   const data = new TextEncoder().encode(apiKey);
   const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", data));
-  const hex = Array.from(digest.slice(0, 12))
-    .map((b) => b.toString(16).padStart(2, "0"))
-    .join("");
-  return hex + ":" + model;
+  let hex = "";
+  for (let i = 0; i < 12; i++) hex += HEX_BYTE[digest[i]];
+  keyDigestCache.set(apiKey, hex);
+  return hex;
+}
+
+async function keyModelId(apiKey: string, model: string): Promise<string> {
+  return (await keyDigest(apiKey)) + ":" + model;
 }
 
 export async function markKeyModelUnavailable(
@@ -208,4 +256,6 @@ export function __resetKeyPoolStateForTests(): void {
   for (const k of Object.keys(keyRotationIndex)) delete keyRotationIndex[k];
   keyCooldowns.clear();
   keyModelBlocks.clear();
+  keyDigestCache.clear();
+  for (const m of knownCredCaches) m.clear();
 }

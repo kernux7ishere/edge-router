@@ -52,13 +52,14 @@ function deduplicateMessages(messages: ChatMessage[]): ChatMessage[] {
       continue;
     }
 
+    // Cheap duplicate key: hash only the first/last slice + length instead of
+    // walking every character of the (potentially 100k+ char) content string.
     const contentStr = typeof msg.content === "string" ? msg.content : JSON.stringify(msg.content);
-    let hash = 0;
-    for (let i = 0; i < contentStr.length; i++) {
-      hash = (hash << 5) - hash + contentStr.charCodeAt(i);
-      hash |= 0;
-    }
-    const hashKey = `${msg.role}:${hash}`;
+    const len = contentStr.length;
+    const head = contentStr.slice(0, 64);
+    const tail = len > 64 ? contentStr.slice(len - 64) : "";
+    const hashKey = `${msg.role}:${len}:${hashString(head)}:${hashString(tail)}`;
+
 
     if (!seenHashes.has(hashKey)) {
       seenHashes.add(hashKey);
@@ -69,13 +70,26 @@ function deduplicateMessages(messages: ChatMessage[]): ChatMessage[] {
   return result;
 }
 
+/** Small bounded string hash (djb2-style) for duplicate detection keys. */
+function hashString(text: string): number {
+  let hash = 0;
+  for (let i = 0; i < text.length; i++) {
+  hash = (hash << 5) - hash + text.charCodeAt(i);
+  hash |= 0;
+  }
+  return hash;
+}
+
 function compressTextLite(text: string): string {
   if (!text || text.length < 50) return text;
 
-  return text
-    .replace(/\x1B\[[0-9;]*[a-zA-Z]/g, "")
-    .replace(/[ \t]{3,}/g, "  ")
-    .replace(/\n{3,}/g, "\n\n");
+  let out = text;
+  // Each regex only runs when a cheap literal pre-check says it can match,
+  // avoiding ~3 full passes over every message body on each request.
+  if (out.indexOf("\x1B") !== -1) out = out.replace(/\x1B\[[0-9;]*[a-zA-Z]/g, "");
+  if (out.indexOf("   ") !== -1) out = out.replace(/[ \t]{3,}/g, "  ");
+  if (out.indexOf("\n\n\n") !== -1) out = out.replace(/\n{3,}/g, "\n\n");
+  return out;
 }
 
 function injectOutputStyle(messages: ChatMessage[], style: string): ChatMessage[] {
@@ -93,14 +107,18 @@ function injectOutputStyle(messages: ChatMessage[], style: string): ChatMessage[
   const instruction = stylePrompts[style];
   if (!instruction) return messages;
 
-  const firstSystem = messages.find((m) => m.role === "system");
-  if (firstSystem) {
-    firstSystem.content =
-      (typeof firstSystem.content === "string"
-        ? firstSystem.content
-        : JSON.stringify(firstSystem.content)) + instruction;
-    return messages;
-  }
-
+  const idx = messages.findIndex((m) => m.role === "system");
+  if (idx !== -1) {
+      const firstSystem = messages[idx];
+      const merged =
+        (typeof firstSystem.content === "string"
+          ? firstSystem.content
+          : JSON.stringify(firstSystem.content)) + instruction;
+      // Copy instead of mutating: `messages` may share object refs with the
+      // caller's request.messages.
+      const next = messages.slice();
+      next[idx] = { ...firstSystem, content: merged };
+      return next;
+    }
   return [{ role: "system", content: instruction.trim() }, ...messages];
 }

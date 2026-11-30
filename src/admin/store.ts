@@ -228,15 +228,46 @@ const PROVIDER_PRIORITY_TOOLS = [
   "openrouter",
 ];
 
+// O(1) priority lookups instead of `indexOf` inside sort comparators.
+const PROVIDER_PRIORITY_FREE_INDEX = new Map(PROVIDER_PRIORITY_FREE.map((id, i) => [id, i]));
+const PROVIDER_PRIORITY_TOOLS_INDEX = new Map(PROVIDER_PRIORITY_TOOLS.map((id, i) => [id, i]));
+
+/**
+ * Signature of every AdminConfig field that affects the derived model list /
+ * default combos. Used to memoize `listAllAvailableModels` and
+ * `buildDefaultCombos`, which otherwise rebuild the whole 90+ provider /
+ * 500+ model catalog on every config cache miss (and every request after the
+ * 5s TTL, plus every admin write).
+ */
+function deriveModelConfigSignature(cfg?: Partial<AdminConfig>): string {
+  if (!cfg) return "";
+  return [
+    JSON.stringify(cfg.providerStates ?? {}),
+    JSON.stringify(cfg.customModels ?? {}),
+    JSON.stringify(cfg.modelStates ?? {}),
+    JSON.stringify(cfg.removedModels ?? {}),
+    JSON.stringify(cfg.customProviders ?? {}),
+  ].join("|");
+}
+
+
+const defaultCombosCache = new Map<string, Record<string, ComboConfig>>();
+
 export function buildDefaultCombos(adminCfg?: Partial<AdminConfig>): Record<string, ComboConfig> {
+  // Memoize: this is called from mergeCombos() on every config cache miss and
+  // rebuilds two full sorts over the whole catalog.
+  const cacheKey = deriveModelConfigSignature(adminCfg);
+  const cachedCombos = defaultCombosCache.get(cacheKey);
+  if (cachedCombos) return cachedCombos;
+
   const allModels = listAllAvailableModels(adminCfg as AdminConfig | undefined);
 
   const sortedFree = allModels
     .filter((m) => m.pricing?.free_tier === true)
     .sort((a, b) => {
-      const pa = PROVIDER_PRIORITY_FREE.indexOf(a.providerId);
-      const pb = PROVIDER_PRIORITY_FREE.indexOf(b.providerId);
-      return (pa === -1 ? 999 : pa) - (pb === -1 ? 999 : pb);
+      const pa = PROVIDER_PRIORITY_FREE_INDEX.get(a.providerId) ?? 999;
+      const pb = PROVIDER_PRIORITY_FREE_INDEX.get(b.providerId) ?? 999;
+      return pa - pb;
     });
 
   const freeModels: typeof allModels = [];
@@ -266,9 +297,9 @@ export function buildDefaultCombos(adminCfg?: Partial<AdminConfig>): Record<stri
         (m.pricing?.free_tier === true || (m.pricing?.input_per_million ?? 999) <= 1.0),
     )
     .sort((a, b) => {
-      const pa = PROVIDER_PRIORITY_TOOLS.indexOf(a.providerId);
-      const pb = PROVIDER_PRIORITY_TOOLS.indexOf(b.providerId);
-      return (pa === -1 ? 999 : pa) - (pb === -1 ? 999 : pb);
+      const pa = PROVIDER_PRIORITY_TOOLS_INDEX.get(a.providerId) ?? 999;
+      const pb = PROVIDER_PRIORITY_TOOLS_INDEX.get(b.providerId) ?? 999;
+      return pa - pb;
     });
 
   const toolsModels: typeof allModels = [];
@@ -290,7 +321,7 @@ export function buildDefaultCombos(adminCfg?: Partial<AdminConfig>): Record<stri
           { provider: "groq", model: "llama-3.3-70b-versatile", priority: 2 },
         ];
 
-  return {
+  const result: Record<string, ComboConfig> = {
     "omni-free": {
       id: "omni-free",
       name: "Omni Free Tier",
@@ -309,6 +340,9 @@ export function buildDefaultCombos(adminCfg?: Partial<AdminConfig>): Record<stri
     },
     ...STATIC_COMBO_DEFINITIONS,
   };
+
+  defaultCombosCache.set(cacheKey, result);
+  return result;
 }
 
 const DEFAULT_COMBOS: Record<string, ComboConfig> = buildDefaultCombos();
@@ -351,6 +385,61 @@ function cloneConfig(cfg: AdminConfig): AdminConfig {
 
 export function invalidateCache(): void {
   cache = null;
+}
+
+/**
+ * Credential-change subscribers. `keyPool` registers a listener so its short
+ * TTL credential cache is dropped whenever keys are written, keeping reads
+ * fresh within the same isolate. Decoupled via a hook to avoid a
+ * store <-> keyPool circular import.
+ */
+const credentialChangeListeners = new Set<(providerId: string) => void>();
+
+export function onCredentialsChanged(listener: (providerId: string) => void): void {
+  credentialChangeListeners.add(listener);
+}
+
+export function notifyCredentialsChanged(providerId: string): void {
+  for (const listener of credentialChangeListeners) {
+  try {
+  listener(providerId);
+  } catch {
+  // never let a listener break a write
+  }
+  }
+}
+
+/**
+ * Shallow clone of the top-level container plus the mutable sub-objects that
+ * admin mutators touch. This is dramatically cheaper than the previous
+ * `JSON.parse(JSON.stringify(cfg))` deep clone, which serialized the entire
+ * config (virtual keys, model states, custom models, ...) on *every*
+ * getAdminConfig call — including hot cache hits (>=4x per chat request).
+ */
+function cloneConfigShallow(cfg: AdminConfig): AdminConfig {
+  // Shallow-copy the container, but deep-copy the nested maps whose entries are
+  // mutated in place by admin mutators (e.g. `cfg.virtualKeys[id].enabled = ...`,
+  // `cfg.customProviders[id].models = [...]`, `cfg.proxyPools[id].entries`).
+  // Cheap: these maps hold only a handful of entries, unlike the old
+  // JSON.parse(JSON.stringify(cfg)) which serialized the entire config.
+  const deep = <T>(value: T): T => (value == null ? value : JSON.parse(JSON.stringify(value)));
+  return {
+    ...cfg,
+    _deletedDefaultCombos: [...(cfg._deletedDefaultCombos ?? [])],
+    providerStates: { ...(cfg.providerStates ?? {}) },
+    customProviders: deep(cfg.customProviders ?? {}),
+    modelStates: { ...(cfg.modelStates ?? {}) },
+    customModels: { ...(cfg.customModels ?? {}) },
+    removedModels: { ...(cfg.removedModels ?? {}) },
+    virtualKeys: deep(cfg.virtualKeys ?? {}),
+    combos: deep(cfg.combos ?? {}),
+    searchConfig: { ...(cfg.searchConfig ?? {}) },
+    providerBaseUrls: { ...(cfg.providerBaseUrls ?? {}) },
+    providerProxyUrls: { ...(cfg.providerProxyUrls ?? {}) },
+    proxyPools: deep(cfg.proxyPools ?? {}),
+    proxyAssignments: deep(cfg.proxyAssignments ?? {}),
+    gatewaySettings: { ...(cfg.gatewaySettings ?? {}) },
+  };
 }
 
 function mergeCombos(p: Partial<AdminConfig>): Record<string, ComboConfig> {
@@ -571,13 +660,13 @@ export async function migrateAdminConfigToV2(
 
 export async function getAdminConfig(env: EnvBindings): Promise<AdminConfig> {
   const now = Date.now();
-  if (cache && now - cache.ts < CACHE_TTL_MS) return cloneConfig(cache.data);
+  if (cache && now - cache.ts < CACHE_TTL_MS) return cloneConfigShallow(cache.data);
 
   const kv = env.OMNI_KEYS;
   if (!kv) {
     const def = cloneConfig(DEFAULT_ADMIN_CONFIG);
     cache = { data: def, ts: now };
-    return cloneConfig(def);
+    return cloneConfigShallow(def);
   }
 
   try {
@@ -617,7 +706,7 @@ export async function getAdminConfig(env: EnvBindings): Promise<AdminConfig> {
       }
 
       cache = { data: merged, ts: now };
-      return cloneConfig(merged);
+      return cloneConfigShallow(merged);
     }
   } catch {
     // corrupted JSON — fall through to default
@@ -625,7 +714,7 @@ export async function getAdminConfig(env: EnvBindings): Promise<AdminConfig> {
 
   const def = cloneConfig(DEFAULT_ADMIN_CONFIG);
   cache = { data: def, ts: now };
-  return cloneConfig(def);
+  return cloneConfigShallow(def);
 }
 
 export async function saveAdminConfig(env: EnvBindings, cfg: AdminConfig): Promise<void> {
@@ -788,6 +877,7 @@ export async function setStoredProviderCredentials(
   preferredIds: Set<string> = new Set()
 ): Promise<void> {
   providerId = normalizeProviderId(providerId);
+  notifyCredentialsChanged(providerId);
   const kv = env.OMNI_KEYS;
   const clean = credentials
     .map((item, idx): ProviderCredential | null => {

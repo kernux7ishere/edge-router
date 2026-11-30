@@ -46,7 +46,10 @@ import type { ChatCompletionRequest } from "./types/openai";
 import type { EnvBindings } from "./types/provider";
 import type { SearchRequest } from "./types/search";
 
-type Variables = { principal: import("./admin/auth").AuthPrincipal };
+type Variables = {
+  principal: import("./admin/auth").AuthPrincipal;
+  adminConfig: import("./admin/store").AdminConfig;
+};
 const app = new Hono<{ Bindings: EnvBindings; Variables: Variables }>();
 
 const KEYLESS_PROVIDERS = new Set(["cloudflare-ai", "pollinations"]);
@@ -95,9 +98,13 @@ app.use(
 // AUTH MIDDLEWARE — /v1/* routes (fail-closed)
 app.use("/v1/*", async (c, next) => {
   const token = extractBearer(c);
-  const principal = await resolvePrincipal(c, token);
+  // Fetch the config once and share it with the handler via context, so the
+  // same request does not clone the config several times.
+  const cfg = await getAdminConfig(c.env);
+  const principal = await resolvePrincipal(c, token, cfg);
   if (!principal) return unauthorized();
   c.set("principal", principal);
+  c.set("adminConfig", cfg);
   return next();
 });
 
@@ -154,7 +161,7 @@ app.get("/health", (c) =>
 
 // GET /v1/models
 app.get("/v1/models", async (c) => {
-  const adminCfg = await getAdminConfig(c.env);
+  const adminCfg = c.get("adminConfig") ?? (await getAdminConfig(c.env));
   const principal = c.get("principal") as import("./admin/auth").AuthPrincipal | null | undefined;
 
   const comboModels = Object.values(adminCfg.combos)
@@ -247,7 +254,13 @@ app.post("/v1/chat/completions", async (c) => {
     if (compressionEnabled && body.compression !== false) {
       body = applyContextCompression(body, body.output_style || defaultStyle);
     }
-    return await dispatchWithCascade(body, c.env, safeExecutionCtx(c) as any, principal as any);
+    return await dispatchWithCascade(
+  body,
+  c.env,
+  safeExecutionCtx(c) as any,
+  principal as any,
+  adminCfg,
+  );
   } catch (err: unknown) {
     const msg = err instanceof Error ? err.message : String(err);
     return new Response(

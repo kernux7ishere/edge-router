@@ -1,4 +1,4 @@
-import { enrichModelMetadata, getStaticCatalog } from "@/config/modelRegistry";
+import { enrichModelMetadata, getStaticCatalog, getProviderModelSet } from "@/config/modelRegistry";
 import { executeProviderRequest } from "@/adapters/dispatch";
 import { markKeyModelUnavailable, markKeyRateLimited, selectCredentialForAttempt } from "./keyPool";
 import { resolveRequestProxy } from "./proxyResolver";
@@ -104,18 +104,20 @@ export function resolveCandidates(
     if (isKnownProvider) {
       const subModel = model.slice(slashIdx + 1);
 
-      const provAllModels = [
-        ...(PROVIDER_REGISTRY[providerId]?.models || []),
-        ...(getStaticCatalog(providerId) || []),
-        ...(adminCfg?.customModels?.[providerId] || []),
-        ...(adminCfg?.customProviders?.[providerId]?.models || []),
-      ];
-
       const isCustomGenericProvider =
-        Boolean(adminCfg?.customProviders?.[providerId]) && !PROVIDER_REGISTRY[providerId];
+      Boolean(adminCfg?.customProviders?.[providerId]) && !PROVIDER_REGISTRY[providerId];
+
+      // Memoized built-in catalog Set + tiny custom arrays: avoids rebuilding a
+      // fresh spread array and doing two O(n) `includes` scans per resolution.
+      const registrySet = getProviderModelSet(providerId);
+      const extraCustom = [
+      ...(adminCfg?.customModels?.[providerId] || []),
+      ...(adminCfg?.customProviders?.[providerId]?.models || []),
+      ];
+      const hasModel = (id: string) => registrySet.has(id) || extraCustom.includes(id);
 
       const subModelInCatalog =
-        isCustomGenericProvider || provAllModels.includes(subModel) || provAllModels.includes(model);
+      isCustomGenericProvider || hasModel(subModel) || hasModel(model);
 
       if (subModelInCatalog) {
         const normalizedModel = providerId === rawPrefix ? model : `${providerId}/${subModel}`;
@@ -165,13 +167,16 @@ export function resolveCandidates(
   }
   }
 
-  for (const [pId, prov] of Object.entries(PROVIDER_REGISTRY)) {
+  // Reuse a Set of provider ids that serve built-in catalogs so the per-provider
+  // lookup is O(1) instead of rebuilding arrays and scanning with `includes`.
+  for (const pId of Object.keys(PROVIDER_REGISTRY)) {
   if (!isCandidateAllowed(pId, model, adminCfg)) continue;
   if (principal && !isModelAllowed(principal, model, pId)) continue;
 
-  const baseModels = prov.models?.length > 0 ? prov.models : getStaticCatalog(pId);
-  const customModels = adminCfg?.customModels?.[pId] || [];
-  if (baseModels.includes(model) || customModels.includes(model)) {
+  const registrySet = getProviderModelSet(pId);
+  const customModels = adminCfg?.customModels?.[pId];
+  const inCustom = customModels ? customModels.includes(model) : false;
+  if (registrySet.has(model) || inCustom) {
   const enriched = enrichModelMetadata(pId, model);
   matches.push({ provider: pId, model, cost: enriched.pricing?.input_per_million ?? 0 });
   if (namespaced) break;
@@ -216,7 +221,9 @@ function sanitiseError(raw: string, provider: string, status: number): string {
   if (status === 429) return `Provider ${provider} rate-limited (429)`;
   if (status === 401 || status === 403) return `Provider ${provider} auth error (${status})`;
   if (status >= 500) return `Provider ${provider} server error (${status})`;
-  const safe = raw.replace(/[A-Za-z0-9_-]{20,}/g, "***").slice(0, 120);
+  // Slice first so the redaction regex only scans the (short) retained prefix
+  // instead of an arbitrarily large upstream error body.
+  const safe = raw.slice(0, 400).replace(/[A-Za-z0-9_-]{20,}/g, "***").slice(0, 120);
   return `Provider ${provider} error (${status}): ${safe}`;
 }
 
@@ -232,9 +239,10 @@ export async function dispatchWithCascade(
   request: ChatCompletionRequest,
   env: EnvBindings,
   ctx?: ExecutionContext,
-  principal?: AuthPrincipal
+  principal?: AuthPrincipal,
+  preloadedConfig?: AdminConfig
 ): Promise<Response> {
-  const adminCfg = await getAdminConfig(env);
+  const adminCfg = preloadedConfig ?? (await getAdminConfig(env));
 
   if (adminCfg.customProviders) {
     for (const cp of Object.values(adminCfg.customProviders)) {

@@ -7,13 +7,11 @@ export function injectToolCallingPrompt(request: ChatCompletionRequest): ChatCom
   if (!request.tools || request.tools.length === 0) return request;
 
   const toolsSchema = JSON.stringify(
-    request.tools.map((t) => ({
-      name: t.function.name,
-      description: t.function.description || "",
-      parameters: t.function.parameters || {},
-    })),
-    null,
-    2
+  request.tools.map((t) => ({
+  name: t.function.name,
+  description: t.function.description || "",
+  parameters: t.function.parameters || {},
+  }))
   );
 
   const toolChoice = request.tool_choice;

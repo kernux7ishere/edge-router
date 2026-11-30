@@ -33,9 +33,10 @@ export function extractBearer(c: AnyCtx): string {
 
 export async function resolvePrincipal(
   c: AnyCtx,
-  token: string
+  token: string,
+  preloadedConfig?: import("./store").AdminConfig
 ): Promise<AuthPrincipal | null> {
-  const cfg = await getAdminConfig(c.env);
+  const cfg = preloadedConfig ?? (await getAdminConfig(c.env));
   const master = (cfg.authToken && cfg.authToken.trim()) || c.env.AUTH_TOKEN;
   if (!master) return null;
 

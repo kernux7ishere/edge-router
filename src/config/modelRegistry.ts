@@ -793,6 +793,28 @@ export function getStaticCatalog(providerId: string): string[] {
   return STATIC_PROVIDER_CATALOGS[norm] || STATIC_PROVIDER_CATALOGS[providerId] || [];
 }
 
+/**
+ * Set of every model id a provider can serve (registry models + static catalog).
+ * Memoized per provider so hot-path membership checks in `resolveCandidates`
+ * avoid rebuilding arrays and doing O(n) `Array.includes` scans.
+ *
+ * The built-in registry is immutable at runtime (custom providers are stored
+ * separately in the admin config), so this cache never needs invalidation.
+ */
+const providerModelSetCache = new Map<string, Set<string>>();
+
+export function getProviderModelSet(providerId: string): Set<string> {
+  const norm = normalizeProviderId(providerId);
+  const cached = providerModelSetCache.get(norm);
+  if (cached) return cached;
+
+  const prov = PROVIDER_REGISTRY[norm] || PROVIDER_REGISTRY[providerId];
+  const models = prov?.models?.length ? prov.models : getStaticCatalog(norm);
+  const set = new Set<string>(models);
+  providerModelSetCache.set(norm, set);
+  return set;
+}
+
 export function enrichModelMetadata(
   providerId: string,
   modelId: string,
@@ -800,7 +822,9 @@ export function enrichModelMetadata(
   verifiedAt?: string
 ): ModelEntry {
   const provCfg = PROVIDER_REGISTRY[normalizeProviderId(providerId)];
-  const cleanId = modelId.replace(new RegExp(`^${providerId}/`), "");
+  // Avoid `new RegExp` per call (compiled hundreds of times per catalog build).
+  const prefix = `${providerId}/`;
+  const cleanId = modelId.startsWith(prefix) ? modelId.slice(prefix.length) : modelId;
   const meta = MODEL_METADATA[cleanId] || MODEL_METADATA[modelId] || {};
 
   const pricing: ModelPricing = meta.pricing || {
@@ -827,9 +851,18 @@ export function enrichModelMetadata(
   };
 }
 
-export function listAllAvailableModels(adminCfg?: AdminConfig): ModelEntry[] {
+function buildAvailableModels(adminCfg?: AdminConfig): ModelEntry[] {
   const entries: ModelEntry[] = [];
   const seen = new Set<string>();
+
+  // Precompute removed-model Sets so per-model checks are O(1) instead of
+  // O(n) `Array.includes` scans over each provider's removed list.
+  const removedSets = new Map<string, Set<string>>();
+  if (adminCfg?.removedModels) {
+    for (const [pId, list] of Object.entries(adminCfg.removedModels)) {
+      if (list) removedSets.set(pId, new Set(list));
+    }
+  }
 
   const isProviderEnabled = (pId: string): boolean => {
     if (!adminCfg?.providerStates) return true;
@@ -841,7 +874,7 @@ export function listAllAvailableModels(adminCfg?: AdminConfig): ModelEntry[] {
     const key = `${pId}/${mId}`;
     if (adminCfg.modelStates?.[key]?.enabled === false) return false;
     if (adminCfg.modelStates?.[mId]?.enabled === false) return false;
-    if (adminCfg.removedModels?.[pId]?.includes(mId)) return false;
+    if (removedSets.get(pId)?.has(mId)) return false;
     return true;
   };
 
@@ -898,3 +931,35 @@ export function listAllAvailableModels(adminCfg?: AdminConfig): ModelEntry[] {
 
   return entries;
 }
+
+/**
+ * Memoized wrapper around `buildAvailableModels`. The list only depends on a
+ * small subset of AdminConfig fields, so we key on a lightweight signature to
+ * avoid rebuilding the whole 90+ provider catalog on every call.
+ */
+let availableModelsCache: { key: string; models: ModelEntry[] } | null = null;
+
+export function listAllAvailableModels(adminCfg?: AdminConfig): ModelEntry[] {
+  if (!adminCfg) {
+  if (!availableModelsCache || availableModelsCache.key !== "") {
+  availableModelsCache = { key: "", models: buildAvailableModels(undefined) };
+  }
+  return availableModelsCache.models;
+  }
+
+  const key = [
+  JSON.stringify(adminCfg.providerStates ?? {}),
+  JSON.stringify(adminCfg.customModels ?? {}),
+  JSON.stringify(adminCfg.modelStates ?? {}),
+  JSON.stringify(adminCfg.removedModels ?? {}),
+  JSON.stringify(adminCfg.customProviders ?? {}),
+  ].join("|");
+
+  if (availableModelsCache && availableModelsCache.key === key) {
+  return availableModelsCache.models;
+  }
+  const models = buildAvailableModels(adminCfg);
+  availableModelsCache = { key, models };
+  return models;
+}
+
