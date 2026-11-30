@@ -93,6 +93,7 @@ export interface ProviderItem {
   name: string;
   isBuiltIn: boolean;
   enabled: boolean;
+  keyStrategy?: "priority" | "round-robin" | "random" | "least-used";
   baseUrl: string;
   defaultBaseUrl: string;
   hasCustomEndpoint: boolean;

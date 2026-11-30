@@ -145,6 +145,22 @@ export interface GatewaySettings {
   proxyRelayUrl?: string;
 }
 
+/**
+ * How multiple API keys for one provider are chosen per request.
+ *  - priority:    exhaust the highest-priority tier first (round-robin inside).
+ *  - round-robin: rotate across all enabled keys evenly.
+ *  - random:      pick a random enabled key.
+ *  - least-used:  pick the key used least often by this isolate.
+ */
+export type KeyStrategy = "priority" | "round-robin" | "random" | "least-used";
+
+export interface ProviderSettings {
+  /** Key rotation strategy. Defaults to "priority". */
+  keyStrategy?: KeyStrategy;
+  /** Sticky-session window (minutes) for least-used/round-robin balancing. */
+  stickySessionMinutes?: number;
+}
+
 export interface AdminConfig {
   version: number;
   /** Monotonic counter incremented on every save — used for optimistic-concurrency retry. */
@@ -152,6 +168,8 @@ export interface AdminConfig {
   /** IDs of built-in default combos deliberately deleted by the admin — prevents resurrection on merge. */
   _deletedDefaultCombos: string[];
   providerStates: Record<string, { enabled: boolean }>;
+  /** Per-provider runtime settings (e.g. key rotation strategy). */
+  providerSettings?: Record<string, ProviderSettings>;
   customProviders: Record<string, CustomProvider>;
   modelStates: Record<string, { enabled: boolean }>;
   customModels: Record<string, string[]>;
@@ -353,6 +371,7 @@ const DEFAULT_ADMIN_CONFIG: AdminConfig = {
   _seq: 0,
   _deletedDefaultCombos: [],
   providerStates: {},
+  providerSettings: {},
   customProviders: {},
   modelStates: {},
   customModels: {},
@@ -400,6 +419,10 @@ export function onCredentialsChanged(listener: (providerId: string) => void): vo
 }
 
 export function notifyCredentialsChanged(providerId: string): void {
+  // Drop this isolate's raw stored-credential cache so reads are fresh.
+  for (const cache of knownStoredCredCaches) {
+  cache.delete(normalizeProviderId(providerId));
+  }
   for (const listener of credentialChangeListeners) {
   try {
   listener(providerId);
@@ -427,6 +450,7 @@ function cloneConfigShallow(cfg: AdminConfig): AdminConfig {
     ...cfg,
     _deletedDefaultCombos: [...(cfg._deletedDefaultCombos ?? [])],
     providerStates: { ...(cfg.providerStates ?? {}) },
+    providerSettings: { ...(cfg.providerSettings ?? {}) },
     customProviders: deep(cfg.customProviders ?? {}),
     modelStates: { ...(cfg.modelStates ?? {}) },
     customModels: { ...(cfg.customModels ?? {}) },
@@ -681,6 +705,7 @@ export async function getAdminConfig(env: EnvBindings): Promise<AdminConfig> {
         searchConfig: { ...DEFAULT_ADMIN_CONFIG.searchConfig, ...(p.searchConfig ?? {}) },
         virtualKeys: { ...(p.virtualKeys ?? {}) },
         providerStates: { ...(p.providerStates ?? {}) },
+        providerSettings: { ...(p.providerSettings ?? {}) },
         customProviders: { ...(p.customProviders ?? {}) },
         modelStates: { ...(p.modelStates ?? {}) },
         customModels: { ...(p.customModels ?? {}) },
@@ -820,27 +845,54 @@ function normalizeCredentialEntry(item: Partial<ProviderCredential>, fallbackInd
   };
 }
 
+// Short TTL cache for raw stored credentials. `/config` reads credentials for
+// every provider; without this each provider costs up to two KV round-trips.
+// Scoped per env (WeakMap) and invalidated whenever credentials are written.
+const STORED_CRED_TTL_MS = 2_000;
+const storedCredCaches = new WeakMap<object, Map<string, { data: ProviderCredential[]; ts: number }>>();
+const knownStoredCredCaches = new Set<Map<string, { data: ProviderCredential[]; ts: number }>>();
+
+function storedCredCache(env: EnvBindings): Map<string, { data: ProviderCredential[]; ts: number }> {
+  let m = storedCredCaches.get(env as unknown as object);
+  if (!m) {
+  m = new Map();
+  storedCredCaches.set(env as unknown as object, m);
+  knownStoredCredCaches.add(m);
+  }
+  return m;
+}
+
 export async function getStoredProviderCredentials(env: EnvBindings, providerId: string): Promise<ProviderCredential[]> {
   providerId = normalizeProviderId(providerId);
   const kv = env.OMNI_KEYS;
   if (!kv) return (inMemoryCredentials[providerId] || []).map((c) => ({ ...c }));
+
+  const cache = storedCredCache(env);
+  const hit = cache.get(providerId);
+  if (hit && Date.now() - hit.ts < STORED_CRED_TTL_MS) return hit.data;
+
   const raw = await kv.get("credentials_" + providerId);
+  let result: ProviderCredential[] = [];
   if (raw) {
-    try {
-      const parsed = JSON.parse(raw) as ProviderCredential[];
-      if (Array.isArray(parsed)) {
-        return parsed
-          .map((item, idx) => normalizeCredentialEntry(item, idx))
-          .filter((item): item is ProviderCredential => Boolean(item));
-      }
-    } catch {}
+  try {
+  const parsed = JSON.parse(raw) as ProviderCredential[];
+  if (Array.isArray(parsed)) {
+  result = parsed
+  .map((item, idx) => normalizeCredentialEntry(item, idx))
+  .filter((item): item is ProviderCredential => Boolean(item));
+  cache.set(providerId, { data: result, ts: Date.now() });
+  return result;
+  }
+  } catch {}
   }
   const legacy = await kv.get(KV_CUSTOM_KEYS_PREFIX + providerId);
-  return (legacy || "")
-    .split(",")
-    .map((apiKey) => apiKey.trim())
-    .filter(Boolean)
-    .map((apiKey, idx) => ({ apiKey, priority: idx + 1, enabled: true }));
+  result = (legacy || "")
+  .split(",")
+  .map((apiKey) => apiKey.trim())
+  .filter(Boolean)
+  .map((apiKey, idx) => ({ apiKey, priority: idx + 1, enabled: true }));
+  cache.set(providerId, { data: result, ts: Date.now() });
+  return result;
 }
 
 function normalizeCredentialPriorities(

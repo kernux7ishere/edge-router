@@ -70,23 +70,25 @@ export default function ProvidersPage({
   }, []);
 
   const handleToggleProvider = async (provider: ProviderItem, enabled: boolean) => {
-    try {
-      await apiFetch(`/api/admin/providers/${encodeURIComponent(provider.id)}/toggle`, {
-        method: "POST",
-        body: JSON.stringify({ enabled }),
-      });
-      setConfig((prev) =>
-        prev
-          ? {
-              ...prev,
-              providers: prev.providers.map((p) => (p.id === provider.id ? { ...p, enabled } : p)),
-            }
-          : prev
-      );
-    } catch (err: any) {
-      notify("error", err.message || "Failed to toggle provider");
-    }
+  // Optimistic: flip the UI immediately, revert only if the request fails.
+  const patch = (next: boolean) =>
+  setConfig((prev) =>
+  prev
+  ? { ...prev, providers: prev.providers.map((p) => (p.id === provider.id ? { ...p, enabled: next } : p)) }
+  : prev
+  );
+  patch(enabled);
+  try {
+  await apiFetch(`/api/admin/providers/${encodeURIComponent(provider.id)}/toggle`, {
+  method: "POST",
+  body: JSON.stringify({ enabled }),
+  });
+  } catch (err: any) {
+  patch(!enabled);
+  notify("error", err.message || "Failed to toggle provider");
+  }
   };
+
 
   const getEffectiveKeys = (p: ProviderItem) =>
     p.id === "antigravity" ? Math.max(p.keyCount, agyStatus?.accountCount || 0) : p.keyCount;

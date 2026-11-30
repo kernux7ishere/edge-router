@@ -328,7 +328,14 @@ export async function dispatchWithCascade(
 
     const triedKeys = new Set<string>();
     for (let attempt = 0; attempt < maxRetries; attempt++) {
-      const credential = await selectCredentialForAttempt(env, candidate.provider, candidate.model, triedKeys);
+      const keyStrategy = adminCfg.providerSettings?.[candidate.provider]?.keyStrategy ?? "priority";
+  const credential = await selectCredentialForAttempt(
+  env,
+  candidate.provider,
+  candidate.model,
+  triedKeys,
+  keyStrategy,
+  );
       if (!credential) {
         if (attempt === 0) {
           attempts.push({

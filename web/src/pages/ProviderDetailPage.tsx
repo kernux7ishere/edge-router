@@ -39,6 +39,8 @@ export default function ProviderDetailPage({
   const [proxyPools, setProxyPools] = useState<ProxyPool[]>([]);
   const [proxyAssignment, setProxyAssignment] = useState<{ poolId: string; strategy: "none" | "round-robin" | "random" } | null>(null);
   const [savingProxyAssignment, setSavingProxyAssignment] = useState(false);
+  const [keyStrategy, setKeyStrategy] = useState<"priority" | "round-robin" | "random" | "least-used">("priority");
+  const [savingKeyStrategy, setSavingKeyStrategy] = useState(false);
   const [agyStatus, setAgyStatus] = useState<AntigravityStatusResponse | null>(null);
   const [loading, setLoading] = useState(true);
 
@@ -95,6 +97,8 @@ export default function ProviderDetailPage({
       setConfig(cfgRes);
   setProxyPools(cfgRes.proxyPools || []);
   setProxyAssignment(cfgRes.proxyAssignments?.[providerId] || null);
+  const provForKey = cfgRes.providers.find((p) => p.id === providerId);
+  setKeyStrategy((provForKey?.keyStrategy as any) || "priority");
       if (agyRes) setAgyStatus(agyRes);
       onConfigLoaded?.(cfgRes);
       const found = cfgRes.providers.find((p) => p.id === providerId);
@@ -151,42 +155,63 @@ export default function ProviderDetailPage({
   }, [agyStatus]);
 
   const handleToggleProvider = async (enabled: boolean) => {
-    if (!provider) return;
-    try {
-      await apiFetch(`/api/admin/providers/${encodeURIComponent(provider.id)}/toggle`, {
-        method: "POST",
-        body: JSON.stringify({ enabled }),
-      });
-      setConfig((prev) =>
-        prev
-          ? {
-              ...prev,
-              providers: prev.providers.map((p) =>
-                p.id === provider.id ? { ...p, enabled } : p
-              ),
-            }
-          : prev
-      );
-    } catch (err: any) {
-      notify("error", err.message || "Failed to toggle provider");
-    }
+  if (!provider) return;
+  // Optimistic: flip the UI immediately, revert only if the request fails.
+  const patch = (next: boolean) =>
+  setConfig((prev) =>
+  prev
+  ? { ...prev, providers: prev.providers.map((p) => (p.id === provider.id ? { ...p, enabled: next } : p)) }
+  : prev
+  );
+  patch(enabled);
+  try {
+  await apiFetch(`/api/admin/providers/${encodeURIComponent(provider.id)}/toggle`, {
+  method: "POST",
+  body: JSON.stringify({ enabled }),
+  });
+  } catch (err: any) {
+  patch(!enabled);
+  notify("error", err.message || "Failed to toggle provider");
+  }
   };
 
+
   const handleToggleCredential = async (
-    target: { id: string; index: number },
-    enabled: boolean
+  target: { id: string; index: number },
+  enabled: boolean
   ) => {
-    if (!provider) return;
-    try {
-      await apiFetch(`/api/admin/providers/${encodeURIComponent(provider.id)}/keys`, {
-        method: "PATCH",
-        body: JSON.stringify({ id: target.id, index: target.index, enabled }),
-      });
-      await loadAll();
-    } catch (err: any) {
-      notify("error", err.message || "Failed to update connection");
-    }
+  if (!provider) return;
+  // Optimistic: update the local config immediately instead of refetching.
+  const patch = (next: boolean) =>
+  setConfig((prev) =>
+  prev
+  ? {
+  ...prev,
+  providers: prev.providers.map((p) =>
+  p.id !== provider.id
+  ? p
+  : {
+  ...p,
+  credentials: (p.credentials || []).map((c: any) =>
+  c.id === target.id || c.index === target.index ? { ...c, enabled: next } : c
+  ),
+  }
+  ),
+  }
+  : prev
+  );
+  patch(enabled);
+  try {
+  await apiFetch(`/api/admin/providers/${encodeURIComponent(provider.id)}/keys`, {
+  method: "PATCH",
+  body: JSON.stringify({ id: target.id, index: target.index, enabled }),
+  });
+  } catch (err: any) {
+  patch(!enabled);
+  notify("error", err.message || "Failed to update connection");
+  }
   };
+
 
   const handleSwapPriority = async (
     items: Array<{ id: string; index: number; priority?: number }>,
@@ -956,6 +981,46 @@ export default function ProviderDetailPage({
                 {t("providers.deleteProvider")}
               </Button>
             )}
+          </div>
+
+          <div className="pt-4 border-t border-border-subtle flex flex-col gap-3">
+            <h4 className="text-sm font-semibold text-text-main">{t("providers.keyStrategy.title")}</h4>
+            <div className="grid gap-3 md:grid-cols-[1fr_auto] md:items-end">
+              <label className="flex flex-col gap-1.5 text-sm font-medium text-text-main">
+                {t("providers.keyStrategy.label")}
+                <select
+                  value={keyStrategy}
+                  onChange={(event) => setKeyStrategy(event.target.value as typeof keyStrategy)}
+                  className="w-full py-2.5 px-3 text-sm bg-surface-2 border border-transparent rounded-[10px] text-text-main focus:outline-none focus:ring-2 focus:ring-brand-500/30"
+                >
+                  <option value="priority">{t("providers.keyStrategy.priority")}</option>
+                  <option value="round-robin">{t("providers.keyStrategy.roundRobin")}</option>
+                  <option value="random">{t("providers.keyStrategy.random")}</option>
+                  <option value="least-used">{t("providers.keyStrategy.leastUsed")}</option>
+                </select>
+              </label>
+              <Button
+                size="sm"
+                loading={savingKeyStrategy}
+                onClick={async () => {
+                  setSavingKeyStrategy(true);
+                  try {
+                    await apiFetch(`/api/admin/providers/${encodeURIComponent(provider.id)}/key-strategy`, {
+                      method: "POST",
+                      body: JSON.stringify({ strategy: keyStrategy }),
+                    });
+                    notify("success", t("providers.keyStrategy.saved"));
+                  } catch (err: any) {
+                    notify("error", err.message || "Failed to save key strategy");
+                  } finally {
+                    setSavingKeyStrategy(false);
+                  }
+                }}
+              >
+                {t("common.save")}
+              </Button>
+            </div>
+            <p className="text-xs text-text-muted">{t("providers.keyStrategy.hint")}</p>
           </div>
 
           <div className="pt-4 border-t border-border-subtle flex flex-col gap-3">

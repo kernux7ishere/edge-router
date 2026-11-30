@@ -89,6 +89,7 @@ adminRouter.get("/config", async (c) => {
       name: staticCfg.name,
       isBuiltIn: true,
       enabled: state,
+      keyStrategy: cfg.providerSettings?.[id]?.keyStrategy ?? "priority",
       baseUrl: effectiveBaseUrl,
       defaultBaseUrl: staticCfg.baseUrl || "",
       hasCustomEndpoint: Boolean(customBaseUrl),
@@ -151,6 +152,7 @@ adminRouter.get("/config", async (c) => {
       name: cp.name,
       isBuiltIn: false,
       enabled: cfg.providerStates[id]?.enabled ?? true,
+      keyStrategy: cfg.providerSettings?.[id]?.keyStrategy ?? "priority",
       baseUrl: customBaseUrl || cp.baseUrl,
       defaultBaseUrl: cp.baseUrl,
       hasCustomEndpoint: Boolean(customBaseUrl),
@@ -222,6 +224,25 @@ adminRouter.post("/providers/:id/toggle", async (c) => {
     cfg.providerStates[id] = { enabled: enabled ?? !current };
   });
   return c.json({ ok: true, id, providerStates: cfg.providerStates });
+});
+
+const KEY_STRATEGIES = new Set(["priority", "round-robin", "random", "least-used"]);
+
+adminRouter.post("/providers/:id/key-strategy", async (c) => {
+  const id = normalizeProviderId(c.req.param("id"));
+  const body = (await c.req.json().catch(() => ({}))) as { strategy?: string };
+  const strategy = String(body.strategy || "").trim();
+  if (!KEY_STRATEGIES.has(strategy)) {
+  return c.json({ error: { message: "Invalid key strategy", type: "validation" } }, 400);
+  }
+  const cfg = await mutateAdminConfig(c.env, (cfg) => {
+  if (!cfg.providerSettings) cfg.providerSettings = {};
+  cfg.providerSettings[id] = {
+  ...(cfg.providerSettings[id] || {}),
+  keyStrategy: strategy as "priority" | "round-robin" | "random" | "least-used",
+  };
+  });
+  return c.json({ ok: true, id, keyStrategy: cfg.providerSettings?.[id]?.keyStrategy ?? "priority" });
 });
 
 adminRouter.post("/providers/:id/endpoint", async (c) => {

@@ -1,6 +1,6 @@
 import type { EnvBindings } from "@/types/provider";
 import { getStoredProviderCredentials, onCredentialsChanged } from "@/admin/store";
-import type { ProviderCredential } from "@/admin/store";
+import type { ProviderCredential, KeyStrategy } from "@/admin/store";
 import { normalizeProviderId } from "@/config/providerAliases";
 
 const keyRotationIndex: Record<string, number> = {};
@@ -70,6 +70,7 @@ export function invalidateCredentialCache(providerId?: string): void {
   return;
   }
   for (const m of knownCredCaches) m.clear();
+  keyUsageCounts.clear();
 }
 
 // Drop cached credentials the moment keys are written in this isolate.
@@ -126,23 +127,74 @@ async function isKeyCooledDown(env: EnvBindings, apiKey: string): Promise<boolea
   return false;
 }
 
-export async function selectActiveCredential(env: EnvBindings, providerId: string): Promise<ProviderCredential> {
+// Usage counts per apiKey for the "least-used" strategy (per isolate).
+const keyUsageCounts = new Map<string, number>();
+function noteKeyUsage(apiKey: string): void {
+  keyUsageCounts.set(apiKey, (keyUsageCounts.get(apiKey) ?? 0) + 1);
+}
+
+/**
+ * Orders a flat list of candidate credentials according to the provider's key
+ * strategy. "priority" keeps tier order and rotates inside each tier (legacy
+ * behaviour); the others balance across every enabled key.
+ */
+function orderEntriesForStrategy(
+  entries: ProviderCredential[],
+  providerId: string,
+  strategy: KeyStrategy,
+  model: string
+): ProviderCredential[] {
+  if (strategy === "priority") {
+  // Tier-major order: sort by priority, round-robin within each tier.
+  const tiers = Array.from(new Set(entries.map((e) => e.priority ?? 1))).sort((a, b) => a - b);
+  const out: ProviderCredential[] = [];
+  for (const tier of tiers) {
+  const tierEntries = entries.filter((e) => (e.priority ?? 1) === tier);
+  const rotKey = `${providerId}:p${tier}:${model}`;
+  const start = keyRotationIndex[rotKey] || 0;
+  for (let i = 0; i < tierEntries.length; i++) out.push(tierEntries[(start + i) % tierEntries.length]);
+  keyRotationIndex[rotKey] = (start + 1) % Math.max(1, tierEntries.length);
+  }
+  return out;
+  }
+
+  if (strategy === "random") {
+  const shuffled = [...entries];
+  for (let i = shuffled.length - 1; i > 0; i--) {
+  const j = Math.floor(Math.random() * (i + 1));
+  [shuffled[i], shuffled[j]] = [shuffled[j], shuffled[i]];
+  }
+  return shuffled;
+  }
+
+  if (strategy === "least-used") {
+  return [...entries].sort((a, b) => (keyUsageCounts.get(a.apiKey) ?? 0) - (keyUsageCounts.get(b.apiKey) ?? 0));
+  }
+
+  // round-robin across all enabled keys (ignores priority tiers)
+  const rotKey = `${providerId}:rr:${model}`;
+  const start = keyRotationIndex[rotKey] || 0;
+  const rotated: ProviderCredential[] = [];
+  for (let i = 0; i < entries.length; i++) rotated.push(entries[(start + i) % entries.length]);
+  keyRotationIndex[rotKey] = (start + 1) % Math.max(1, entries.length);
+  return rotated;
+}
+
+export async function selectActiveCredential(
+  env: EnvBindings,
+  providerId: string,
+  strategy: KeyStrategy = "priority"
+): Promise<ProviderCredential> {
   providerId = normalizeProviderId(providerId);
   const entries = await getProviderCredentials(env, providerId);
   if (entries.length === 0) return { apiKey: "" };
 
-  const tiers = Array.from(new Set(entries.map((e) => e.priority ?? 1))).sort((a, b) => a - b);
-  for (const tier of tiers) {
-    const tierEntries = entries.filter((e) => (e.priority ?? 1) === tier);
-    const rotKey = `${providerId}:p${tier}`;
-    const start = keyRotationIndex[rotKey] || 0;
-    for (let i = 0; i < tierEntries.length; i++) {
-      const idx = (start + i) % tierEntries.length;
-      if (!(await isKeyCooledDown(env, tierEntries[idx].apiKey))) {
-        keyRotationIndex[rotKey] = (idx + 1) % tierEntries.length;
-        return tierEntries[idx];
-      }
-    }
+  const ordered = orderEntriesForStrategy(entries, providerId, strategy, "");
+  for (const entry of ordered) {
+  if (!(await isKeyCooledDown(env, entry.apiKey))) {
+  noteKeyUsage(entry.apiKey);
+  return entry;
+  }
   }
   console.warn("[EdgeRouter KeyPool] All keys for provider " + providerId + " are in cooldown. Falling back to first.");
   return entries[0];
@@ -227,26 +279,20 @@ export async function selectCredentialForAttempt(
   env: EnvBindings,
   providerId: string,
   model: string,
-  tried: Set<string>
+  tried: Set<string>,
+  strategy: KeyStrategy = "priority"
 ): Promise<ProviderCredential | null> {
   providerId = normalizeProviderId(providerId);
   const entries = await getProviderCredentials(env, providerId);
   if (entries.length === 0) return tried.has("") ? null : { apiKey: "" };
 
-  const tiers = Array.from(new Set(entries.map((e) => e.priority ?? 1))).sort((a, b) => a - b);
-  for (const tier of tiers) {
-    const tierEntries = entries.filter((e) => (e.priority ?? 1) === tier);
-    const rotKey = `${providerId}:p${tier}`;
-    const start = keyRotationIndex[rotKey] || 0;
-    for (let i = 0; i < tierEntries.length; i++) {
-      const idx = (start + i) % tierEntries.length;
-      const entry = tierEntries[idx];
-      if (tried.has(entry.apiKey)) continue;
-      if (await isKeyCooledDown(env, entry.apiKey)) continue;
-      if (await isKeyModelBlocked(env, entry.apiKey, model)) continue;
-      keyRotationIndex[rotKey] = (idx + 1) % tierEntries.length;
-      return entry;
-    }
+  const ordered = orderEntriesForStrategy(entries, providerId, strategy, model);
+  for (const entry of ordered) {
+  if (tried.has(entry.apiKey)) continue;
+  if (await isKeyCooledDown(env, entry.apiKey)) continue;
+  if (await isKeyModelBlocked(env, entry.apiKey, model)) continue;
+  noteKeyUsage(entry.apiKey);
+  return entry;
   }
   return null;
 }
@@ -258,4 +304,5 @@ export function __resetKeyPoolStateForTests(): void {
   keyModelBlocks.clear();
   keyDigestCache.clear();
   for (const m of knownCredCaches) m.clear();
+  keyUsageCounts.clear();
 }
