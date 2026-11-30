@@ -1,6 +1,7 @@
 import { enrichModelMetadata, getStaticCatalog } from "@/config/modelRegistry";
 import { executeProviderRequest } from "@/adapters/dispatch";
 import { markKeyModelUnavailable, markKeyRateLimited, selectCredentialForAttempt } from "./keyPool";
+import { resolveRequestProxy } from "./proxyResolver";
 import { classifyUpstreamFailure } from "./errorScope";
 import { getAdminConfig } from "@/admin/store";
 import { getProviderConfig, registerCustomProvider, PROVIDER_REGISTRY } from "@/config/providers";
@@ -335,7 +336,11 @@ export async function dispatchWithCascade(
           adminCfg.providerBaseUrls?.[candidate.provider] ||
           adminCfg.customProviders?.[candidate.provider]?.baseUrl ||
           (candidate.provider === "azure" ? env.AZURE_OPENAI_ENDPOINT : undefined);
-        const proxyUrl = adminCfg.providerProxyUrls?.[candidate.provider];
+        const { relayUrl: proxyUrl, upstreamProxyUrl } = resolveRequestProxy(
+          adminCfg,
+          candidate.provider,
+          credential,
+        );
 
         let response: Response;
         try {
@@ -350,6 +355,7 @@ export async function dispatchWithCascade(
               customBaseUrl,
               customProtocol,
               proxyUrl,
+              upstreamProxyUrl,
               signal,
             });
           }, candidateTimeout);

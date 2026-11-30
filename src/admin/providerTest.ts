@@ -1,4 +1,5 @@
 import { getAdminConfig } from "./store";
+import { resolveRequestProxy } from "@/routing/proxyResolver";
 import { executeProviderRequest } from "@/adapters/dispatch";
 import { normalizeProviderId } from "@/config/providerAliases";
 import type { ChatCompletionRequest } from "@/types/openai";
@@ -51,11 +52,14 @@ export async function executeDirectProviderTest(
   model: string,
   timeoutMs = 30000,
   overrideBaseUrl?: string,
-  proxyUrl?: string
+  proxyUrl?: string,
+  upstreamProxyUrl?: string
 ): Promise<DirectTestResult> {
   providerId = normalizeProviderId(providerId);
   const adminCfg = await getAdminConfig(env).catch(() => null);
-  const effectiveProxy = proxyUrl?.trim() || adminCfg?.providerProxyUrls?.[providerId] || "";
+  const fromPool = resolveRequestProxy(adminCfg || {}, providerId);
+  const effectiveProxy = proxyUrl?.trim() || fromPool.relayUrl || adminCfg?.providerProxyUrls?.[providerId] || "";
+  const effectiveUpstreamProxy = proxyUrl?.trim() ? upstreamProxyUrl : fromPool.upstreamProxyUrl;
 
   const isReasoningOrNewOpenAI =
     model.includes("o1") ||

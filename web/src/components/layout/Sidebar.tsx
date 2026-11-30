@@ -1,7 +1,7 @@
 import { cn } from "@web/components/ui/cn";
 import { useI18n, type TranslationKey } from "@web/i18n";
 
-export type PageId = "endpoint" | "providers" | "combos" | "usage" | "quota" | "cli-tools" | "settings";
+export type PageId = "endpoint" | "providers" | "proxy-pools" | "combos" | "usage" | "quota" | "cli-tools" | "settings";
 
 interface NavItem {
   id: PageId;
@@ -12,6 +12,7 @@ interface NavItem {
 const CORE_ITEMS: NavItem[] = [
   { id: "endpoint", labelKey: "nav.endpoint", icon: "api" },
   { id: "providers", labelKey: "nav.providers", icon: "dns" },
+  { id: "proxy-pools", labelKey: "nav.proxyPools", icon: "router" },
   { id: "combos", labelKey: "nav.combos", icon: "layers" },
   { id: "usage", labelKey: "nav.usage", icon: "bar_chart" },
   { id: "quota", labelKey: "nav.quota", icon: "data_usage" },

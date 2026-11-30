@@ -30,6 +30,7 @@ const REQUEST_HEADER_BLOCKLIST = new Set([
   "content-length",
   "accept-encoding",
   "x-relay-token",
+  "x-relay-proxy",
   "cookie",
   // Client IP / geo hints must not follow the request: the upstream should see
   // the relay's region, not the caller's.

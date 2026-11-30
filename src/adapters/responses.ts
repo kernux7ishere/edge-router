@@ -358,6 +358,7 @@ export async function executeResponsesUpstream(opts: {
   includeMaxOutputTokens?: boolean;
   signal?: AbortSignal;
   proxyUrl?: string;
+  upstreamProxyUrl?: string;
 }): Promise<Response> {
   const body = formatOpenAIToResponsesRequest(opts.request, opts.modelName, {
     defaultInstructions: opts.defaultInstructions ?? CODEX_DEFAULT_INSTRUCTIONS,
@@ -374,7 +375,7 @@ export async function executeResponsesUpstream(opts: {
     },
     body: JSON.stringify(body),
     signal: opts.signal,
-  }, opts.proxyUrl);
+  }, opts.proxyUrl, opts.upstreamProxyUrl);
 
   if (!upstreamRes.ok) {
     const errText = await upstreamRes.text().catch(() => "");

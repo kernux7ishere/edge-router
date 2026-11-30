@@ -20,8 +20,9 @@ import UsagePage from "@web/pages/UsagePage";
 import QuotaPage from "@web/pages/QuotaPage";
 import CliToolsPage from "@web/pages/CliToolsPage";
 import SettingsPage from "@web/pages/SettingsPage";
+import ProxyPoolsPage from "@web/pages/ProxyPoolsPage";
 
-const VALID_PAGES: PageId[] = ["endpoint", "providers", "combos", "usage", "quota", "cli-tools", "settings"];
+const VALID_PAGES: PageId[] = ["endpoint", "providers", "proxy-pools", "combos", "usage", "quota", "cli-tools", "settings"];
 
 function routeFromPath(pathname: string): { page: PageId; providerId: string | null } {
   const clean = pathname.replace(/^\/+|\/+$/g, "");
@@ -160,7 +161,8 @@ function AppShell() {
             }}
           />
         ))}
-      {activePage === "combos" && <CombosPage />}
+      {activePage === "proxy-pools" && <ProxyPoolsPage />}
+  {activePage === "combos" && <CombosPage />}
       {activePage === "usage" && <UsagePage />}
       {activePage === "quota" && <QuotaPage />}
       {activePage === "cli-tools" && <CliToolsPage />}

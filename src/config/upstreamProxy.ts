@@ -60,13 +60,92 @@ export function isValidProxyUrl(proxyUrl?: string | null): boolean {
   }
 }
 
-/** `fetch` variant that transparently routes through the configured relay. */
+const BASE64_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+/** base64url-encodes the upstream proxy URL so it is header-safe. */
+export function encodeRelayProxy(proxyUrl: string): string {
+  const bytes = new TextEncoder().encode(proxyUrl);
+  let out = "";
+  for (let i = 0; i < bytes.length; i += 3) {
+    const b0 = bytes[i];
+    const b1 = bytes[i + 1];
+    const b2 = bytes[i + 2];
+    out += BASE64_ALPHABET[b0 >> 2];
+    out += BASE64_ALPHABET[((b0 & 3) << 4) | ((b1 ?? 0) >> 4)];
+    out += b1 === undefined ? "" : BASE64_ALPHABET[((b1 & 15) << 2) | ((b2 ?? 0) >> 6)];
+    out += b2 === undefined ? "" : BASE64_ALPHABET[b2 & 63];
+  }
+  return out.replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+}
+
+/** Header the relay reads to dial an HTTP/SOCKS5 upstream proxy. */
+export const RELAY_PROXY_HEADER = "x-relay-proxy";
+
+/**
+ * `fetch` variant that transparently routes through the configured relay.
+ * When `upstreamProxyUrl` is set, the relay is asked to dial that proxy first
+ * (HTTP CONNECT or SOCKS5) so the upstream sees the proxy's egress IP.
+ */
 export function proxiedFetch(
   targetUrl: string,
   init?: RequestInit,
   proxyUrl?: string | null,
+  upstreamProxyUrl?: string | null,
 ): Promise<Response> {
-  return fetch(buildProxiedUrl(targetUrl, proxyUrl), init);
+  const upstream = (upstreamProxyUrl || "").trim();
+  if (!upstream) return fetch(buildProxiedUrl(targetUrl, proxyUrl), init);
+
+  const headers = new Headers(init?.headers || {});
+  headers.set(RELAY_PROXY_HEADER, encodeRelayProxy(upstream));
+  return fetch(buildProxiedUrl(targetUrl, proxyUrl), { ...init, headers });
+}
+
+const UPSTREAM_PROXY_PROTOCOLS = new Set(["http:", "https:", "socks5:", "socks5h:"]);
+
+/** Validates an upstream proxy URL (`http(s)://` or `socks5(h)://`, auth allowed). */
+export function isValidUpstreamProxyUrl(value?: string | null): boolean {
+  const candidate = (value || "").trim();
+  if (!candidate) return true;
+  try {
+    const url = new URL(candidate);
+    return UPSTREAM_PROXY_PROTOCOLS.has(url.protocol) && Boolean(url.hostname);
+  } catch {
+    return false;
+  }
+}
+
+/** Hides proxy credentials before they are returned to the dashboard. */
+export function maskProxyUrl(value: string): string {
+  const raw = (value || "").trim();
+  if (!raw) return "";
+  try {
+    const url = new URL(raw);
+    if (url.username) url.username = "***";
+    if (url.password) url.password = "***";
+    return url.toString();
+  } catch {
+    return raw;
+  }
+}
+
+/**
+ * Derives a control endpoint (e.g. /probe, /healthz) from a configured relay
+ * URL, carrying over the `token` query parameter when one is embedded.
+ */
+export function relayControlUrl(relayUrl: string | null | undefined, path: string): string | null {
+  const trimmed = (relayUrl || "").trim();
+  if (!trimmed) return null;
+  try {
+    const candidate = trimmed.replace(TEMPLATE_PLACEHOLDER, "https%3A%2F%2Fexample.com");
+    const url = new URL(candidate);
+    const token = url.searchParams.get("token");
+    url.pathname = path.startsWith("/") ? path : `/${path}`;
+    url.search = "";
+    if (token) url.searchParams.set("token", token);
+    return url.toString();
+  } catch {
+    return null;
+  }
 }
 
 /**

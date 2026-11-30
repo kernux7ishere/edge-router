@@ -6,6 +6,8 @@ import Modal from "@web/components/ui/Modal";
 import Button from "@web/components/ui/Button";
 import Input from "@web/components/ui/Input";
 import Badge from "@web/components/ui/Badge";
+import Select from "@web/components/ui/Select";
+import type { ProxyPool } from "@web/lib/api";
 
 export interface EditableConnection {
   id: string;
@@ -13,6 +15,7 @@ export interface EditableConnection {
   name: string;
   priority: number;
   email?: string;
+  proxyPoolId?: string;
 }
 
 export default function EditConnectionModal({
@@ -21,6 +24,7 @@ export default function EditConnectionModal({
   isOAuth = false,
   maxPriority,
   connection,
+  proxyPools = [],
   onSaved,
   onClose,
 }: {
@@ -29,6 +33,7 @@ export default function EditConnectionModal({
   isOAuth?: boolean;
   maxPriority?: number;
   connection: EditableConnection | null;
+  proxyPools?: ProxyPool[];
   onSaved: () => Promise<void> | void;
   onClose: () => void;
 }) {
@@ -37,6 +42,7 @@ export default function EditConnectionModal({
 
   const [name, setName] = useState("");
   const [priority, setPriority] = useState("1");
+  const [proxyPoolId, setProxyPoolId] = useState("");
   const [apiKey, setApiKey] = useState("");
   const [validating, setValidating] = useState(false);
   const [validationResult, setValidationResult] = useState<"success" | "failed" | null>(null);
@@ -47,7 +53,8 @@ export default function EditConnectionModal({
     if (isOpen && connection) {
       setName(connection.name || "");
       setPriority(String(connection.priority || 1));
-      setApiKey("");
+      setProxyPoolId(connection.proxyPoolId || "");
+  setApiKey("");
       setValidationResult(null);
       setValidationError("");
     }
@@ -89,6 +96,7 @@ export default function EditConnectionModal({
           index: connection.index,
           name: name.trim() || connection.name,
           priority: parsedPriority,
+  proxyPoolId,
           ...(!isOAuth && apiKey.trim() ? { apiKey: apiKey.trim() } : {}),
         }),
       });
@@ -132,6 +140,18 @@ export default function EditConnectionModal({
           value={priority}
           onChange={(e) => setPriority(e.target.value)}
         />
+
+  <Select
+  label="Proxy pool for this connection"
+  value={proxyPoolId}
+  onChange={(event) => setProxyPoolId(event.target.value)}
+  options={[
+  { value: "", label: "Inherit provider setting" },
+  { value: "none", label: "None — direct connection" },
+  ...proxyPools.map((pool) => ({ value: pool.id, label: pool.name })),
+  ]}
+  hint="A connection override takes priority over the provider assignment."
+  />
 
         {!isOAuth && (
           <>

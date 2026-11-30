@@ -177,7 +177,8 @@ export async function executeOpenAICompatible(
   overrideBaseUrl?: string,
   overrideProtocol?: string,
   signal?: AbortSignal,
-  proxyUrl?: string
+  proxyUrl?: string,
+  upstreamProxyUrl?: string
 ): Promise<Response> {
   providerId = normalizeProviderId(providerId);
   const provider = getProviderConfig(providerId);
@@ -246,7 +247,7 @@ export async function executeOpenAICompatible(
           : geminiBody
       ),
       signal,
-    }, proxyUrl);
+    }, proxyUrl, upstreamProxyUrl);
 
     if (!res.ok) {
       const errText = await res.text();
@@ -380,6 +381,7 @@ export async function executeOpenAICompatible(
       includeMaxOutputTokens: providerId !== "codex",
       signal,
       proxyUrl,
+      upstreamProxyUrl,
     });
   }
 
@@ -427,7 +429,7 @@ export async function executeOpenAICompatible(
       },
       body: JSON.stringify(anthropicBody),
       signal,
-    }, proxyUrl);
+    }, proxyUrl, upstreamProxyUrl);
 
     if (!upstreamRes.ok) {
       const errText = await upstreamRes.text().catch(() => "");
@@ -499,7 +501,7 @@ export async function executeOpenAICompatible(
     },
     body: JSON.stringify(bodyPayload),
     signal,
-  }, proxyUrl);
+  }, proxyUrl, upstreamProxyUrl);
 
   if (!upstreamResponse.ok) {
     const errBody = await upstreamResponse.text().catch(() => "");

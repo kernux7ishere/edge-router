@@ -41,6 +41,8 @@ export interface DiscoverCredentials {
   env?: EnvBindings;
   /** Optional egress relay for this provider (see config/upstreamProxy). */
   proxyUrl?: string;
+  /** Upstream HTTP/SOCKS5 proxy the relay should dial. */
+  upstreamProxyUrl?: string;
 }
 
 const ANTIGRAVITY_DISCOVERY_HOSTS = [
@@ -195,7 +197,8 @@ export async function fetchGeminiOpenAICompatModels(
   baseUrl: string,
   apiKey: string,
   timeoutMs = 8000,
-  proxyUrl?: string
+  proxyUrl?: string,
+  upstreamProxyUrl?: string
 ): Promise<DiscoveryResult> {
   const url = buildModelsUrl(baseUrl || GEMINI_OPENAI_COMPAT_BASE_URL);
   const controller = new AbortController();
@@ -251,6 +254,7 @@ export async function discoverModels(
   const apiKey = credentials.apiKey?.trim() || "";
   const baseUrl = stripTrailingSlashes(credentials.baseUrl || "");
   const proxyUrl = credentials.proxyUrl?.trim() || "";
+  const upstreamProxyUrl = credentials.upstreamProxyUrl?.trim() || "";
 
   // 1. Providers without dynamic upstream listing
   if (id === "cloudflare-ai" || baseUrl === "workers-ai") {
@@ -479,7 +483,7 @@ export async function discoverModels(
         : requestedGeminiBaseUrl;
 
     if (apiKey && geminiUsesOpenAICompat) {
-      return fetchGeminiOpenAICompatModels(effectiveBaseUrl, apiKey, timeoutMs, proxyUrl);
+      return fetchGeminiOpenAICompatModels(effectiveBaseUrl, apiKey, timeoutMs, proxyUrl, upstreamProxyUrl);
     }
 
     if (apiKey) {
@@ -505,7 +509,13 @@ export async function discoverModels(
         }
       } catch {}
 
-      return fetchGeminiOpenAICompatModels(GEMINI_OPENAI_COMPAT_BASE_URL, apiKey, timeoutMs, proxyUrl);
+      return fetchGeminiOpenAICompatModels(
+  GEMINI_OPENAI_COMPAT_BASE_URL,
+  apiKey,
+  timeoutMs,
+  proxyUrl,
+  upstreamProxyUrl,
+  );
     }
 
     return {
@@ -677,7 +687,7 @@ export async function discoverModels(
     }
 
     try {
-      const res = await proxiedFetch(url, { headers, signal: controller.signal }, proxyUrl);
+      const res = await proxiedFetch(url, { headers, signal: controller.signal }, proxyUrl, upstreamProxyUrl);
       clearTimeout(timer);
       if (res.ok) {
         const json: any = await res.json().catch(() => ({}));

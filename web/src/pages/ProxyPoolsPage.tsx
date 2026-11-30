@@ -1,0 +1,339 @@
+import { useCallback, useEffect, useMemo, useState } from "react";
+import { apiFetch, type ProxyPool, type ProxyPoolEntry } from "@web/lib/api";
+import { useI18n } from "@web/i18n";
+import { useToast } from "@web/lib/toast";
+import Card from "@web/components/ui/Card";
+import Button from "@web/components/ui/Button";
+import Input from "@web/components/ui/Input";
+import Badge from "@web/components/ui/Badge";
+import Toggle from "@web/components/ui/Toggle";
+import Modal from "@web/components/ui/Modal";
+
+type ProbeResult = { okProbe: boolean; ip?: string; latencyMs?: number; error?: string };
+type PoolDraft = { id?: string; name: string; enabled: boolean; entries: ProxyPoolEntry[] };
+
+const blankDraft = (): PoolDraft => ({ name: "", enabled: true, entries: [] });
+const newEntry = (): ProxyPoolEntry => ({
+  id: crypto.randomUUID().replace(/-/g, "").slice(0, 10),
+  url: "",
+  label: "",
+  enabled: true,
+});
+
+function hostOf(value: string): string {
+  try {
+    const url = new URL(value);
+    return `${url.protocol.replace(":", "")}://${url.hostname}${url.port ? `:${url.port}` : ""}`;
+  } catch {
+    return value;
+  }
+}
+
+export default function ProxyPoolsPage() {
+  const { t } = useI18n();
+  const { notify } = useToast();
+  const [pools, setPools] = useState<ProxyPool[]>([]);
+  const [relayUrl, setRelayUrl] = useState("");
+  const [relayDraft, setRelayDraft] = useState("");
+  const [loading, setLoading] = useState(true);
+  const [savingRelay, setSavingRelay] = useState(false);
+  const [modalOpen, setModalOpen] = useState(false);
+  const [draft, setDraft] = useState<PoolDraft>(blankDraft());
+  const [batchText, setBatchText] = useState("");
+  const [savingPool, setSavingPool] = useState(false);
+  const [filter, setFilter] = useState<"all" | "active" | "disabled">("all");
+  const [probeResults, setProbeResults] = useState<Record<string, ProbeResult>>({});
+  const [probing, setProbing] = useState<string | null>(null);
+  const [deployOpen, setDeployOpen] = useState(false);
+
+  const load = useCallback(async () => {
+    setLoading(true);
+    try {
+      const result = await apiFetch<{ pools: ProxyPool[]; relayUrl: string }>("/api/admin/proxy-pools");
+      setPools(result.pools || []);
+      setRelayUrl(result.relayUrl || "");
+      setRelayDraft(result.relayUrl || "");
+    } catch (err: any) {
+      notify("error", err.message || "Failed to load proxy pools");
+    } finally {
+      setLoading(false);
+    }
+  }, [notify]);
+
+  useEffect(() => {
+    void load();
+  }, [load]);
+
+  const filteredPools = useMemo(() => {
+    if (filter === "active") return pools.filter((pool) => pool.enabled);
+    if (filter === "disabled") return pools.filter((pool) => !pool.enabled);
+    return pools;
+  }, [filter, pools]);
+
+  const openCreate = () => {
+    setDraft({ ...blankDraft(), entries: [newEntry()] });
+    setBatchText("");
+    setModalOpen(true);
+  };
+
+  const openEdit = (pool: ProxyPool) => {
+    setDraft({
+      id: pool.id,
+      name: pool.name,
+      enabled: pool.enabled,
+      entries: pool.entries.map((entry) => ({ ...entry })),
+    });
+    setBatchText("");
+    setModalOpen(true);
+  };
+
+  const updateEntry = (id: string, patch: Partial<ProxyPoolEntry>) => {
+    setDraft((current) => ({
+      ...current,
+      entries: current.entries.map((entry) => entry.id === id ? { ...entry, ...patch } : entry),
+    }));
+  };
+
+  const importBatch = () => {
+    const lines = batchText.split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
+    if (lines.length === 0) return;
+    const imported = lines.map((line, index) => {
+      // Accept one proxy URL per line, optionally followed by a label after a comma.
+      const comma = line.indexOf(",");
+      const url = (comma >= 0 ? line.slice(0, comma) : line).trim();
+      const label = comma >= 0 ? line.slice(comma + 1).trim() : "";
+      return { ...newEntry(), url, label: label || `Proxy ${index + 1}` };
+    });
+    setDraft((current) => ({ ...current, entries: [...current.entries, ...imported] }));
+    setBatchText("");
+    notify("success", `Imported ${imported.length} proxy entr${imported.length === 1 ? "y" : "ies"}`);
+  };
+
+  const savePool = async () => {
+    const entries = draft.entries.filter((entry) => entry.url.trim());
+    if (!draft.name.trim()) {
+      notify("error", "Pool name is required");
+      return;
+    }
+    setSavingPool(true);
+    try {
+      const body = JSON.stringify({ name: draft.name, enabled: draft.enabled, entries });
+      if (draft.id) {
+        await apiFetch(`/api/admin/proxy-pools/${encodeURIComponent(draft.id)}`, { method: "PUT", body });
+      } else {
+        await apiFetch("/api/admin/proxy-pools", { method: "POST", body });
+      }
+      notify("success", draft.id ? "Proxy pool updated" : "Proxy pool created");
+      setModalOpen(false);
+      await load();
+    } catch (err: any) {
+      notify("error", err.message || "Failed to save proxy pool");
+    } finally {
+      setSavingPool(false);
+    }
+  };
+
+  const saveRelay = async () => {
+    setSavingRelay(true);
+    try {
+      const result = await apiFetch<{ relayUrl: string }>("/api/admin/proxy-relay", {
+        method: "POST",
+        body: JSON.stringify({ relayUrl: relayDraft.trim() }),
+      });
+      setRelayUrl(result.relayUrl || "");
+      setRelayDraft(result.relayUrl || "");
+      notify("success", result.relayUrl ? "Proxy relay URL saved" : "Proxy relay disabled");
+    } catch (err: any) {
+      notify("error", err.message || "Failed to save relay URL");
+    } finally {
+      setSavingRelay(false);
+    }
+  };
+
+  const togglePool = async (pool: ProxyPool) => {
+    try {
+      const result = await apiFetch<{ pool: ProxyPool }>(`/api/admin/proxy-pools/${encodeURIComponent(pool.id)}/toggle`, {
+        method: "POST",
+        body: JSON.stringify({ enabled: !pool.enabled }),
+      });
+      setPools((current) => current.map((item) => item.id === pool.id ? result.pool : item));
+    } catch (err: any) {
+      notify("error", err.message || "Failed to toggle proxy pool");
+    }
+  };
+
+  const deletePool = async (pool: ProxyPool) => {
+    if (!window.confirm(`Delete proxy pool “${pool.name}”?`)) return;
+    try {
+      await apiFetch(`/api/admin/proxy-pools/${encodeURIComponent(pool.id)}`, { method: "DELETE" });
+      setPools((current) => current.filter((item) => item.id !== pool.id));
+      notify("success", "Proxy pool deleted");
+    } catch (err: any) {
+      notify("error", err.message || "Failed to delete proxy pool");
+    }
+  };
+
+  const probePool = async (pool: ProxyPool, entry?: ProxyPoolEntry) => {
+    const key = `${pool.id}:${entry?.id || "first"}`;
+    setProbing(key);
+    try {
+      const result = await apiFetch<ProbeResult>(`/api/admin/proxy-pools/${encodeURIComponent(pool.id)}/probe`, {
+        method: "POST",
+        body: JSON.stringify({ entryId: entry?.id }),
+      });
+      setProbeResults((current) => ({ ...current, [key]: result }));
+      notify(result.okProbe ? "success" : "error", result.okProbe
+        ? `Proxy connected${result.ip ? ` — ${result.ip}` : ""}${result.latencyMs ? ` (${result.latencyMs} ms)` : ""}`
+        : result.error || "Proxy test failed");
+    } catch (err: any) {
+      notify("error", err.message || "Proxy test failed");
+    } finally {
+      setProbing(null);
+    }
+  };
+
+  const removePoolEntry = (id: string) => {
+    setDraft((current) => ({ ...current, entries: current.entries.filter((entry) => entry.id !== id) }));
+  };
+
+  const activeCount = pools.filter((pool) => pool.enabled).length;
+  const totalEntries = pools.reduce((sum, pool) => sum + pool.entries.length, 0);
+
+  return (
+    <div className="max-w-6xl mx-auto p-4 md:p-8 flex flex-col gap-6">
+      <div className="flex flex-wrap items-start justify-between gap-4">
+        <div>
+          <h1 className="text-2xl font-bold text-text-main">{t("page.proxyPools.title")}</h1>
+          <p className="text-sm text-text-muted mt-1">{t("page.proxyPools.desc")}</p>
+        </div>
+        <div className="flex flex-wrap items-center gap-2">
+          <div className="relative">
+            <Button variant="secondary" icon="cloud_upload" iconRight="expand_more" onClick={() => setDeployOpen((open) => !open)}>
+              Deploy Relay
+            </Button>
+            {deployOpen && (
+              <div className="absolute right-0 top-full z-20 mt-2 w-64 rounded-xl border border-border-subtle bg-surface shadow-xl p-2">
+                <a className="block rounded-lg p-3 hover:bg-surface-2" href="https://github.com/kernux7ishere/edge-router/blob/main/relay/README.md" target="_blank" rel="noreferrer">
+                  <span className="block text-sm font-medium text-text-main">Node.js / Docker VPS</span>
+                  <span className="text-xs text-text-muted">Required for HTTP and SOCKS5 proxy pools</span>
+                </a>
+                <div className="mt-1 border-t border-border-subtle p-3">
+                  <span className="block text-sm font-medium text-text-main">Cloudflare Worker</span>
+                  <span className="text-xs text-text-muted">Direct relay only; cannot dial HTTP/SOCKS5</span>
+                  <a className="text-xs text-primary underline" href="https://github.com/kernux7ishere/edge-router/blob/main/relay/README.md#option-b--cloudflare-worker-with-smart-placement-experimental" target="_blank" rel="noreferrer">Open deployment guide</a>
+                </div>
+              </div>
+            )}
+          </div>
+          <Button variant="secondary" icon="playlist_add" onClick={() => { openCreate(); setBatchText("socks5h://user:password@host:1080, Residential VPS"); }}>
+            Batch Import
+          </Button>
+          <Button icon="add" onClick={openCreate}>Add Proxy Pool</Button>
+        </div>
+      </div>
+
+      <Card title="Proxy Relay" subtitle="Relay URL for all providers and connections assigned to a pool" icon="hub">
+        <div className="flex flex-col md:flex-row gap-3 items-end">
+          <Input
+            className="flex-1 w-full"
+            label="Relay URL"
+            placeholder="https://relay.example.com/?url={url}"
+            hint="Deploy the Node/Docker relay for HTTP and SOCKS5. Include ?token=... in the relay URL if RELAY_TOKEN is enabled."
+            value={relayDraft}
+            onChange={(event) => setRelayDraft(event.target.value)}
+          />
+          <Button onClick={saveRelay} loading={savingRelay}>{t("common.save")}</Button>
+          {relayUrl && <Badge variant="success" size="sm">{t("common.active")}</Badge>}
+        </div>
+        <p className="mt-3 text-xs text-text-muted">No proxy pools are used by default. Providers remain on direct egress until a pool is assigned.</p>
+      </Card>
+
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div className="flex items-center gap-2">
+          <Badge variant="default">Total: {pools.length} pools · {totalEntries} proxies</Badge>
+          <Badge variant={activeCount ? "success" : "default"}>Active: {activeCount}</Badge>
+        </div>
+        <div className="flex gap-1 rounded-lg border border-border-subtle bg-surface p-1">
+          {(["all", "active", "disabled"] as const).map((value) => (
+            <button key={value} type="button" onClick={() => setFilter(value)} className={`px-3 py-1.5 rounded-md text-xs font-medium ${filter === value ? "bg-brand-500 text-white" : "text-text-muted hover:text-text-main"}`}>
+              {value === "all" ? "All" : value === "active" ? "Active" : "Disabled"}
+            </button>
+          ))}
+        </div>
+      </div>
+
+      {loading ? (
+        <div className="py-16 text-center text-text-muted"><span className="material-symbols-outlined animate-spin text-3xl">progress_activity</span></div>
+      ) : filteredPools.length === 0 ? (
+        <Card padding="lg" className="text-center">
+          <div className="mx-auto mb-4 flex size-14 items-center justify-center rounded-2xl bg-brand-500/10 text-brand-500"><span className="material-symbols-outlined text-3xl">router</span></div>
+          <h2 className="text-lg font-semibold text-text-main">{filter === "all" ? "No proxy pools yet" : `No ${filter} pools`}</h2>
+          <p className="mt-1 text-sm text-text-muted">Create a pool to add residential HTTP or SOCKS5 proxies, then assign it to any provider or API key connection.</p>
+          {filter === "all" && <Button className="mt-4" icon="add" onClick={openCreate}>Add Proxy Pool</Button>}
+        </Card>
+      ) : (
+        <div className="grid gap-4 lg:grid-cols-2">
+          {filteredPools.map((pool) => (
+            <Card key={pool.id} title={pool.name} subtitle={`${pool.entries.length} proxy entr${pool.entries.length === 1 ? "y" : "ies"}`} icon="router"
+              action={<Toggle checked={pool.enabled} onChange={() => void togglePool(pool)} size="sm" />}>
+              <div className="space-y-2">
+                {pool.entries.map((entry) => {
+                  const probe = probeResults[`${pool.id}:${entry.id}`];
+                  return (
+                    <div key={entry.id} className="flex flex-wrap items-center gap-2 rounded-lg border border-border-subtle bg-surface-2/60 p-3">
+                      <span className="material-symbols-outlined text-text-muted">{entry.url.startsWith("socks") ? "vpn_lock" : "lan"}</span>
+                      <div className="min-w-0 flex-1">
+                        <p className="text-sm font-medium text-text-main truncate">{entry.label || hostOf(entry.url)}</p>
+                        <p className="text-xs text-text-muted truncate">{hostOf(entry.url)} · {entry.url.split(":")[0]?.toUpperCase()}</p>
+                      </div>
+                      <Badge variant={entry.enabled ? "success" : "default"} size="sm">{entry.enabled ? t("common.enabled") : t("common.disabled")}</Badge>
+                      {probe && <span className={`text-xs ${probe.okProbe ? "text-green-600" : "text-red-500"}`}>{probe.ip || probe.error || `${probe.latencyMs || 0} ms`}</span>}
+                      <Button size="xs" variant="secondary" icon="bolt" loading={probing === `${pool.id}:${entry.id}`} onClick={() => void probePool(pool, entry)}>
+  {t("common.test")}
+  </Button>
+                    </div>
+                  );
+                })}
+                <div className="flex flex-wrap items-center justify-between gap-2 pt-2">
+                  <span className="text-xs text-text-muted">{pool.enabled ? "Pool active" : "Pool disabled"} · proxies assigned per provider or connection</span>
+                  <div className="flex gap-2">
+                    <Button size="sm" variant="secondary" icon="edit" onClick={() => openEdit(pool)}>{t("common.edit")}</Button>
+                    <Button size="sm" variant="danger" icon="delete" onClick={() => void deletePool(pool)}>{t("common.delete")}</Button>
+                  </div>
+                </div>
+              </div>
+            </Card>
+          ))}
+        </div>
+      )}
+
+      <Modal isOpen={modalOpen} onClose={() => setModalOpen(false)} title={draft.id ? "Edit Proxy Pool" : "Add Proxy Pool"} size="2xl">
+        <div className="flex flex-col gap-4 max-h-[75vh] overflow-y-auto pr-1">
+          <Input label="Pool name" placeholder="Residential VPS" value={draft.name} onChange={(event) => setDraft((current) => ({ ...current, name: event.target.value }))} />
+          <Toggle checked={draft.enabled} onChange={(enabled) => setDraft((current) => ({ ...current, enabled }))} label="Pool enabled" description="Disable a pool temporarily without deleting its entries." />
+          <div className="flex flex-col gap-2">
+            <div className="flex items-center justify-between gap-2"><h3 className="text-sm font-semibold text-text-main">Proxy entries</h3><Button size="sm" variant="secondary" icon="add" onClick={() => setDraft((current) => ({ ...current, entries: [...current.entries, newEntry()] }))}>Add proxy</Button></div>
+            <p className="text-xs text-text-muted">Examples: http://user:password@host:8080 · socks5://user:password@host:1080 · socks5h://user:password@host:1080</p>
+            {draft.entries.map((entry) => (
+              <div key={entry.id} className="grid gap-2 rounded-xl border border-border-subtle bg-surface-2/40 p-3 md:grid-cols-[1fr_1fr_auto_auto] md:items-end">
+                <Input label="Proxy URL" placeholder="socks5h://user:password@host:1080" value={entry.url} onChange={(event) => updateEntry(entry.id, { url: event.target.value })} />
+                <Input label="Label (optional)" placeholder="Residential VPS" value={entry.label || ""} onChange={(event) => updateEntry(entry.id, { label: event.target.value })} />
+                <Toggle checked={entry.enabled} onChange={(enabled) => updateEntry(entry.id, { enabled })} label="Enabled" size="sm" />
+                <Button size="sm" variant="ghost" icon="delete" onClick={() => removePoolEntry(entry.id)} aria-label="Remove proxy" />
+              </div>
+            ))}
+          </div>
+          <div className="rounded-xl border border-border-subtle p-3">
+            <div className="flex items-center justify-between gap-2"><h3 className="text-sm font-semibold text-text-main">Batch import</h3><span className="text-xs text-text-muted">one URL per line; optional label after comma</span></div>
+            <textarea className="mt-2 min-h-24 w-full rounded-lg border border-border-subtle bg-surface-2 p-3 text-sm text-text-main outline-none focus:border-brand-500/40" placeholder={'socks5h://user:password@host:1080, Residential VPS\nhttp://user:password@host:8080, Backup'} value={batchText} onChange={(event) => setBatchText(event.target.value)} />
+            <Button className="mt-2" size="sm" variant="secondary" icon="playlist_add" onClick={importBatch} disabled={!batchText.trim()}>Import entries</Button>
+          </div>
+          <div className="flex gap-2 pt-1">
+            <Button onClick={() => void savePool()} loading={savingPool} fullWidth>{t("common.save")}</Button>
+            <Button onClick={() => setModalOpen(false)} variant="ghost" fullWidth>{t("common.cancel")}</Button>
+          </div>
+        </div>
+      </Modal>
+    </div>
+  );
+}

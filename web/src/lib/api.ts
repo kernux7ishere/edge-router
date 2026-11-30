@@ -63,6 +63,29 @@ export interface ProviderCredentialItem {
   priority: number;
   enabled: boolean;
   createdAt?: string;
+  proxyPoolId?: string;
+}
+
+export interface ProxyPoolEntry {
+  id: string;
+  url: string;
+  label?: string;
+  enabled: boolean;
+  hasCredentials?: boolean;
+}
+
+export interface ProxyPool {
+  id: string;
+  name: string;
+  entries: ProxyPoolEntry[];
+  enabled: boolean;
+  createdAt?: string;
+  updatedAt?: string;
+}
+
+export interface ProxyAssignment {
+  poolId: string;
+  strategy: "none" | "round-robin" | "random";
 }
 
 export interface ProviderItem {
@@ -105,6 +128,9 @@ export interface AdminConfigResponse {
   modelStates: Record<string, { enabled: boolean }>;
   customModels: Record<string, string[]>;
   removedModels: Record<string, string[]>;
+  proxyPools?: ProxyPool[];
+  proxyAssignments?: Record<string, ProxyAssignment>;
+  proxyRelayUrl?: string;
 }
 
 export interface ApiKeyItem {

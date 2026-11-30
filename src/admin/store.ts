@@ -11,6 +11,37 @@ export interface ProviderCredential {
   priority?: number;
   enabled?: boolean;
   createdAt?: string;
+  /**
+   * Per-connection proxy pool override.
+   *   - undefined → inherit the provider assignment
+   *   - "none"    → force a direct connection (ignore provider assignment/relay)
+   *   - "<poolId>" → use this proxy pool
+   */
+  proxyPoolId?: string;
+}
+
+export type ProxyStrategy = "none" | "round-robin" | "random";
+
+export interface ProxyEntry {
+  id: string;
+  url: string;
+  label?: string;
+  enabled: boolean;
+}
+
+export interface ProxyPool {
+  id: string;
+  name: string;
+  entries: ProxyEntry[];
+  enabled: boolean;
+  createdAt?: string;
+  updatedAt?: string;
+}
+
+export interface ProxyAssignment {
+  /** Proxy pool id, "none" for explicit direct, or empty for unassigned. */
+  poolId: string;
+  strategy: ProxyStrategy;
 }
 
 // =============================================================================
@@ -106,6 +137,12 @@ export interface GatewaySettings {
   enableQuotaSharing?: boolean;
   enableCircuitBreaker?: boolean;
   disabledCircuitProviders?: string[];
+  /**
+   * Global relay URL used to dial HTTP/SOCKS5 proxy pools.
+   * Cloudflare Workers cannot dial those proxies directly, so requests go
+   * through this relay (relay/server.mjs) which performs the upstream dial.
+   */
+  proxyRelayUrl?: string;
 }
 
 export interface AdminConfig {
@@ -126,6 +163,10 @@ export interface AdminConfig {
   providerBaseUrls?: Record<string, string>;
   /** Per-provider egress relay URL (see src/config/upstreamProxy.ts). */
   providerProxyUrls?: Record<string, string>;
+  /** Named proxy pools containing HTTP/SOCKS5 upstream proxies. */
+  proxyPools?: Record<string, ProxyPool>;
+  /** Provider → proxy pool assignment plus rotation strategy. */
+  proxyAssignments?: Record<string, ProxyAssignment>;
   gatewaySettings?: GatewaySettings;
   /**
    * AUTH_TOKEN persisted in KV by the admin via the dashboard.
@@ -293,6 +334,8 @@ const DEFAULT_ADMIN_CONFIG: AdminConfig = {
   combos: {},
   providerBaseUrls: {},
   providerProxyUrls: {},
+  proxyPools: {},
+  proxyAssignments: {},
   gatewaySettings: {},
 };
 
@@ -343,6 +386,8 @@ export async function migrateAdminConfigToV2(
   cfg.virtualKeys = cfg.virtualKeys || {};
   cfg.providerBaseUrls = cfg.providerBaseUrls || {};
   cfg.providerProxyUrls = cfg.providerProxyUrls || {};
+  cfg.proxyPools = cfg.proxyPools || {};
+  cfg.proxyAssignments = cfg.proxyAssignments || {};
   cfg.modelStates = cfg.modelStates || {};
 
   const kv = env?.OMNI_KEYS;
@@ -555,6 +600,8 @@ export async function getAdminConfig(env: EnvBindings): Promise<AdminConfig> {
         antigravityConfig: p.antigravityConfig,
         providerBaseUrls: { ...(p.providerBaseUrls ?? {}) },
         providerProxyUrls: { ...(p.providerProxyUrls ?? {}) },
+        proxyPools: { ...(p.proxyPools ?? {}) },
+        proxyAssignments: { ...(p.proxyAssignments ?? {}) },
         gatewaySettings: { ...(p.gatewaySettings ?? {}) },
       };
 
@@ -678,6 +725,9 @@ function normalizeCredentialEntry(item: Partial<ProviderCredential>, fallbackInd
     ...(priority !== undefined ? { priority } : {}),
     enabled: item.enabled !== false,
     ...(typeof item.createdAt === "string" && item.createdAt ? { createdAt: item.createdAt } : {}),
+    ...(typeof item.proxyPoolId === "string" && item.proxyPoolId.trim()
+      ? { proxyPoolId: item.proxyPoolId.trim() }
+      : {}),
   };
 }
 
@@ -841,6 +891,11 @@ export async function appendProviderCredentials(
         ...(item.name ? { name: item.name } : {}),
         ...(typeof item.priority === "number" ? { priority: item.priority } : {}),
         ...(typeof item.enabled === "boolean" ? { enabled: item.enabled } : {}),
+        ...(typeof item.proxyPoolId === "string"
+          ? item.proxyPoolId.trim()
+            ? { proxyPoolId: item.proxyPoolId.trim() }
+            : { proxyPoolId: undefined }
+          : {}),
       });
     } else {
       const id = item.id || crypto.randomUUID().replace(/-/g, "").slice(0, 12);
@@ -863,7 +918,13 @@ export async function updateProviderCredential(
   env: EnvBindings,
   providerId: string,
   target: { id?: string; index?: number },
-  patch: { name?: string; priority?: number; enabled?: boolean; apiKey?: string }
+  patch: {
+    name?: string;
+    priority?: number;
+    enabled?: boolean;
+    apiKey?: string;
+    proxyPoolId?: string;
+  }
 ): Promise<ProviderCredential[] | null> {
   providerId = normalizeProviderId(providerId);
   const existing = await getStoredProviderCredentials(env, providerId);
@@ -890,6 +951,11 @@ export async function updateProviderCredential(
         ? { priority: Math.max(1, Math.floor(patch.priority)) }
         : {}),
       ...(typeof patch.enabled === "boolean" ? { enabled: patch.enabled } : {}),
+      ...(patch.proxyPoolId !== undefined
+        ? patch.proxyPoolId.trim()
+          ? { proxyPoolId: patch.proxyPoolId.trim() }
+          : { proxyPoolId: undefined }
+        : {}),
     };
   });
   await setStoredProviderCredentials(env, providerId, updated, preferredIds);
@@ -971,5 +1037,108 @@ export async function setProviderProxyUrl(
     } else {
       delete cfg.providerProxyUrls[providerId];
     }
+  });
+}
+
+function normalizeProxyEntry(item: Partial<ProxyEntry>, fallbackIndex = 0): ProxyEntry | null {
+  const url = typeof item.url === "string" ? item.url.trim() : "";
+  if (!url) return null;
+  return {
+    id: item.id?.trim() || crypto.randomUUID().replace(/-/g, "").slice(0, 10),
+    url,
+    ...(typeof item.label === "string" && item.label.trim() ? { label: item.label.trim() } : {}),
+    enabled: item.enabled !== false,
+  };
+}
+
+export async function upsertProxyPool(
+  env: EnvBindings,
+  input: {
+    id?: string;
+    name: string;
+    enabled?: boolean;
+    entries?: Array<Partial<ProxyEntry>>;
+  }
+): Promise<ProxyPool> {
+  const now = new Date().toISOString();
+  const existingId = input.id?.trim();
+  let saved: ProxyPool | null = null;
+
+  await mutateAdminConfig(env, (cfg) => {
+    if (!cfg.proxyPools) cfg.proxyPools = {};
+    const id = existingId || `pool_${crypto.randomUUID().replace(/-/g, "").slice(0, 10)}`;
+    const prev = cfg.proxyPools[id];
+    const previousEntries = new Map((prev?.entries || []).map((entry) => [entry.id, entry]));
+    const entries = (input.entries || [])
+      .map((entry) => {
+        const normalized = normalizeProxyEntry(entry);
+        if (!normalized) return null;
+        const previous = previousEntries.get(normalized.id);
+        // The dashboard masks proxy credentials. A masked URL means the secret
+        // was not changed, so keep the stored URL instead of saving asterisks.
+        if (previous && (normalized.url.includes("***") || normalized.url.includes("%2A%2A%2A"))) {
+          normalized.url = previous.url;
+        }
+        return normalized;
+      })
+      .filter((entry): entry is ProxyEntry => Boolean(entry));
+    const pool: ProxyPool = {
+      id,
+      name: input.name.trim() || prev?.name || "Proxy Pool",
+      entries,
+      enabled: typeof input.enabled === "boolean" ? input.enabled : prev?.enabled !== false,
+      createdAt: prev?.createdAt || now,
+      updatedAt: now,
+    };
+    cfg.proxyPools[id] = pool;
+    saved = pool;
+  });
+
+  return saved as unknown as ProxyPool;
+}
+
+export async function deleteProxyPool(env: EnvBindings, poolId: string): Promise<boolean> {
+  let removed = false;
+  await mutateAdminConfig(env, (cfg) => {
+    if (cfg.proxyPools?.[poolId]) {
+      delete cfg.proxyPools[poolId];
+      removed = true;
+    }
+    for (const [providerId, assignment] of Object.entries(cfg.proxyAssignments || {})) {
+      if (assignment.poolId === poolId) {
+        delete cfg.proxyAssignments![providerId];
+      }
+    }
+  });
+  return removed;
+}
+
+export async function setProviderProxyAssignment(
+  env: EnvBindings,
+  providerId: string,
+  assignment: { poolId?: string; strategy?: ProxyStrategy } | null
+): Promise<AdminConfig> {
+  providerId = normalizeProviderId(providerId);
+  return mutateAdminConfig(env, (cfg) => {
+    if (!cfg.proxyAssignments) cfg.proxyAssignments = {};
+    const poolId = (assignment?.poolId || "").trim();
+    const strategy: ProxyStrategy =
+      assignment?.strategy === "none" || assignment?.strategy === "random"
+        ? assignment.strategy
+        : "round-robin";
+    if (!poolId) {
+      delete cfg.proxyAssignments[providerId];
+    } else {
+      cfg.proxyAssignments[providerId] = { poolId, strategy };
+    }
+  });
+}
+
+export async function setProxyRelayUrl(env: EnvBindings, relayUrl?: string): Promise<AdminConfig> {
+  return mutateAdminConfig(env, (cfg) => {
+    cfg.gatewaySettings = { ...(cfg.gatewaySettings || {}) };
+    const trimmed = (relayUrl || "").trim();
+    if (trimmed) cfg.gatewaySettings.proxyRelayUrl = trimmed;
+    else delete cfg.gatewaySettings.proxyRelayUrl;
   });
 }

@@ -5,6 +5,7 @@ import type { PageId } from "./Sidebar";
 const PAGE_META: Record<PageId, { titleKey: TranslationKey; descKey: TranslationKey; icon: string }> = {
   endpoint: { titleKey: "page.endpoint.title", descKey: "page.endpoint.desc", icon: "api" },
   providers: { titleKey: "page.providers.title", descKey: "page.providers.desc", icon: "dns" },
+  "proxy-pools": { titleKey: "page.proxyPools.title", descKey: "page.proxyPools.desc", icon: "router" },
   combos: { titleKey: "page.combos.title", descKey: "page.combos.desc", icon: "layers" },
   usage: { titleKey: "page.usage.title", descKey: "page.usage.desc", icon: "bar_chart" },
   quota: { titleKey: "page.quota.title", descKey: "page.quota.desc", icon: "data_usage" },

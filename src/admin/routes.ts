@@ -16,10 +16,15 @@ import {
   getCustomProviderKeys,
   setProviderBaseUrl,
   setProviderProxyUrl,
+  setProxyRelayUrl,
+  upsertProxyPool,
+  deleteProxyPool,
+  setProviderProxyAssignment,
   getAntigravityOAuthCredentials,
   type CustomProvider,
   type ComboConfig,
   type GatewaySettings,
+  type ProxyStrategy,
 } from "./store";
 import { extractBearer, resolvePrincipal, unauthorized, maskSecret } from "./auth";
 import { getProviderCredentials, markKeyRateLimited, selectActiveCredential } from "@/routing/keyPool";
@@ -28,9 +33,19 @@ import { getUsageSummary } from "@/routing/costTracker";
 import { getCircuitStatus, resetCircuit } from "@/routing/circuitBreaker";
 import { getStaticCatalog } from "@/config/modelRegistry";
 import { normalizeProviderId } from "@/config/providerAliases";
-import { isValidProxyUrl, supportsUpstreamProxy } from "@/config/upstreamProxy";
+import {
+  encodeRelayProxy,
+  isValidProxyUrl,
+  proxiedFetch,
+  isValidUpstreamProxyUrl,
+  maskProxyUrl,
+  RELAY_PROXY_HEADER,
+  relayControlUrl,
+  supportsUpstreamProxy,
+} from "@/config/upstreamProxy";
 import { discoverModels } from "./modelDiscovery";
 import { classifyError, executeDirectProviderTest } from "./providerTest";
+import { resolveRequestProxy } from "@/routing/proxyResolver";
 import { fetchConnectionQuota, listQuotaConnections } from "./quotaTracker";
 
 export { classifyError, executeDirectProviderTest };
@@ -117,6 +132,7 @@ adminRouter.get("/config", async (c) => {
           priority: item.priority ?? idx + 1,
           enabled: item.enabled !== false,
           createdAt: item.createdAt,
+          ...(item.proxyPoolId ? { proxyPoolId: item.proxyPoolId } : {}),
         };
       }),
     };
@@ -160,6 +176,7 @@ adminRouter.get("/config", async (c) => {
         priority: item.priority ?? idx + 1,
         enabled: item.enabled !== false,
         createdAt: item.createdAt,
+        ...(item.proxyPoolId ? { proxyPoolId: item.proxyPoolId } : {}),
       })),
     };
   });
@@ -177,6 +194,16 @@ adminRouter.get("/config", async (c) => {
     modelStates: cfg.modelStates,
     customModels: cfg.customModels,
     removedModels: cfg.removedModels || {},
+    proxyPools: Object.values(cfg.proxyPools || {}).map((pool) => ({
+      ...pool,
+      entries: pool.entries.map((entry) => ({
+        ...entry,
+        url: maskProxyUrl(entry.url),
+        hasCredentials: Boolean(new URL(entry.url).username || new URL(entry.url).password),
+      })),
+    })),
+    proxyAssignments: cfg.proxyAssignments || {},
+    proxyRelayUrl: cfg.gatewaySettings?.proxyRelayUrl || "",
     customProviders: Object.fromEntries(
       Object.entries(cfg.customProviders).map(([id, cp]) => [
         id,
@@ -257,6 +284,221 @@ adminRouter.delete("/providers/:id/proxy", async (c) => {
   const id = normalizeProviderId(c.req.param("id"));
   await setProviderProxyUrl(c.env, id, undefined);
   return c.json({ ok: true, id, proxyUrl: "", hasProxy: false });
+});
+
+// ---------------------------------------------------------------------------
+// Proxy pools — named sets of HTTP/SOCKS5 upstream proxies
+// ---------------------------------------------------------------------------
+
+adminRouter.get("/proxy-pools", async (c) => {
+  const cfg = await getAdminConfig(c.env);
+  return c.json({
+    ok: true,
+    relayUrl: cfg.gatewaySettings?.proxyRelayUrl || "",
+    pools: Object.values(cfg.proxyPools || {}).map((pool) => ({
+      ...pool,
+      entries: pool.entries.map((entry) => ({
+        ...entry,
+        url: maskProxyUrl(entry.url),
+        hasCredentials: (() => {
+          try {
+            const parsed = new URL(entry.url);
+            return Boolean(parsed.username || parsed.password);
+          } catch {
+            return false;
+          }
+        })(),
+      })),
+    })),
+    assignments: cfg.proxyAssignments || {},
+  });
+});
+
+interface ProxyPoolBody {
+  name?: string;
+  enabled?: boolean;
+  entries?: Array<{ id?: string; url?: string; label?: string; enabled?: boolean }>;
+}
+
+function parseProxyPoolBody(body: ProxyPoolBody): { error?: string; pool?: Parameters<typeof upsertProxyPool>[1] } {
+  const name = (body.name || "").trim();
+  if (!name) return { error: "Pool name is required." };
+  const entries = Array.isArray(body.entries) ? body.entries : [];
+  for (const entry of entries) {
+    const url = (entry?.url || "").trim();
+    if (!url) continue;
+    if (!isValidUpstreamProxyUrl(url)) {
+      return {
+        error: `Invalid proxy URL "${url}". Use http://, https://, socks5:// or socks5h:// (credentials allowed).`,
+      };
+    }
+  }
+  return {
+    pool: {
+      name,
+      enabled: body.enabled,
+      entries: entries
+        .map((entry) => ({
+          id: entry.id,
+          url: (entry.url || "").trim(),
+          label: entry.label,
+          enabled: entry.enabled,
+        }))
+        .filter((entry) => entry.url),
+    },
+  };
+}
+
+adminRouter.post("/proxy-pools", async (c) => {
+  const body = (await c.req.json().catch(() => ({}))) as ProxyPoolBody;
+  const parsed = parseProxyPoolBody(body);
+  if (!parsed.pool) {
+    return c.json({ error: { message: parsed.error, type: "validation" } }, 400);
+  }
+  const pool = await upsertProxyPool(c.env, parsed.pool);
+  return c.json({ ok: true, pool });
+});
+
+adminRouter.put("/proxy-pools/:id", async (c) => {
+  const id = c.req.param("id");
+  const cfg = await getAdminConfig(c.env);
+  if (!cfg.proxyPools?.[id]) {
+    return c.json({ error: { message: "Proxy pool not found", type: "not_found" } }, 404);
+  }
+  const body = (await c.req.json().catch(() => ({}))) as ProxyPoolBody;
+  const parsed = parseProxyPoolBody(body);
+  if (!parsed.pool) {
+    return c.json({ error: { message: parsed.error, type: "validation" } }, 400);
+  }
+  const pool = await upsertProxyPool(c.env, { ...parsed.pool, id });
+  return c.json({ ok: true, pool });
+});
+
+adminRouter.delete("/proxy-pools/:id", async (c) => {
+  const id = c.req.param("id");
+  const removed = await deleteProxyPool(c.env, id);
+  if (!removed) {
+    return c.json({ error: { message: "Proxy pool not found", type: "not_found" } }, 404);
+  }
+  return c.json({ ok: true, id });
+});
+
+adminRouter.post("/proxy-pools/:id/toggle", async (c) => {
+  const id = c.req.param("id");
+  const body = (await c.req.json().catch(() => ({}))) as { enabled?: boolean };
+  const cfg = await getAdminConfig(c.env);
+  const existing = cfg.proxyPools?.[id];
+  if (!existing) {
+    return c.json({ error: { message: "Proxy pool not found", type: "not_found" } }, 404);
+  }
+  const pool = await upsertProxyPool(c.env, {
+    id,
+    name: existing.name,
+    enabled: typeof body.enabled === "boolean" ? body.enabled : existing.enabled === false,
+    entries: existing.entries,
+  });
+  return c.json({ ok: true, pool });
+});
+
+adminRouter.post("/proxy-pools/:id/probe", async (c) => {
+  const id = c.req.param("id");
+  const body = (await c.req.json().catch(() => ({}))) as { entryId?: string };
+  const cfg = await getAdminConfig(c.env);
+  const pool = cfg.proxyPools?.[id];
+  if (!pool) {
+    return c.json({ error: { message: "Proxy pool not found", type: "not_found" } }, 404);
+  }
+  const entry = (pool.entries || []).find((item) => item.id === body.entryId) ||
+    (pool.entries || []).find((item) => item.enabled !== false && item.url);
+  if (!entry) {
+    return c.json({ error: { message: "No proxy entry to test", type: "validation" } }, 400);
+  }
+  const relayUrl = cfg.gatewaySettings?.proxyRelayUrl || cfg.providerProxyUrls?.["gemini"] || "";
+  const controlUrl = relayControlUrl(relayUrl, "/probe");
+  if (!controlUrl) {
+    return c.json(
+      {
+        ok: true,
+        okProbe: false,
+        error: "Configure the global Proxy Relay URL first (Deploy Relay → Node relay).",
+      },
+      200
+    );
+  }
+  const started = Date.now();
+  try {
+    const res = await fetch(controlUrl, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        [RELAY_PROXY_HEADER]: encodeRelayProxy(entry.url),
+      },
+      body: JSON.stringify({ url: "https://api.ipify.org?format=json" }),
+      signal: AbortSignal.timeout(20000),
+    });
+    const data = (await res.json().catch(() => ({}))) as {
+      ok?: boolean;
+      ip?: string;
+      latencyMs?: number;
+      error?: { message?: string } | string;
+    };
+    const errorMessage =
+      typeof data.error === "string" ? data.error : data.error?.message || (!res.ok ? `Relay HTTP ${res.status}` : "");
+    return c.json({
+      ok: true,
+      okProbe: res.ok && data.ok !== false,
+      status: res.status,
+      ip: data.ip,
+      latencyMs: data.latencyMs ?? Date.now() - started,
+      entryId: entry.id,
+      error: errorMessage || undefined,
+    });
+  } catch (err) {
+    return c.json({
+      ok: true,
+      okProbe: false,
+      entryId: entry.id,
+      latencyMs: Date.now() - started,
+      error: err instanceof Error ? err.message : String(err),
+    });
+  }
+});
+
+adminRouter.post("/providers/:id/proxy-assignment", async (c) => {
+  const id = normalizeProviderId(c.req.param("id"));
+  const body = (await c.req.json().catch(() => ({}))) as {
+    poolId?: string;
+    strategy?: ProxyStrategy;
+  };
+  const poolId = (body.poolId || "").trim();
+  const cfg = await getAdminConfig(c.env);
+  if (poolId && poolId !== "none" && !cfg.proxyPools?.[poolId]) {
+    return c.json({ error: { message: "Proxy pool not found", type: "not_found" } }, 404);
+  }
+  const updated = await setProviderProxyAssignment(c.env, id, {
+    poolId,
+    strategy: body.strategy,
+  });
+  return c.json({ ok: true, id, assignment: updated.proxyAssignments?.[id] || null });
+});
+
+adminRouter.post("/proxy-relay", async (c) => {
+  const body = (await c.req.json().catch(() => ({}))) as { relayUrl?: string };
+  const relayUrl = (body.relayUrl || "").trim();
+  if (relayUrl && !isValidProxyUrl(relayUrl)) {
+    return c.json(
+      {
+        error: {
+          message:
+            "Invalid relay URL. Use the Node relay endpoint, e.g. https://relay.example.com/?url={url}",
+          type: "validation",
+        },
+      },
+      400
+    );
+  }
+  const cfg = await setProxyRelayUrl(c.env, relayUrl);
+  return c.json({ ok: true, relayUrl: cfg.gatewaySettings?.proxyRelayUrl || "" });
 });
 
 adminRouter.post("/providers", async (c) => {
@@ -347,13 +589,20 @@ adminRouter.post("/providers/:id/keys", async (c) => {
   const id = normalizeProviderId(c.req.param("id"));
   const body = (await c.req.json()) as {
     keys?: string[];
-    credentials?: Array<{ apiKey?: string; name?: string; priority?: number; enabled?: boolean }>;
+    credentials?: Array<{
+      apiKey?: string;
+      name?: string;
+      priority?: number;
+      enabled?: boolean;
+      proxyPoolId?: string;
+    }>;
   };
   const credentials = (body.credentials || []).map((item) => ({
     apiKey: item.apiKey?.trim() || "",
     ...(typeof item.name === "string" && item.name.trim() ? { name: item.name.trim() } : {}),
     ...(typeof item.priority === "number" && Number.isFinite(item.priority) ? { priority: item.priority } : {}),
     ...(typeof item.enabled === "boolean" ? { enabled: item.enabled } : {}),
+    ...(typeof item.proxyPoolId === "string" ? { proxyPoolId: item.proxyPoolId.trim() } : {}),
   }));
   credentials.push(...(body.keys || []).map((apiKey) => ({ apiKey: apiKey.trim() })));
   const merged = await appendProviderCredentials(
@@ -375,6 +624,7 @@ adminRouter.post("/providers/:id/keys", async (c) => {
       priority: item.priority ?? idx + 1,
       enabled: item.enabled !== false,
       createdAt: item.createdAt,
+      ...(item.proxyPoolId ? { proxyPoolId: item.proxyPoolId } : {}),
     })),
   });
 });
@@ -388,6 +638,7 @@ adminRouter.patch("/providers/:id/keys", async (c) => {
     priority?: number;
     enabled?: boolean;
     apiKey?: string;
+    proxyPoolId?: string;
     reorder?: Array<{ id?: string; index?: number; priority: number }>;
   };
 
@@ -404,6 +655,7 @@ adminRouter.patch("/providers/:id/keys", async (c) => {
         priority: body.priority,
         enabled: body.enabled,
         apiKey: body.apiKey,
+        proxyPoolId: body.proxyPoolId,
       }
     );
   }
@@ -424,6 +676,7 @@ adminRouter.patch("/providers/:id/keys", async (c) => {
       priority: item.priority ?? idx + 1,
       enabled: item.enabled !== false,
       createdAt: item.createdAt,
+      ...(item.proxyPoolId ? { proxyPoolId: item.proxyPoolId } : {}),
     })),
   });
 });
@@ -435,6 +688,7 @@ adminRouter.post("/providers/:id/validate", async (c) => {
     baseUrl?: string;
     model?: string;
     proxyUrl?: string;
+    proxyPoolId?: string;
   };
   const apiKey = body.apiKey?.trim() || "";
   if (!apiKey && id !== "cloudflare-ai" && id !== "pollinations" && id !== "freeapikey") {
@@ -449,7 +703,9 @@ adminRouter.post("/providers/:id/validate", async (c) => {
     (id === "azure" ? c.env.AZURE_OPENAI_ENDPOINT : undefined) ||
     prov?.baseUrl ||
     "";
-  const proxyUrl = body.proxyUrl?.trim() || cfg.providerProxyUrls?.[id] || "";
+  const proxyFromPool = resolveRequestProxy(cfg, id, { proxyPoolId: body.proxyPoolId });
+  const proxyUrl = body.proxyUrl?.trim() || proxyFromPool.relayUrl || cfg.providerProxyUrls?.[id] || "";
+  const upstreamProxyUrl = body.proxyUrl?.trim() ? undefined : proxyFromPool.upstreamProxyUrl;
   const authType: string =
     (prov && "authType" in prov && typeof (prov as any).authType === "string"
       ? (prov as any).authType
@@ -598,6 +854,7 @@ adminRouter.post("/providers/:id/validate", async (c) => {
       protocol,
       env: c.env,
       proxyUrl,
+      upstreamProxyUrl,
     });
 
     if (discovery.source === "upstream") {
@@ -616,7 +873,16 @@ adminRouter.post("/providers/:id/validate", async (c) => {
         getStaticCatalog(id)?.[0] ||
         cfg.customModels?.[id]?.[0] ||
         "gpt-4o-mini";
-  const testRes = await executeDirectProviderTest(c.env, id, apiKey, fallbackModel, 12000, baseUrl, proxyUrl);
+  const testRes = await executeDirectProviderTest(
+    c.env,
+    id,
+    apiKey,
+    fallbackModel,
+    12000,
+    baseUrl,
+    proxyUrl,
+    upstreamProxyUrl,
+  );
   const valid = testRes.success;
   return c.json({
     ok: true,
@@ -883,7 +1149,9 @@ adminRouter.post("/providers/:id/test-models", async (c) => {
         currentKey,
         model,
         providerTestTimeoutMs,
-        effectiveBaseUrl
+        effectiveBaseUrl,
+        undefined,
+        resolveRequestProxy(cfg, id, usableCredentials[keyIndex]).upstreamProxyUrl,
       );
       const isTransientRetryable =
         result.status === 429 ||
@@ -906,7 +1174,9 @@ adminRouter.post("/providers/:id/test-models", async (c) => {
         currentKey,
         model,
         providerTestTimeoutMs,
-        effectiveBaseUrl
+        effectiveBaseUrl,
+        undefined,
+        resolveRequestProxy(cfg, id, usableCredentials[keyIndex]).upstreamProxyUrl,
       );
     }
     if (result?.status === 429 && limitedKey && usableCredentials.length > 1) {
@@ -1521,6 +1791,7 @@ adminRouter.get("/settings", async (c) => {
       enableQuotaSharing: gs.enableQuotaSharing ?? c.env.ENABLE_QUOTA_SHARING === "true",
       enableCircuitBreaker: gs.enableCircuitBreaker ?? true,
       disabledCircuitProviders: gs.disabledCircuitProviders || [],
+      proxyRelayUrl: gs.proxyRelayUrl || "",
     },
   });
 });
@@ -1545,6 +1816,7 @@ adminRouter.patch("/settings", async (c) => {
       ...(Array.isArray(body.disabledCircuitProviders)
         ? { disabledCircuitProviders: body.disabledCircuitProviders.map((p) => normalizeProviderId(p)) }
         : {}),
+      ...(typeof body.proxyRelayUrl === "string" ? { proxyRelayUrl: body.proxyRelayUrl.trim() } : {}),
     };
   });
   return c.json({ ok: true, settings: cfg.gatewaySettings });

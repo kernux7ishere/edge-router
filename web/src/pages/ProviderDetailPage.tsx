@@ -7,6 +7,7 @@ import {
   type ModelTestResult,
   type ProviderCredentialItem,
   type ProviderItem,
+  type ProxyPool,
 } from "@web/lib/api";
 import { useI18n } from "@web/i18n";
 import { useToast } from "@web/lib/toast";
@@ -35,6 +36,9 @@ export default function ProviderDetailPage({
   const { notify } = useToast();
 
   const [config, setConfig] = useState<AdminConfigResponse | null>(null);
+  const [proxyPools, setProxyPools] = useState<ProxyPool[]>([]);
+  const [proxyAssignment, setProxyAssignment] = useState<{ poolId: string; strategy: "none" | "round-robin" | "random" } | null>(null);
+  const [savingProxyAssignment, setSavingProxyAssignment] = useState(false);
   const [agyStatus, setAgyStatus] = useState<AntigravityStatusResponse | null>(null);
   const [loading, setLoading] = useState(true);
 
@@ -89,6 +93,8 @@ export default function ProviderDetailPage({
           : Promise.resolve(null),
       ]);
       setConfig(cfgRes);
+  setProxyPools(cfgRes.proxyPools || []);
+  setProxyAssignment(cfgRes.proxyAssignments?.[providerId] || null);
       if (agyRes) setAgyStatus(agyRes);
       onConfigLoaded?.(cfgRes);
       const found = cfgRes.providers.find((p) => p.id === providerId);
@@ -952,7 +958,41 @@ export default function ProviderDetailPage({
             )}
           </div>
 
-          {provider.supportsProxy !== false && (
+          <div className="pt-4 border-t border-border-subtle flex flex-col gap-3">
+  <h4 className="text-sm font-semibold text-text-main">Proxy Pool Assignment</h4>
+  <div className="grid gap-3 md:grid-cols-[1fr_1fr_auto] md:items-end">
+  <label className="flex flex-col gap-1.5 text-sm font-medium text-text-main">
+  Proxy pool
+  <select value={proxyAssignment?.poolId || ""} onChange={(event) => setProxyAssignment((current) => ({ poolId: event.target.value, strategy: current?.strategy || "round-robin" }))} className="w-full py-2.5 px-3 text-sm bg-surface-2 border border-transparent rounded-[10px] text-text-main focus:outline-none focus:ring-2 focus:ring-brand-500/30">
+  <option value="">None (direct)</option>
+  {proxyPools.map((pool) => <option key={pool.id} value={pool.id}>{pool.name}{pool.enabled ? "" : " (disabled)"}</option>)}
+  </select>
+  </label>
+  <label className="flex flex-col gap-1.5 text-sm font-medium text-text-main">
+  Rotation strategy
+  <select value={proxyAssignment?.strategy || "round-robin"} onChange={(event) => setProxyAssignment((current) => ({ poolId: current?.poolId || "", strategy: event.target.value as "none" | "round-robin" | "random" }))} className="w-full py-2.5 px-3 text-sm bg-surface-2 border border-transparent rounded-[10px] text-text-main focus:outline-none focus:ring-2 focus:ring-brand-500/30">
+  <option value="round-robin">Round-robin</option>
+  <option value="random">Random</option>
+  <option value="none">First enabled proxy only</option>
+  </select>
+  </label>
+  <Button size="sm" loading={savingProxyAssignment} onClick={async () => {
+    setSavingProxyAssignment(true);
+    try {
+      const result = await apiFetch<{ assignment: { poolId: string; strategy: "none" | "round-robin" | "random" } | null }>(`/api/admin/providers/${encodeURIComponent(provider.id)}/proxy-assignment`, { method: "POST", body: JSON.stringify({ poolId: proxyAssignment?.poolId || "", strategy: proxyAssignment?.strategy || "round-robin" }) });
+      setProxyAssignment(result.assignment);
+      notify("success", result.assignment ? "Proxy pool assigned to provider" : "Provider uses direct egress");
+    } catch (err: any) {
+      notify("error", err.message || "Failed to save proxy assignment");
+    } finally {
+      setSavingProxyAssignment(false);
+    }
+  }}>Save</Button>
+  </div>
+  <p className="text-xs text-text-muted">Connections can inherit this assignment, select their own pool, or force direct egress.</p>
+  </div>
+
+  {provider.supportsProxy !== false && (
             <div className="pt-4 border-t border-border-subtle flex flex-col gap-3">
               <Input
                 label={t("providers.proxyLabel")}
