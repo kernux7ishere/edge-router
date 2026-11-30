@@ -483,7 +483,7 @@ export default function EndpointPage() {
               return (
                 <div
                   key={vk.id}
-                  className={`py-4 flex items-start justify-between gap-3 ${
+                  className={`py-4 flex flex-wrap items-start justify-between gap-3 ${
                     vk.enabled ? "" : "opacity-60"
                   }`}
                 >
@@ -548,84 +548,6 @@ export default function EndpointPage() {
                     <p className="text-xs text-text-muted mt-1">
                       Created {new Date(vk.createdAt).toLocaleDateString()}
                     </p>
-
-                    {restricted && (
-                      <div className="mt-2.5 rounded-lg border border-border-subtle bg-surface-2/40 px-2.5 py-2">
-                        <div className="flex items-center gap-1.5 min-w-0">
-                          <span className="material-symbols-outlined text-[14px] text-text-muted shrink-0">
-                            smart_toy
-                          </span>
-                          <span className="text-[11px] font-medium text-text-muted truncate">
-                            {t("endpoint.allowedModels", { count: keyModels.length })}
-                          </span>
-                          {canExpandModels && (
-                            <button
-                              type="button"
-                              onClick={() => toggleModelVisibility(vk.id)}
-                              className="ml-auto p-0.5 rounded text-text-muted hover:text-primary hover:bg-surface transition-colors cursor-pointer shrink-0"
-                              title={
-                                modelsExpanded
-                                  ? t("endpoint.hideAllModels")
-                                  : t("endpoint.showAllModels")
-                              }
-                              aria-label={
-                                modelsExpanded
-                                  ? t("endpoint.hideAllModels")
-                                  : t("endpoint.showAllModels")
-                              }
-                            >
-                              <span className="material-symbols-outlined text-[14px]">
-                                {modelsExpanded ? "visibility_off" : "visibility"}
-                              </span>
-                            </button>
-                          )}
-                        </div>
-
-                        {keyModels.length === 0 ? (
-                          <p className="mt-1 text-[11px] text-text-muted">
-                            {t("endpoint.noAllowedModels")}
-                          </p>
-                        ) : (
-                          <div
-                            className={`mt-1.5 flex flex-wrap gap-1 ${
-                              modelsExpanded
-                                ? "max-h-44 overflow-y-auto custom-scrollbar pr-1"
-                                : ""
-                            }`}
-                          >
-                            {previewModels.map((model) => {
-                              const { label, path } = splitModelValue(model);
-                              const combo = combos.find((c) => c.id === model);
-                              return (
-                                <span
-                                  key={model}
-                                  className="inline-flex min-w-0 items-center gap-1 rounded-md border border-border-subtle bg-surface px-1.5 py-0.5 text-[10px]"
-                                  title={model}
-                                >
-                                  <ProviderIcon
-                                    providerId={combo ? "combo" : path}
-                                    size={12}
-                                    className="shrink-0"
-                                  />
-                                  <span className="min-w-0 truncate font-mono text-text-muted">
-                                    {label}
-                                  </span>
-                                </span>
-                              );
-                            })}
-                            {!modelsExpanded && hiddenModelCount > 0 && (
-                              <button
-                                type="button"
-                                onClick={() => toggleModelVisibility(vk.id)}
-                                className="inline-flex items-center rounded-md border border-dashed border-border px-1.5 py-0.5 text-[10px] font-medium text-primary hover:border-primary/50 hover:bg-primary/5 transition-colors cursor-pointer"
-                              >
-                                {t("endpoint.moreModels", { count: hiddenModelCount })}
-                              </button>
-                            )}
-                          </div>
-                        )}
-                      </div>
-                    )}
                   </div>
 
                   <div className="flex items-center gap-1.5 shrink-0 pt-0.5">
@@ -653,6 +575,84 @@ export default function EndpointPage() {
                       <span className="material-symbols-outlined text-[18px]">delete</span>
                     </button>
                   </div>
+
+                  {restricted && (
+                    <div className="mt-2.5 w-full rounded-lg border border-border-subtle bg-surface-2/40 px-2.5 py-2">
+                      <div className="flex items-center gap-1.5 min-w-0">
+                        <span className="material-symbols-outlined text-[14px] text-text-muted shrink-0">
+                          smart_toy
+                        </span>
+                        <span className="text-[11px] font-semibold text-text-main truncate">
+                          {t("endpoint.allowedModels", { count: keyModels.length })}
+                        </span>
+                        {canExpandModels && (
+                          <button
+                            type="button"
+                            onClick={() => toggleModelVisibility(vk.id)}
+                            className="ml-auto p-0.5 rounded text-text-muted hover:text-primary hover:bg-surface transition-colors cursor-pointer shrink-0"
+                            title={
+                              modelsExpanded
+                                ? t("endpoint.hideAllModels")
+                                : t("endpoint.showAllModels")
+                            }
+                            aria-label={
+                              modelsExpanded
+                                ? t("endpoint.hideAllModels")
+                                : t("endpoint.showAllModels")
+                            }
+                          >
+                            <span className="material-symbols-outlined text-[14px]">
+                              {modelsExpanded ? "visibility_off" : "visibility"}
+                            </span>
+                          </button>
+                        )}
+                      </div>
+
+                      {keyModels.length === 0 ? (
+                        <p className="mt-1 text-[11px] text-text-muted">
+                          {t("endpoint.noAllowedModels")}
+                        </p>
+                      ) : (
+                        <div
+                          className={`mt-1.5 flex flex-wrap gap-1 ${
+                            modelsExpanded
+                              ? "max-h-44 overflow-y-auto custom-scrollbar pr-1"
+                              : ""
+                          }`}
+                        >
+                          {previewModels.map((model) => {
+                            const { label, path } = splitModelValue(model);
+                            const combo = combos.find((c) => c.id === model);
+                            return (
+                              <span
+                                key={model}
+                                className="inline-flex min-w-0 items-center gap-1 rounded-md border border-border-subtle bg-surface-2 px-1.5 py-1 text-[11px]"
+                                title={model}
+                              >
+                                <ProviderIcon
+                                  providerId={combo ? "combo" : path}
+                                  size={13}
+                                  className="shrink-0"
+                                />
+                                <span className="min-w-0 truncate font-mono font-medium text-text-main">
+                                  {label}
+                                </span>
+                              </span>
+                            );
+                          })}
+                          {!modelsExpanded && hiddenModelCount > 0 && (
+                            <button
+                              type="button"
+                              onClick={() => toggleModelVisibility(vk.id)}
+                              className="inline-flex items-center rounded-md border border-dashed border-border px-2 py-1 text-[11px] font-semibold text-primary hover:border-primary/50 hover:bg-primary/5 transition-colors cursor-pointer"
+                            >
+                              {t("endpoint.moreModels", { count: hiddenModelCount })}
+                            </button>
+                          )}
+                        </div>
+                      )}
+                    </div>
+                  )}
                 </div>
               );
             })}
