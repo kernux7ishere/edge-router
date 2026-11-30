@@ -13,7 +13,7 @@ import { executeResponsesUpstream } from "./responses";
 import { aggregateOpenAISseToJson } from "./sseAggregate";
 import type { ChatCompletionRequest } from "@/types/openai";
 
-function parseCredentialPayload(raw: string): {
+export function parseCredentialPayload(raw: string): {
   token: string;
   apiKey?: string;
   accessToken?: string;
@@ -75,7 +75,7 @@ function resolveMultiEndpointProtocol(
   return defaultProtocol;
 }
 
-function applyHeaderHooks(
+export function applyHeaderHooks(
   hooks: string[] | undefined,
   headers: Record<string, string>,
   cred: ReturnType<typeof parseCredentialPayload>,

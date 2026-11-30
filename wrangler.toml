@@ -32,6 +32,11 @@ MAX_RETRIES = "3"
 RETRY_DELAY_MS = "1000"
 CASCADE_TIMEOUT_MS = "45000"
 CACHE_TTL_SECONDS = "3600"
+# Large-body streaming fast path (payloads > 256 KiB).
+# LARGE_BODY_THRESHOLD_BYTES = "262144"
+# CF_AIG_COMPAT_URL = "https://gateway.ai.cloudflare.com/v1/<ACCOUNT>/<GATEWAY>/compat/chat/completions"
+# CF_AIG_TOKEN = ""
+# HEAVY_FALLBACK_URL = ""
 QUOTA_MAX_REQUESTS = "1000"
 QUOTA_WINDOW_SECONDS = "60"
 

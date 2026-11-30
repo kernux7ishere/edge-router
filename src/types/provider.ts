@@ -232,6 +232,16 @@ export interface EnvBindings {
   CASCADE_TIMEOUT_MS?: string;
   CACHE_TTL_SECONDS?: string;
 
+  // Large-body streaming fast path
+  /** Bodies above this many bytes bypass full JSON parsing. Default: 262144. */
+  LARGE_BODY_THRESHOLD_BYTES?: string;
+  /** Cloudflare AI Gateway compatibility endpoint for large Anthropic requests. */
+  CF_AIG_COMPAT_URL?: string;
+  /** Cloudflare AI Gateway token (sent as `cf-aig-authorization`). */
+  CF_AIG_TOKEN?: string;
+  /** Optional out-of-Worker endpoint for large bodies the fast path cannot handle. */
+  HEAVY_FALLBACK_URL?: string;
+
   // Enterprise & popular provider keys
   OPENAI_API_KEYS?: string;
   AZURE_OPENAI_API_KEYS?: string;

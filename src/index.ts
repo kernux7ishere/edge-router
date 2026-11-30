@@ -42,6 +42,8 @@ import {
 } from "./admin/auth";
 import { getAdminConfig, getAdminConfigShared, getAntigravityOAuthCredentials } from "./admin/store";
 import { hasGatewayFields, rawBodyMayNeedLiteCompression } from "./routing/rawBody";
+import { prepareChatRequestBody } from "./routing/largeBody";
+import { tryLargeBodyFastPath } from "./routing/largeFastPath";
 import type { AnthropicMessagesRequest } from "./types/anthropic";
 import type { ChatCompletionRequest } from "./types/openai";
 import type { EnvBindings } from "./types/provider";
@@ -230,9 +232,40 @@ app.get("/v1/models", async (c) => {
 // POST /v1/chat/completions
 app.post("/v1/chat/completions", async (c) => {
   try {
+    const principal = c.get("principal") as import("./admin/auth").AuthPrincipal | null | undefined;
+    const adminCfg = c.get("adminConfig") ?? (await getAdminConfigShared(c.env));
+    if (adminCfg.customProviders) {
+      for (const cp of Object.values(adminCfg.customProviders)) {
+        registerCustomProvider(cp.id, cp as any);
+      }
+    }
+
+    // Large bodies avoid a full JSON.parse/JSON.stringify round-trip. The
+    // helper peeks a bounded head/tail and hands the stream back untouched; if
+    // the request is not eligible, it is drained and the normal path runs.
+    const configuredThreshold = Number(c.env.LARGE_BODY_THRESHOLD_BYTES);
+    const prepared = await prepareChatRequestBody(c.req.raw, {
+      thresholdBytes:
+        Number.isFinite(configuredThreshold) && configuredThreshold > 0
+          ? configuredThreshold
+          : undefined,
+    });
+    if (prepared.kind === "large") {
+      const fast = await tryLargeBodyFastPath({
+        env: c.env,
+        adminCfg,
+        principal: principal as any,
+        ctx: safeExecutionCtx(c),
+        body: prepared.body,
+        requestHeaders: c.req.raw.headers,
+      });
+      if (fast) return fast;
+    }
+
     // Read once as text: parsing from this string (instead of a second
     // c.req.json()) lets large, unmodified payloads be forwarded verbatim.
-    const rawText = await c.req.text();
+    const rawText =
+      prepared.kind === "small" ? prepared.text : await prepared.body.readAllText();
     let body: ChatCompletionRequest;
     try {
       body = JSON.parse(rawText) as ChatCompletionRequest;
@@ -243,13 +276,6 @@ app.post("/v1/chat/completions", async (c) => {
       );
     }
 
-    const principal = c.get("principal") as import("./admin/auth").AuthPrincipal | null | undefined;
-    const adminCfg = c.get("adminConfig") ?? (await getAdminConfigShared(c.env));
-    if (adminCfg.customProviders) {
-      for (const cp of Object.values(adminCfg.customProviders)) {
-        registerCustomProvider(cp.id, cp as any);
-      }
-    }
     if (principal && body.model && !isRequestModelAllowed(body.model, adminCfg, principal)) {
       return forbidden(body.model);
     }
