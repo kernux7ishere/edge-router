@@ -197,13 +197,19 @@ export async function augmentRequestWithWebSearch(
   ragContext += "------------------------------------\nUse the information above when relevant to answer accurately.";
 
   const updatedMessages = [...request.messages];
-  const firstSystem = updatedMessages.find((m) => m.role === "system");
+  const systemIdx = updatedMessages.findIndex((m) => m.role === "system");
 
-  if (firstSystem) {
-    firstSystem.content =
-      (typeof firstSystem.content === "string"
-        ? firstSystem.content
-        : JSON.stringify(firstSystem.content)) + ragContext;
+  if (systemIdx !== -1) {
+    const firstSystem = updatedMessages[systemIdx];
+    // Replace instead of mutating: `updatedMessages` shares message objects with
+    // the caller's request, which may still be used elsewhere.
+    updatedMessages[systemIdx] = {
+      ...firstSystem,
+      content:
+        (typeof firstSystem.content === "string"
+          ? firstSystem.content
+          : JSON.stringify(firstSystem.content)) + ragContext,
+    };
   } else {
     updatedMessages.unshift({
       role: "system",

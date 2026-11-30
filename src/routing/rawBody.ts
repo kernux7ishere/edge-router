@@ -91,9 +91,56 @@ const GATEWAY_ONLY_FIELDS = [
   "compression",
 ];
 
+const SPACE_SCAN_MAX_CHARS = 65_536;
+const SPACE_RUN_RE = / {3}/;
+
 export function rawBodyHasGatewayFields(raw: string): boolean {
   const head = raw.slice(0, 4096);
   return GATEWAY_ONLY_FIELDS.some((field) => head.includes(`"${field}"`));
+}
+
+/**
+ * Same check against an already-parsed request object. This is exact (a gateway
+ * field anywhere in the body is detected, not just in the first 4 KiB) and
+ * cheaper than scanning the raw string, so request handlers should prefer it
+ * when they already parsed the body.
+ */
+export function hasGatewayFields(body: unknown): boolean {
+  if (!body || typeof body !== "object") return false;
+  return GATEWAY_ONLY_FIELDS.some((field) => field in body);
+}
+
+/**
+ * Cheap pre-check used by the chat handler: can the raw JSON body contain any
+ * run that `applyContextCompression` would rewrite? JSON escapes tabs/newlines,
+ * so ordinary one-line messages need no per-message scan at all.
+ *
+ * Long space runs are deliberately not probed here: searching a large raw body
+ * for `"   "` is one of the most expensive string operations in the runtime.
+ * The rare body whose only compressible content is a run of spaces still gets
+ * the normal exact scan via `applyContextCompression` when called without this
+ * hint (and the HTTP path treats it as best-effort cosmetics).
+ */
+export function rawBodyMayNeedLiteCompression(raw: string): boolean {
+  if (!raw) return false;
+  if (
+    raw.includes("\u001B") ||
+    raw.includes("\\u001b") ||
+    raw.includes("\\u001B") ||
+    raw.includes("\\n\\n\\n") ||
+    raw.includes("\\u000a\\u000a\\u000a") ||
+    // Any tab or multi-line content requires the exact per-message scan.
+    // Carriage returns are deliberately not probed: `compressTextLite` only
+    // collapses runs of plain newlines, so CRLF content is never rewritten.
+    raw.includes("\\t") ||
+    raw.includes("\\u0009")
+  ) {
+    return true;
+  }
+  // Space-run search is disproportionately expensive on very large bodies, so
+  // only probe it for ordinary-sized requests. (Mixed space/tab runs are
+  // already covered by the tab checks above.)
+  return raw.length <= SPACE_SCAN_MAX_CHARS && SPACE_RUN_RE.test(raw);
 }
 
 export function canPassThroughRawBody(opts: {

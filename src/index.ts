@@ -40,8 +40,8 @@ import {
   isModelAllowed,
   isPrincipalRestricted,
 } from "./admin/auth";
-import { getAdminConfig, getAntigravityOAuthCredentials } from "./admin/store";
-import { rawBodyHasGatewayFields } from "./routing/rawBody";
+import { getAdminConfig, getAdminConfigShared, getAntigravityOAuthCredentials } from "./admin/store";
+import { hasGatewayFields, rawBodyMayNeedLiteCompression } from "./routing/rawBody";
 import type { AnthropicMessagesRequest } from "./types/anthropic";
 import type { ChatCompletionRequest } from "./types/openai";
 import type { EnvBindings } from "./types/provider";
@@ -101,7 +101,7 @@ app.use("/v1/*", async (c, next) => {
   const token = extractBearer(c);
   // Fetch the config once and share it with the handler via context, so the
   // same request does not clone the config several times.
-  const cfg = await getAdminConfig(c.env);
+  const cfg = await getAdminConfigShared(c.env);
   const principal = await resolvePrincipal(c, token, cfg);
   if (!principal) return unauthorized();
   c.set("principal", principal);
@@ -119,7 +119,7 @@ app.use("/api/oauth/*", async (c, next) => {
 
 // AUTH MIDDLEWARE — /api/mcp/*
 app.use("/api/mcp/*", async (c, next) => {
-  const cfg = await getAdminConfig(c.env);
+  const cfg = await getAdminConfigShared(c.env);
   const mcpEnabled = cfg.gatewaySettings?.enableMcpServer ?? c.env.ENABLE_MCP_SERVER === "true";
   if (!mcpEnabled) {
     return c.json(
@@ -162,7 +162,7 @@ app.get("/health", (c) =>
 
 // GET /v1/models
 app.get("/v1/models", async (c) => {
-  const adminCfg = c.get("adminConfig") ?? (await getAdminConfig(c.env));
+  const adminCfg = c.get("adminConfig") ?? (await getAdminConfigShared(c.env));
   const principal = c.get("principal") as import("./admin/auth").AuthPrincipal | null | undefined;
 
   const comboModels = Object.values(adminCfg.combos)
@@ -244,7 +244,7 @@ app.post("/v1/chat/completions", async (c) => {
     }
 
     const principal = c.get("principal") as import("./admin/auth").AuthPrincipal | null | undefined;
-    const adminCfg = c.get("adminConfig") ?? (await getAdminConfig(c.env));
+    const adminCfg = c.get("adminConfig") ?? (await getAdminConfigShared(c.env));
     if (adminCfg.customProviders) {
       for (const cp of Object.values(adminCfg.customProviders)) {
         registerCustomProvider(cp.id, cp as any);
@@ -265,12 +265,15 @@ app.post("/v1/chat/completions", async (c) => {
     }
     body = await augmentRequestWithWebSearch(body, c.env);
     if (compressionEnabled && body.compression !== false) {
-      body = applyContextCompression(body, body.output_style || defaultStyle);
+      const skipLite = !rawBodyMayNeedLiteCompression(rawText);
+      body = applyContextCompression(body, body.output_style || defaultStyle, skipLite);
     }
 
     // Only forward the raw string when nothing above replaced the request
     // object; the cascade/adapter still verify single-candidate + plain-OpenAI.
-    const bodyUnchanged = body === parsedBody && !rawBodyHasGatewayFields(rawText);
+    // Inspect the parsed object (not just the raw head) so a gateway-only field
+    // anywhere in the body is detected.
+    const bodyUnchanged = body === parsedBody && !hasGatewayFields(parsedBody);
     return await dispatchWithCascade(
       body,
       c.env,
@@ -278,6 +281,7 @@ app.post("/v1/chat/completions", async (c) => {
       principal as any,
       adminCfg,
       bodyUnchanged ? rawText : undefined,
+      true,
     );
   } catch (err: unknown) {
     const msg = err instanceof Error ? err.message : String(err);
@@ -293,7 +297,7 @@ app.post("/v1/messages", async (c) => {
   try {
     const body = (await c.req.json()) as AnthropicMessagesRequest;
     const principal = c.get("principal") as import("./admin/auth").AuthPrincipal | null | undefined;
-    const adminCfg = await getAdminConfig(c.env);
+    const adminCfg = c.get("adminConfig") ?? (await getAdminConfigShared(c.env));
     if (adminCfg.customProviders) {
       for (const cp of Object.values(adminCfg.customProviders)) {
         registerCustomProvider(cp.id, cp as any);
@@ -304,7 +308,15 @@ app.post("/v1/messages", async (c) => {
     }
     const openAIBody = formatAnthropicToOpenAI(body);
     const stream = body.stream ?? false;
-    const response = await dispatchWithCascade(openAIBody, c.env, safeExecutionCtx(c) as any, principal as any);
+    const response = await dispatchWithCascade(
+      openAIBody,
+      c.env,
+      safeExecutionCtx(c) as any,
+      principal as any,
+      adminCfg,
+      undefined,
+      true,
+    );
     if (!response.ok && response.status === 403) {
       return response;
     }
@@ -331,7 +343,7 @@ app.post("/v1/responses", async (c) => {
   const body = (await c.req.json()) as Record<string, unknown>;
   const principal = c.get("principal") as import("./admin/auth").AuthPrincipal | null | undefined;
   const model = body.model as string;
-  const adminCfg = await getAdminConfig(c.env);
+  const adminCfg = c.get("adminConfig") ?? (await getAdminConfigShared(c.env));
   if (adminCfg.customProviders) {
     for (const cp of Object.values(adminCfg.customProviders)) {
       registerCustomProvider(cp.id, cp as any);
@@ -349,7 +361,7 @@ app.post("/v1/responses", async (c) => {
     max_tokens: (body.max_output_tokens as number | undefined) || (body.max_tokens as number | undefined),
     stream: body.stream as boolean | undefined,
   };
-  return dispatchWithCascade(chatReq, c.env, safeExecutionCtx(c) as any, principal as any);
+  return dispatchWithCascade(chatReq, c.env, safeExecutionCtx(c) as any, principal as any, adminCfg, undefined, true);
 });
 
 // POST /v1/search
@@ -366,7 +378,7 @@ app.post("/v1/search", async (c) => {
 // POST /v1/web/fetch
 app.post("/v1/web/fetch", async (c) => {
   try {
-    const cfg = await getAdminConfig(c.env);
+    const cfg = await getAdminConfigShared(c.env);
     const jinaEnabled = cfg.gatewaySettings?.enableJinaReader ?? c.env.ENABLE_JINA_READER !== "false";
     if (!jinaEnabled) {
       return c.json({ error: { message: "Web fetch (Jina Reader) is disabled in Settings." } }, 404);

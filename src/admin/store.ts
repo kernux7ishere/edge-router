@@ -270,13 +270,22 @@ function deriveModelConfigSignature(cfg?: Partial<AdminConfig>): string {
 
 
 const defaultCombosCache = new Map<string, Record<string, ComboConfig>>();
+// Identity front-cache for the shared request config (see store.getAdminConfigShared).
+const defaultCombosByConfig = new WeakMap<object, Record<string, ComboConfig>>();
 
 export function buildDefaultCombos(adminCfg?: Partial<AdminConfig>): Record<string, ComboConfig> {
   // Memoize: this is called from mergeCombos() on every config cache miss and
   // rebuilds two full sorts over the whole catalog.
+  if (adminCfg) {
+    const byIdentity = defaultCombosByConfig.get(adminCfg);
+    if (byIdentity) return byIdentity;
+  }
   const cacheKey = deriveModelConfigSignature(adminCfg);
   const cachedCombos = defaultCombosCache.get(cacheKey);
-  if (cachedCombos) return cachedCombos;
+  if (cachedCombos) {
+    if (adminCfg) defaultCombosByConfig.set(adminCfg, cachedCombos);
+    return cachedCombos;
+  }
 
   const allModels = listAllAvailableModels(adminCfg as AdminConfig | undefined);
 
@@ -360,6 +369,7 @@ export function buildDefaultCombos(adminCfg?: Partial<AdminConfig>): Record<stri
   };
 
   defaultCombosCache.set(cacheKey, result);
+  if (adminCfg) defaultCombosByConfig.set(adminCfg, result);
   return result;
 }
 
@@ -682,15 +692,21 @@ export async function migrateAdminConfigToV2(
   return true;
 }
 
-export async function getAdminConfig(env: EnvBindings): Promise<AdminConfig> {
+/**
+ * Loads (and memoizes) the canonical config object. The returned object is
+ * shared and must be treated as read-only: request hot paths use it directly to
+ * avoid cloning on every call, while `getAdminConfig` keeps returning an
+ * isolated clone for admin mutators.
+ */
+async function loadAdminConfig(env: EnvBindings): Promise<AdminConfig> {
   const now = Date.now();
-  if (cache && now - cache.ts < CACHE_TTL_MS) return cloneConfigShallow(cache.data);
+  if (cache && now - cache.ts < CACHE_TTL_MS) return cache.data;
 
   const kv = env.OMNI_KEYS;
   if (!kv) {
     const def = cloneConfig(DEFAULT_ADMIN_CONFIG);
     cache = { data: def, ts: now };
-    return cloneConfigShallow(def);
+    return def;
   }
 
   try {
@@ -731,7 +747,7 @@ export async function getAdminConfig(env: EnvBindings): Promise<AdminConfig> {
       }
 
       cache = { data: merged, ts: now };
-      return cloneConfigShallow(merged);
+      return merged;
     }
   } catch {
     // corrupted JSON — fall through to default
@@ -739,7 +755,21 @@ export async function getAdminConfig(env: EnvBindings): Promise<AdminConfig> {
 
   const def = cloneConfig(DEFAULT_ADMIN_CONFIG);
   cache = { data: def, ts: now };
-  return cloneConfigShallow(def);
+  return def;
+}
+
+/** Returns an isolated copy. Use this in admin mutators. */
+export async function getAdminConfig(env: EnvBindings): Promise<AdminConfig> {
+  return cloneConfigShallow(await loadAdminConfig(env));
+}
+
+/**
+ * Returns the shared, read-only config for request hot paths. Never mutate the
+ * result: the same object is handed to every request until the cache expires.
+ * Stable object identity is also what lets the model/candidate caches work.
+ */
+export async function getAdminConfigShared(env: EnvBindings): Promise<AdminConfig> {
+  return loadAdminConfig(env);
 }
 
 export async function saveAdminConfig(env: EnvBindings, cfg: AdminConfig): Promise<void> {

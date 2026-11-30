@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import app from "@/index";
 import { invalidateCache, mutateAdminConfig, setStoredProviderCredentials } from "@/admin/store";
-import { peekRequestMeta, rewriteRawModel, canPassThroughRawBody, rawBodyHasGatewayFields } from "@/routing/rawBody";
+import { peekRequestMeta, rewriteRawModel, canPassThroughRawBody, rawBodyHasGatewayFields, hasGatewayFields, rawBodyMayNeedLiteCompression } from "@/routing/rawBody";
 import type { EnvBindings } from "@/types/provider";
 
 function createMockEnv(): { env: EnvBindings; kvStore: Record<string, string> } {
@@ -62,6 +62,17 @@ describe("gateway-only field guard", () => {
   expect(rawBodyHasGatewayFields('{"model":"x","routing_strategy":"cost"}')).toBe(true);
   expect(rawBodyHasGatewayFields('{"model":"x","compression":false}')).toBe(true);
   expect(rawBodyHasGatewayFields('{"model":"x","messages":[]}')).toBe(false);
+  });
+
+  it("parsed-object guard sees gateway fields past the raw head window", () => {
+  expect(hasGatewayFields({ model: "x", output_style: "concise" })).toBe(true);
+  expect(hasGatewayFields({ model: "x", messages: [] })).toBe(false);
+  expect(hasGatewayFields(null)).toBe(false);
+  });
+
+  it("does not request a compression scan for CRLF-only content", () => {
+  expect(rawBodyMayNeedLiteCompression('{"model":"x","messages":[{"content":"a\\r\\nb"}]}')).toBe(false);
+  expect(rawBodyMayNeedLiteCompression('{"model":"x","messages":[{"content":"a\\n\\n\\nb"}]}')).toBe(true);
   });
 });
 
@@ -169,5 +180,22 @@ describe("fast path forwards the raw body", () => {
   const { env } = await setup();
   const res = await app.request("/v1/chat/completions", { method: "POST", headers: auth, body: "{not json" }, env);
   expect(res.status).toBe(400);
+  });
+
+  it("strips a gateway field that appears past the raw head window", async () => {
+  const { env, sent } = await setup();
+  // The huge message pushes `routing_strategy` beyond the 4 KiB head scan, so
+  // the request must fall back to re-serialization instead of leaking it.
+  const raw = JSON.stringify({
+  model: "coarena/deepseek-v4-1-flash-1017",
+  messages: [{ role: "user", content: "x".repeat(5000) }],
+  stream: false,
+  routing_strategy: "priority",
+  });
+  const res = await app.request("/v1/chat/completions", { method: "POST", headers: auth, body: raw }, env);
+  expect(res.status).toBe(200);
+  const forwarded = JSON.parse(sent[0]);
+  expect(forwarded.routing_strategy).toBeUndefined();
+  expect(forwarded.model).toBe("deepseek-v4-1-flash-1017");
   });
 });

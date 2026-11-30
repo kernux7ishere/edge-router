@@ -3,25 +3,22 @@ import type { OutputStyle } from "@/types/provider";
 
 /**
  * Applies context compression and output style injection to chat requests.
+ *
+ * `skipLiteCompression` lets a caller that already inspected the raw request
+ * (e.g. the chat handler) skip the per-message whitespace scan when the raw
+ * body cannot contain any compressible run.
  */
 export function applyContextCompression(
   request: ChatCompletionRequest,
-  outputStyle?: OutputStyle | string
+  outputStyle?: OutputStyle | string,
+  skipLiteCompression = false
 ): ChatCompletionRequest {
-  let messages = [...request.messages];
-
-  // 1. Session deduplication (preserves user, tool, and tool_calls messages)
-  messages = deduplicateMessages(messages);
+  let messages = deduplicateMessages(request.messages);
 
   // 2. Lite compression (strips ANSI terminal codes and excessive whitespace).
   // Only allocate a new message object when the content actually changed;
   // otherwise reuse the original reference (avoids N object copies/request).
-  messages = messages.map((msg) => {
-    if (typeof msg.content !== "string") return msg;
-    const compressed = compressTextLite(msg.content);
-    if (compressed === msg.content) return msg;
-    return { ...msg, content: compressed };
-  });
+  if (!skipLiteCompression) messages = compressMessagesLite(messages);
 
   // 3. Output style injection into system prompt
   const style = outputStyle || request.output_style || "none";
@@ -31,12 +28,7 @@ export function applyContextCompression(
 
   // If no message was dropped or rewritten, return the original request object
   // so callers can cheaply detect "unchanged" (enables the raw-body fast path).
-  if (
-    messages.length === request.messages.length &&
-    messages.every((m, i) => m === request.messages[i])
-  ) {
-    return request;
-  }
+  if (messages === request.messages) return request;
 
   return {
     ...request,
@@ -45,51 +37,80 @@ export function applyContextCompression(
 }
 
 function deduplicateMessages(messages: ChatMessage[]): ChatMessage[] {
-  const result: ChatMessage[] = [];
-  // Per-role Sets keyed by the content string itself. V8 hashes map keys
-  // lazily and compares identical strings fast, so this avoids the previous
-  // slice(0,64)+slice(-64)+hashString work per long message (~0.5ms/400msgs).
+  // Per-role sets keyed by content. Results are materialised lazily: the common
+  // case (no duplicates) returns the original array without allocating.
+  let result: ChatMessage[] | null = null;
   const seenByRole = new Map<string, Set<string>>();
 
-  for (const msg of messages) {
-  if (msg.role === "user") {
-  result.push(msg);
-  continue;
+  for (let i = 0; i < messages.length; i++) {
+    const msg = messages[i];
+
+    if (msg.role === "user") {
+      if (result) result.push(msg);
+      continue;
+    }
+
+    const hasToolCalls = Array.isArray((msg as any).tool_calls) && (msg as any).tool_calls.length > 0;
+    if (msg.role === "tool" || hasToolCalls) {
+      if (result) result.push(msg);
+      continue;
+    }
+
+    const contentStr = typeof msg.content === "string" ? msg.content : JSON.stringify(msg.content);
+    let seen = seenByRole.get(msg.role);
+    if (!seen) {
+      seen = new Set<string>();
+      seenByRole.set(msg.role, seen);
+    }
+
+    if (seen.has(contentStr)) {
+      if (!result) result = messages.slice(0, i);
+    } else {
+      seen.add(contentStr);
+      if (result) result.push(msg);
+    }
   }
 
-  const hasToolCalls = Array.isArray((msg as any).tool_calls) && (msg as any).tool_calls.length > 0;
-  if (msg.role === "tool" || hasToolCalls) {
-  result.push(msg);
-  continue;
-  }
-
-  const contentStr = typeof msg.content === "string" ? msg.content : JSON.stringify(msg.content);
-  let seen = seenByRole.get(msg.role);
-  if (!seen) {
-  seen = new Set<string>();
-  seenByRole.set(msg.role, seen);
-  }
-  if (!seen.has(contentStr)) {
-  seen.add(contentStr);
-  result.push(msg);
-  }
-  }
-
-  return result;
+  return result ?? messages;
 }
 
-// One combined sentinel test instead of three sequential `indexOf` scans over
-// the full string (which cost ~0.7ms for a 400-message payload). Only when a
-// sentinel is present do we run the (more expensive) replacements.
-const LITE_SENTINEL = /\u001B|[ \t]{3,}|\n{3,}/;
+// Cheap native substring scans replace the old alternation regex, which was the
+// single biggest per-request cost for large multi-message bodies (it scanned
+// every character of every message).
+const ESC = "\u001B";
+const SPACES_TEST = /[ \t]{3,}/;
 const ANSI_RE = /\u001B\[[0-9;]*[a-zA-Z]/g;
 const SPACES_RE = /[ \t]{3,}/g;
 const NEWLINES_RE = /\n{3,}/g;
 
+function compressMessagesLite(messages: ChatMessage[]): ChatMessage[] {
+  let next: ChatMessage[] | null = null;
+  for (let i = 0; i < messages.length; i++) {
+    const msg = messages[i];
+    if (typeof msg.content !== "string") continue;
+    const compressed = compressTextLite(msg.content);
+    if (compressed === msg.content) continue;
+    if (!next) next = messages.slice();
+    next[i] = { ...msg, content: compressed };
+  }
+  return next ?? messages;
+}
+
 function compressTextLite(text: string): string {
   if (!text || text.length < 50) return text;
-  if (!LITE_SENTINEL.test(text)) return text;
-  return text.replace(ANSI_RE, "").replace(SPACES_RE, "  ").replace(NEWLINES_RE, "\n\n");
+
+  const hasAnsi = text.indexOf(ESC) !== -1;
+  const hasNewlines = text.indexOf("\n\n\n") !== -1;
+  // A regex test over each (small) message is consistently faster than
+  // `indexOf("   ")` on V8, and also catches mixed space/tab runs.
+  const hasSpaces = SPACES_TEST.test(text);
+  if (!hasAnsi && !hasSpaces && !hasNewlines) return text;
+
+  let out = text;
+  if (hasAnsi) out = out.replace(ANSI_RE, "");
+  if (hasSpaces) out = out.replace(SPACES_RE, "  ");
+  if (hasNewlines) out = out.replace(NEWLINES_RE, "\n\n");
+  return out;
 }
 
 function injectOutputStyle(messages: ChatMessage[], style: string): ChatMessage[] {

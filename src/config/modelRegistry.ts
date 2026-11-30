@@ -938,6 +938,9 @@ function buildAvailableModels(adminCfg?: AdminConfig): ModelEntry[] {
  * avoid rebuilding the whole 90+ provider catalog on every call.
  */
 let availableModelsCache: { key: string; models: ModelEntry[] } | null = null;
+// Hot path: request handlers reuse the same (read-only) config object for the
+// whole 5s cache window, so identity is enough to skip the signature build.
+const availableModelsByConfig = new WeakMap<object, ModelEntry[]>();
 
 export function listAllAvailableModels(adminCfg?: AdminConfig): ModelEntry[] {
   if (!adminCfg) {
@@ -946,6 +949,9 @@ export function listAllAvailableModels(adminCfg?: AdminConfig): ModelEntry[] {
   }
   return availableModelsCache.models;
   }
+
+  const byIdentity = availableModelsByConfig.get(adminCfg);
+  if (byIdentity) return byIdentity;
 
   const key = [
   JSON.stringify(adminCfg.providerStates ?? {}),
@@ -956,10 +962,12 @@ export function listAllAvailableModels(adminCfg?: AdminConfig): ModelEntry[] {
   ].join("|");
 
   if (availableModelsCache && availableModelsCache.key === key) {
+  availableModelsByConfig.set(adminCfg, availableModelsCache.models);
   return availableModelsCache.models;
   }
   const models = buildAvailableModels(adminCfg);
   availableModelsCache = { key, models };
+  availableModelsByConfig.set(adminCfg, models);
   return models;
 }
 

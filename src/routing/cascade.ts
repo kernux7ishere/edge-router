@@ -3,14 +3,14 @@ import { executeProviderRequest } from "@/adapters/dispatch";
 import { markKeyModelUnavailable, markKeyRateLimited, selectCredentialForAttempt } from "./keyPool";
 import { resolveRequestProxy } from "./proxyResolver";
 import { classifyUpstreamFailure } from "./errorScope";
-import { getAdminConfig } from "@/admin/store";
+import { getAdminConfigShared } from "@/admin/store";
 import { getProviderConfig, registerCustomProvider, PROVIDER_REGISTRY } from "@/config/providers";
 import { normalizeProviderId } from "@/config/providerAliases";
 import { applyRoutingStrategy, recordCandidateSuccess, type TargetCandidate } from "./strategies";
 import { injectToolCallingPrompt, postProcessEmulatedResponse, completionToSSE } from "@/adapters/toolEmulation";
 import { withDeadline, UpstreamTimeout, boundedInt } from "./resilience";
 import { enforceRateLimit } from "./rateLimiter";
-import { getCachedResponse, cacheResponse } from "./responseCache";
+import { getCachedResponse, cacheResponse, isRequestCacheable } from "./responseCache";
 import { recordUsage, checkBudget } from "./costTracker";
 import { isProviderAvailable, recordProviderFailure, recordProviderSuccess } from "./circuitBreaker";
 import type { ChatCompletionRequest } from "@/types/openai";
@@ -32,19 +32,23 @@ function isCandidateAllowed(provider: string, modelName: string, adminCfg?: Admi
   return true;
 }
 
-export function resolveCandidates(
-  request: ChatCompletionRequest,
-  adminCfg?: AdminConfig,
-  principal?: AuthPrincipal | null
-): { candidates: TargetCandidate[]; comboStrategy?: string } {
-  const model = (request.model || "").trim();
-  if (!model) return { candidates: [] };
+interface CandidateEntry {
+  candidates: TargetCandidate[];
+  comboStrategy?: string;
+  combo: boolean;
+}
 
+/**
+ * Per-config candidate memo. `adminCfg` identity is stable between config
+ * writes (see getAdminConfigShared), so repeated requests for the same model —
+ * and the double resolution done by restricted-model checks — skip the full
+ * ~90-provider catalog scan.
+ */
+const candidateCache = new WeakMap<object, Map<string, CandidateEntry>>();
+
+function computeCandidates(model: string, adminCfg?: AdminConfig): CandidateEntry {
   // 1. Smart combos
   if (adminCfg?.combos?.[model]?.enabled) {
-    if (principal && !isModelAllowed(principal, model)) {
-      return { candidates: [] };
-    }
     const combo = adminCfg.combos[model];
     const validTargets = combo.targets
       .filter((t) => isCandidateAllowed(t.provider, t.model, adminCfg))
@@ -62,16 +66,14 @@ export function resolveCandidates(
     return {
       candidates: validTargets,
       comboStrategy: combo.strategy,
+      combo: true,
     };
   }
 
   // 2. Explicit Cloudflare Workers AI prefix (@cf/...)
   if (model.startsWith("@cf/")) {
     const provider = "cloudflare-ai";
-    if (
-      isCandidateAllowed(provider, model, adminCfg) &&
-      (!principal || isModelAllowed(principal, model, provider))
-    ) {
+    if (isCandidateAllowed(provider, model, adminCfg)) {
       const enriched = enrichModelMetadata(provider, model);
       return {
         candidates: [
@@ -83,9 +85,10 @@ export function resolveCandidates(
             cost: enriched.pricing?.input_per_million ?? 0,
           },
         ],
+        combo: false,
       };
     }
-    return { candidates: [] };
+    return { candidates: [], combo: false };
   }
 
   // 3. Gateway prefix vs model namespace disambiguation:
@@ -105,26 +108,25 @@ export function resolveCandidates(
       const subModel = model.slice(slashIdx + 1);
 
       const isCustomGenericProvider =
-      Boolean(adminCfg?.customProviders?.[providerId]) && !PROVIDER_REGISTRY[providerId];
+        Boolean(adminCfg?.customProviders?.[providerId]) && !PROVIDER_REGISTRY[providerId];
 
       // Memoized built-in catalog Set + tiny custom arrays: avoids rebuilding a
       // fresh spread array and doing two O(n) `includes` scans per resolution.
       const registrySet = getProviderModelSet(providerId);
       const extraCustom = [
-      ...(adminCfg?.customModels?.[providerId] || []),
-      ...(adminCfg?.customProviders?.[providerId]?.models || []),
+        ...(adminCfg?.customModels?.[providerId] || []),
+        ...(adminCfg?.customProviders?.[providerId]?.models || []),
       ];
       const hasModel = (id: string) => registrySet.has(id) || extraCustom.includes(id);
 
       const subModelInCatalog =
-      isCustomGenericProvider || hasModel(subModel) || hasModel(model);
+        isCustomGenericProvider || hasModel(subModel) || hasModel(model);
 
       if (subModelInCatalog) {
         const normalizedModel = providerId === rawPrefix ? model : `${providerId}/${subModel}`;
         if (
           isCandidateAllowed(providerId, model, adminCfg) &&
-          isCandidateAllowed(providerId, subModel, adminCfg) &&
-          (!principal || isModelAllowed(principal, normalizedModel, providerId))
+          isCandidateAllowed(providerId, subModel, adminCfg)
         ) {
           const enriched = enrichModelMetadata(providerId, subModel);
           return {
@@ -137,9 +139,10 @@ export function resolveCandidates(
                 cost: enriched.pricing?.input_per_million ?? 0,
               },
             ],
+            combo: false,
           };
         }
-        return { candidates: [] };
+        return { candidates: [], combo: false };
       }
     }
   }
@@ -157,46 +160,84 @@ export function resolveCandidates(
   const matches: Array<{ provider: string; model: string; cost: number }> = [];
 
   if (!namespaced && adminCfg?.customProviders) {
-  for (const [cpId, cp] of Object.entries(adminCfg.customProviders)) {
-  if (!isCandidateAllowed(cpId, model, adminCfg)) continue;
-  if (principal && !isModelAllowed(principal, model, cpId)) continue;
-  const allModels = [...(cp.models || []), ...(adminCfg.customModels?.[cpId] || [])];
-  if (allModels.includes(model)) {
-  matches.push({ provider: cpId, model, cost: cp.costPerMillionInput ?? 0 });
-  }
-  }
+    for (const [cpId, cp] of Object.entries(adminCfg.customProviders)) {
+      if (!isCandidateAllowed(cpId, model, adminCfg)) continue;
+      const allModels = [...(cp.models || []), ...(adminCfg.customModels?.[cpId] || [])];
+      if (allModels.includes(model)) {
+        matches.push({ provider: cpId, model, cost: cp.costPerMillionInput ?? 0 });
+      }
+    }
   }
 
   // Reuse a Set of provider ids that serve built-in catalogs so the per-provider
   // lookup is O(1) instead of rebuilding arrays and scanning with `includes`.
   for (const pId of Object.keys(PROVIDER_REGISTRY)) {
-  if (!isCandidateAllowed(pId, model, adminCfg)) continue;
-  if (principal && !isModelAllowed(principal, model, pId)) continue;
+    if (!isCandidateAllowed(pId, model, adminCfg)) continue;
 
-  const registrySet = getProviderModelSet(pId);
-  const customModels = adminCfg?.customModels?.[pId];
-  const inCustom = customModels ? customModels.includes(model) : false;
-  if (registrySet.has(model) || inCustom) {
-  const enriched = enrichModelMetadata(pId, model);
-  matches.push({ provider: pId, model, cost: enriched.pricing?.input_per_million ?? 0 });
-  if (namespaced) break;
-  }
+    const registrySet = getProviderModelSet(pId);
+    const customModels = adminCfg?.customModels?.[pId];
+    const inCustom = customModels ? customModels.includes(model) : false;
+    if (registrySet.has(model) || inCustom) {
+      const enriched = enrichModelMetadata(pId, model);
+      matches.push({ provider: pId, model, cost: enriched.pricing?.input_per_million ?? 0 });
+      if (namespaced) break;
+    }
   }
 
-  if (matches.length > 0) {
   return {
-  candidates: matches.map((match) => ({
-  provider: match.provider,
-  model: match.model,
-  weight: 1,
-  priority: 1,
-  cost: match.cost,
-  })),
+    candidates: matches.map((match) => ({
+      provider: match.provider,
+      model: match.model,
+      weight: 1,
+      priority: 1,
+      cost: match.cost,
+    })),
+    combo: false,
   };
+}
+
+export function resolveCandidates(
+  request: ChatCompletionRequest,
+  adminCfg?: AdminConfig,
+  principal?: AuthPrincipal | null
+): { candidates: TargetCandidate[]; comboStrategy?: string } {
+  const model = (request.model || "").trim();
+  if (!model) return { candidates: [] };
+
+  let entry: CandidateEntry;
+  if (adminCfg) {
+    let byModel = candidateCache.get(adminCfg);
+    if (!byModel) {
+      byModel = new Map<string, CandidateEntry>();
+      candidateCache.set(adminCfg, byModel);
+    }
+    const cached = byModel.get(model);
+    if (cached) {
+      entry = cached;
+    } else {
+      entry = computeCandidates(model, adminCfg);
+      // A config can legitimately see many distinct model ids; keep the cache
+      // bounded for long-lived isolates.
+      if (byModel.size >= 2048) byModel.clear();
+      byModel.set(model, entry);
+    }
+  } else {
+    entry = computeCandidates(model, undefined);
   }
 
-  // 5. No silent fallback to gpt-4o: return empty list -> 400 Bad Request
-  return { candidates: [] };
+  if (!principal || !isPrincipalRestricted(principal)) {
+    return { candidates: entry.candidates, comboStrategy: entry.comboStrategy };
+  }
+
+  // Restricted virtual keys: the catalog result is principal-independent, so
+  // filter the cached list instead of recomputing it.
+  if (entry.combo) {
+    if (!isModelAllowed(principal, model)) return { candidates: [] };
+    return { candidates: entry.candidates, comboStrategy: entry.comboStrategy };
+  }
+  return {
+    candidates: entry.candidates.filter((c) => isModelAllowed(principal, c.model, c.provider)),
+  };
 }
 
 export function isRequestModelAllowed(
@@ -241,9 +282,10 @@ export async function dispatchWithCascade(
   ctx?: ExecutionContext,
   principal?: AuthPrincipal,
   preloadedConfig?: AdminConfig,
-  rawBody?: string
+  rawBody?: string,
+  modelAlreadyAuthorized = false
 ): Promise<Response> {
-  const adminCfg = preloadedConfig ?? (await getAdminConfig(env));
+  const adminCfg = preloadedConfig ?? (await getAdminConfigShared(env));
 
   if (adminCfg.customProviders) {
     for (const cp of Object.values(adminCfg.customProviders)) {
@@ -252,7 +294,7 @@ export async function dispatchWithCascade(
   }
 
   if (principal) {
-    if (request.model && !isRequestModelAllowed(request.model, adminCfg, principal)) {
+    if (request.model && !modelAlreadyAuthorized && !isRequestModelAllowed(request.model, adminCfg, principal)) {
       return forbidden(request.model);
     }
     const rlBlocked = await enforceRateLimit(
@@ -276,7 +318,7 @@ export async function dispatchWithCascade(
     }
   }
 
-  const cached = await getCachedResponse(request);
+  const cached = await getCachedResponse(request, rawBody);
   if (cached) return cached;
 
   const { candidates, comboStrategy } = resolveCandidates(request, adminCfg, principal);
@@ -413,7 +455,9 @@ export async function dispatchWithCascade(
               const respBody = new Response(JSON.stringify(processed), {
                 headers: { "Content-Type": "application/json" },
               });
-              if (ctx) ctx.waitUntil(cacheResponse(request, respBody.clone(), env));
+              if (ctx && isRequestCacheable(request)) {
+                ctx.waitUntil(cacheResponse(request, respBody.clone(), env, rawBody));
+              }
               return respBody;
             } catch {
               return Response.json(
@@ -423,7 +467,11 @@ export async function dispatchWithCascade(
             }
           }
 
-          if (principal && ctx) {
+          // Reading usage requires buffering the whole body. Never do that for
+          // a streamed response (the clone would tee and buffer the entire SSE
+          // stream in memory, burning CPU after the client is already served).
+          const responseIsStream = (response.headers.get("content-type") || "").includes("text/event-stream");
+          if (principal && ctx && !wantedStream && !responseIsStream) {
             const cloned = response.clone();
             ctx.waitUntil(
               (async () => {
@@ -435,7 +483,9 @@ export async function dispatchWithCascade(
               })()
             );
           }
-          if (ctx && !wantedStream) ctx.waitUntil(cacheResponse(request, response.clone(), env));
+          if (ctx && !wantedStream && !responseIsStream && isRequestCacheable(request)) {
+            ctx.waitUntil(cacheResponse(request, response.clone(), env, rawBody));
+          }
 
           return response;
         }

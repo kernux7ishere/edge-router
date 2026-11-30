@@ -132,6 +132,8 @@ function applyBodyQuirks(
   quirks: NonNullable<ReturnType<typeof getProviderConfig>>["quirks"],
   headerHooks?: string[]
 ): Record<string, unknown> {
+  // Most providers need no body rewrite at all: avoid the extra object copy.
+  if (!quirks && !headerHooks?.length) return body;
   const out = { ...body };
   if (quirks?.dropClientMetadata) {
     delete out.client_metadata;
@@ -482,18 +484,7 @@ export async function executeOpenAICompatible(
   }
 
   const forceStream = Boolean(provider?.forceStream);
-  const rawPayload: Record<string, unknown> = {
-    ...request,
-    model: targetModel,
-    stream: forceStream ? true : (request.stream ?? false),
-    routing_strategy: undefined,
-    output_style: undefined,
-    enable_search: undefined,
-    search_provider: undefined,
-    fallbacks: undefined,
-    compression: undefined,
-  };
-  const bodyPayload = applyBodyQuirks(providerId, rawPayload, provider?.quirks, provider?.headerHooks);
+  const streamValue = forceStream ? true : (request.stream ?? false);
 
   // Fast path: forward the raw body with only the model rewritten, avoiding a
   // full JSON.stringify of a large payload. The caller only supplies rawBody
@@ -505,13 +496,29 @@ export async function executeOpenAICompatible(
     !(provider?.headerHooks?.length) &&
     !forceStream;
   const rewritten = canReuseRaw ? rewriteRawModel(rawBody!, targetModel) : null;
-  const serializedBody = rewritten != null ? rewritten : JSON.stringify(bodyPayload);
+  let serializedBody: string;
+  if (rewritten != null) {
+    serializedBody = rewritten;
+  } else {
+    const rawPayload: Record<string, unknown> = {
+      ...request,
+      model: targetModel,
+      stream: streamValue,
+      routing_strategy: undefined,
+      output_style: undefined,
+      enable_search: undefined,
+      search_provider: undefined,
+      fallbacks: undefined,
+      compression: undefined,
+    };
+    serializedBody = JSON.stringify(applyBodyQuirks(providerId, rawPayload, provider?.quirks, provider?.headerHooks));
+  }
 
   const upstreamResponse = await proxiedFetch(endpoint, {
     method: "POST",
     headers: {
       ...headers,
-      Accept: bodyPayload.stream ? "text/event-stream" : "application/json",
+      Accept: streamValue ? "text/event-stream" : "application/json",
     },
     body: serializedBody,
     signal,
@@ -527,7 +534,7 @@ export async function executeOpenAICompatible(
     });
   }
 
-  if (bodyPayload.stream) {
+  if (streamValue) {
     const sseRes = new Response(upstreamResponse.body, {
       status: upstreamResponse.status,
       headers: {

@@ -98,7 +98,7 @@ export default function Sidebar({
             <h1 className="text-lg font-semibold tracking-tight text-text-main leading-tight">
               {t("app.name")}
             </h1>
-            <span className="text-xs text-text-muted">v1.0.0 · Cloudflare Workers</span>
+            <span className="text-xs text-text-muted">v2.0.0 · Cloudflare Workers</span>
           </div>
         </button>
       </div>
