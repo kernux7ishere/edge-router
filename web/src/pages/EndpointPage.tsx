@@ -14,6 +14,7 @@ import Input from "@web/components/ui/Input";
 import Badge from "@web/components/ui/Badge";
 import Toggle from "@web/components/ui/Toggle";
 import Modal, { ConfirmModal } from "@web/components/ui/Modal";
+import ProviderIcon from "@web/components/ui/ProviderIcon";
 import KeyAccessControls from "@web/components/endpoint/KeyAccessControls";
 
 const BASE_URL_PATH = "/v1";
@@ -85,6 +86,17 @@ const MODEL_PREVIEW_LIMIT = 8;
 function maskKey(fullKey: string): string {
   if (!fullKey || fullKey.length <= 10) return fullKey || "";
   return fullKey.slice(0, 6) + "•".repeat(Math.min(12, fullKey.length - 10)) + fullKey.slice(-4);
+}
+
+function splitModelValue(value: string): { label: string; path: string } {
+  const trimmed = (value || "").trim();
+  if (trimmed.endsWith("/*")) {
+    const providerId = trimmed.slice(0, -2);
+    return { label: "*", path: providerId };
+  }
+  const slash = trimmed.indexOf("/");
+  if (slash <= 0) return { label: trimmed, path: trimmed };
+  return { label: trimmed.slice(slash + 1) || trimmed, path: trimmed.slice(0, slash) };
 }
 
 function isKeyRestricted(vk: ApiKeyItem): boolean {
@@ -457,9 +469,7 @@ export default function EndpointPage() {
               const isVisible = visibleKeys.has(vk.id);
               const isKeyCopied = copiedId === `key:${vk.id}`;
               const restricted = isKeyRestricted(vk);
-              const allowList = restricted
-                ? (vk.allowedModels || []).filter((m) => m && m !== "*")
-                : [];
+              const allowList = restricted ? vk.allowedModels || [] : [];
               // Unrestricted keys can call every available model, so there is
               // nothing per-key to list; only restricted keys show their allowlist.
               const keyModels = allowList;
@@ -583,15 +593,26 @@ export default function EndpointPage() {
                                 : ""
                             }`}
                           >
-                            {previewModels.map((model) => (
-                              <span
-                                key={model}
-                                className="inline-flex max-w-[240px] items-center rounded-md border border-border-subtle bg-surface px-1.5 py-0.5 font-mono text-[10px] text-text-muted"
-                                title={model}
-                              >
-                                <span className="truncate">{model}</span>
-                              </span>
-                            ))}
+                            {previewModels.map((model) => {
+                              const { label, path } = splitModelValue(model);
+                              const combo = combos.find((c) => c.id === model);
+                              return (
+                                <span
+                                  key={model}
+                                  className="inline-flex min-w-0 items-center gap-1 rounded-md border border-border-subtle bg-surface px-1.5 py-0.5 text-[10px]"
+                                  title={model}
+                                >
+                                  <ProviderIcon
+                                    providerId={combo ? "combo" : path}
+                                    size={12}
+                                    className="shrink-0"
+                                  />
+                                  <span className="min-w-0 truncate font-mono text-text-muted">
+                                    {label}
+                                  </span>
+                                </span>
+                              );
+                            })}
                             {!modelsExpanded && hiddenModelCount > 0 && (
                               <button
                                 type="button"
