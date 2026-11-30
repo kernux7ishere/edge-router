@@ -41,6 +41,7 @@ import {
   isPrincipalRestricted,
 } from "./admin/auth";
 import { getAdminConfig, getAntigravityOAuthCredentials } from "./admin/store";
+import { rawBodyHasGatewayFields } from "./routing/rawBody";
 import type { AnthropicMessagesRequest } from "./types/anthropic";
 import type { ChatCompletionRequest } from "./types/openai";
 import type { EnvBindings } from "./types/provider";
@@ -229,10 +230,21 @@ app.get("/v1/models", async (c) => {
 // POST /v1/chat/completions
 app.post("/v1/chat/completions", async (c) => {
   try {
-    let body = (await c.req.json()) as ChatCompletionRequest;
+    // Read once as text: parsing from this string (instead of a second
+    // c.req.json()) lets large, unmodified payloads be forwarded verbatim.
+    const rawText = await c.req.text();
+    let body: ChatCompletionRequest;
+    try {
+      body = JSON.parse(rawText) as ChatCompletionRequest;
+    } catch {
+      return Response.json(
+        { error: { message: "Invalid JSON body", type: "invalid_request_error" } },
+        { status: 400 }
+      );
+    }
 
     const principal = c.get("principal") as import("./admin/auth").AuthPrincipal | null | undefined;
-    const adminCfg = await getAdminConfig(c.env);
+    const adminCfg = c.get("adminConfig") ?? (await getAdminConfig(c.env));
     if (adminCfg.customProviders) {
       for (const cp of Object.values(adminCfg.customProviders)) {
         registerCustomProvider(cp.id, cp as any);
@@ -242,6 +254,7 @@ app.post("/v1/chat/completions", async (c) => {
       return forbidden(body.model);
     }
 
+    const parsedBody = body;
     const gs = adminCfg.gatewaySettings || {};
     const modalityEnabled = gs.enableModalityBridge ?? c.env.ENABLE_MODALITY_BRIDGE !== "false";
     const compressionEnabled = gs.enableContextCompression ?? c.env.ENABLE_CONTEXT_COMPRESSION !== "false";
@@ -254,13 +267,18 @@ app.post("/v1/chat/completions", async (c) => {
     if (compressionEnabled && body.compression !== false) {
       body = applyContextCompression(body, body.output_style || defaultStyle);
     }
+
+    // Only forward the raw string when nothing above replaced the request
+    // object; the cascade/adapter still verify single-candidate + plain-OpenAI.
+    const bodyUnchanged = body === parsedBody && !rawBodyHasGatewayFields(rawText);
     return await dispatchWithCascade(
-  body,
-  c.env,
-  safeExecutionCtx(c) as any,
-  principal as any,
-  adminCfg,
-  );
+      body,
+      c.env,
+      safeExecutionCtx(c) as any,
+      principal as any,
+      adminCfg,
+      bodyUnchanged ? rawText : undefined,
+    );
   } catch (err: unknown) {
     const msg = err instanceof Error ? err.message : String(err);
     return new Response(

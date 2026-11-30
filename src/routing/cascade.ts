@@ -240,7 +240,8 @@ export async function dispatchWithCascade(
   env: EnvBindings,
   ctx?: ExecutionContext,
   principal?: AuthPrincipal,
-  preloadedConfig?: AdminConfig
+  preloadedConfig?: AdminConfig,
+  rawBody?: string
 ): Promise<Response> {
   const adminCfg = preloadedConfig ?? (await getAdminConfig(env));
 
@@ -357,6 +358,13 @@ export async function dispatchWithCascade(
         try {
           response = await withDeadline(async (signal) => {
             const customProtocol = adminCfg.customProviders?.[candidate.provider]?.protocol;
+            // Forward the raw body only for the first crafted attempt on a
+            // single-candidate, plain-OpenAI request; otherwise undefined and
+            // the adapter re-serializes normally.
+            const reuseRaw =
+              rawBody && ordered.length === 1 && attempt === 0 && !needsToolEmulation
+                ? rawBody
+                : undefined;
             return executeProviderRequest({
               request: outbound,
               env,
@@ -367,6 +375,7 @@ export async function dispatchWithCascade(
               customProtocol,
               proxyUrl,
               upstreamProxyUrl,
+              rawBody: reuseRaw,
               signal,
             });
           }, candidateTimeout);

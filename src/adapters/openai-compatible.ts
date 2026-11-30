@@ -1,6 +1,7 @@
 import { getProviderConfig } from "@/config/providers";
 import { GEMINI_OPENAI_COMPAT_BASE_URL, normalizeProviderId, resolveGeminiSurface } from "@/config/providerAliases";
 import { proxiedFetch } from "@/config/upstreamProxy";
+import { rewriteRawModel } from "@/routing/rawBody";
 import { formatGeminiSSEChunkToOpenAI, formatGeminiToOpenAI, formatOpenAIToGemini } from "./gemini";
 import { buildGeminiThinkingConfig, geminiCompatReasoningEffort } from "./geminiThinking";
 import {
@@ -178,7 +179,8 @@ export async function executeOpenAICompatible(
   overrideProtocol?: string,
   signal?: AbortSignal,
   proxyUrl?: string,
-  upstreamProxyUrl?: string
+  upstreamProxyUrl?: string,
+  rawBody?: string
 ): Promise<Response> {
   providerId = normalizeProviderId(providerId);
   const provider = getProviderConfig(providerId);
@@ -493,13 +495,25 @@ export async function executeOpenAICompatible(
   };
   const bodyPayload = applyBodyQuirks(providerId, rawPayload, provider?.quirks, provider?.headerHooks);
 
+  // Fast path: forward the raw body with only the model rewritten, avoiding a
+  // full JSON.stringify of a large payload. The caller only supplies rawBody
+  // when nothing else in the body changed (no quirks / header hooks / forced
+  // stream), so the serialized result is identical except for the model value.
+  const canReuseRaw =
+    rawBody != null &&
+    !(provider?.quirks && Object.keys(provider.quirks).length > 0) &&
+    !(provider?.headerHooks?.length) &&
+    !forceStream;
+  const rewritten = canReuseRaw ? rewriteRawModel(rawBody!, targetModel) : null;
+  const serializedBody = rewritten != null ? rewritten : JSON.stringify(bodyPayload);
+
   const upstreamResponse = await proxiedFetch(endpoint, {
     method: "POST",
     headers: {
       ...headers,
       Accept: bodyPayload.stream ? "text/event-stream" : "application/json",
     },
-    body: JSON.stringify(bodyPayload),
+    body: serializedBody,
     signal,
   }, proxyUrl, upstreamProxyUrl);
 

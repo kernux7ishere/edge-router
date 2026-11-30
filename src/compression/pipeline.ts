@@ -13,21 +13,29 @@ export function applyContextCompression(
   // 1. Session deduplication (preserves user, tool, and tool_calls messages)
   messages = deduplicateMessages(messages);
 
-  // 2. Lite compression (strips ANSI terminal codes and excessive whitespace)
+  // 2. Lite compression (strips ANSI terminal codes and excessive whitespace).
+  // Only allocate a new message object when the content actually changed;
+  // otherwise reuse the original reference (avoids N object copies/request).
   messages = messages.map((msg) => {
-    if (typeof msg.content === "string") {
-      return {
-        ...msg,
-        content: compressTextLite(msg.content),
-      };
-    }
-    return msg;
+    if (typeof msg.content !== "string") return msg;
+    const compressed = compressTextLite(msg.content);
+    if (compressed === msg.content) return msg;
+    return { ...msg, content: compressed };
   });
 
   // 3. Output style injection into system prompt
   const style = outputStyle || request.output_style || "none";
   if (style !== "none") {
     messages = injectOutputStyle(messages, style);
+  }
+
+  // If no message was dropped or rewritten, return the original request object
+  // so callers can cheaply detect "unchanged" (enables the raw-body fast path).
+  if (
+    messages.length === request.messages.length &&
+    messages.every((m, i) => m === request.messages[i])
+  ) {
+    return request;
   }
 
   return {
@@ -38,58 +46,50 @@ export function applyContextCompression(
 
 function deduplicateMessages(messages: ChatMessage[]): ChatMessage[] {
   const result: ChatMessage[] = [];
-  const seenHashes = new Set<string>();
+  // Per-role Sets keyed by the content string itself. V8 hashes map keys
+  // lazily and compares identical strings fast, so this avoids the previous
+  // slice(0,64)+slice(-64)+hashString work per long message (~0.5ms/400msgs).
+  const seenByRole = new Map<string, Set<string>>();
 
   for (const msg of messages) {
-    if (msg.role === "user") {
-      result.push(msg);
-      continue;
-    }
+  if (msg.role === "user") {
+  result.push(msg);
+  continue;
+  }
 
-    const hasToolCalls = Array.isArray((msg as any).tool_calls) && (msg as any).tool_calls.length > 0;
-    if (msg.role === "tool" || hasToolCalls) {
-      result.push(msg);
-      continue;
-    }
+  const hasToolCalls = Array.isArray((msg as any).tool_calls) && (msg as any).tool_calls.length > 0;
+  if (msg.role === "tool" || hasToolCalls) {
+  result.push(msg);
+  continue;
+  }
 
-    // Cheap duplicate key: hash only the first/last slice + length instead of
-    // walking every character of the (potentially 100k+ char) content string.
-    const contentStr = typeof msg.content === "string" ? msg.content : JSON.stringify(msg.content);
-    const len = contentStr.length;
-    const head = contentStr.slice(0, 64);
-    const tail = len > 64 ? contentStr.slice(len - 64) : "";
-    const hashKey = `${msg.role}:${len}:${hashString(head)}:${hashString(tail)}`;
-
-
-    if (!seenHashes.has(hashKey)) {
-      seenHashes.add(hashKey);
-      result.push(msg);
-    }
+  const contentStr = typeof msg.content === "string" ? msg.content : JSON.stringify(msg.content);
+  let seen = seenByRole.get(msg.role);
+  if (!seen) {
+  seen = new Set<string>();
+  seenByRole.set(msg.role, seen);
+  }
+  if (!seen.has(contentStr)) {
+  seen.add(contentStr);
+  result.push(msg);
+  }
   }
 
   return result;
 }
 
-/** Small bounded string hash (djb2-style) for duplicate detection keys. */
-function hashString(text: string): number {
-  let hash = 0;
-  for (let i = 0; i < text.length; i++) {
-  hash = (hash << 5) - hash + text.charCodeAt(i);
-  hash |= 0;
-  }
-  return hash;
-}
+// One combined sentinel test instead of three sequential `indexOf` scans over
+// the full string (which cost ~0.7ms for a 400-message payload). Only when a
+// sentinel is present do we run the (more expensive) replacements.
+const LITE_SENTINEL = /\u001B|[ \t]{3,}|\n{3,}/;
+const ANSI_RE = /\u001B\[[0-9;]*[a-zA-Z]/g;
+const SPACES_RE = /[ \t]{3,}/g;
+const NEWLINES_RE = /\n{3,}/g;
 
 function compressTextLite(text: string): string {
   if (!text || text.length < 50) return text;
-
-  let out = text;
-  // Each regex only runs when a cheap literal pre-check says it can match,
-  // avoiding ~3 full passes over every message body on each request.
-  if (out.indexOf("\x1B") !== -1) out = out.replace(/\x1B\[[0-9;]*[a-zA-Z]/g, "");
-  if (out.indexOf("   ") !== -1) out = out.replace(/[ \t]{3,}/g, "  ");
-  if (out.indexOf("\n\n\n") !== -1) out = out.replace(/\n{3,}/g, "\n\n");
-  return out;
+  if (!LITE_SENTINEL.test(text)) return text;
+  return text.replace(ANSI_RE, "").replace(SPACES_RE, "  ").replace(NEWLINES_RE, "\n\n");
 }
 
 function injectOutputStyle(messages: ChatMessage[], style: string): ChatMessage[] {

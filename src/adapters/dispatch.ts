@@ -30,10 +30,16 @@ export async function executeProviderRequest(opts: {
   proxyUrl?: string;
   /** Optional HTTP/SOCKS5 upstream proxy the relay should dial. */
   upstreamProxyUrl?: string;
+  /**
+   * Raw JSON body of the original request. When present and the provider is a
+   * plain OpenAI-compatible surface needing no body rewrite, the adapter sends
+   * this (with only `model` swapped) instead of re-serializing `request`.
+   */
+  rawBody?: string;
   signal?: AbortSignal;
 }): Promise<Response> {
   const providerId = normalizeProviderId(opts.providerId);
-  const { request, env, modelName, customBaseUrl, customProtocol, proxyUrl, upstreamProxyUrl, signal } = opts;
+  const { request, env, modelName, customBaseUrl, customProtocol, proxyUrl, upstreamProxyUrl, rawBody, signal } = opts;
 
   if (providerId === "cloudflare-ai") {
     return executeCloudflareAI(request, env.AI, modelName);
@@ -133,6 +139,7 @@ export async function executeProviderRequest(opts: {
     customProtocol,
     signal,
     proxyUrl,
-    upstreamProxyUrl
+    upstreamProxyUrl,
+    rawBody
   );
 }
