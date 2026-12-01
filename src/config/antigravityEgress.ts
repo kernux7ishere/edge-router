@@ -74,7 +74,8 @@ export function antigravityFetch(
       return Promise.reject(
         new Error(
           "Antigravity proxy is configured but the AGY_EGRESS binding is missing. " +
-            "Deploy workers/agy-egress and add the [[services]] binding."
+            "Deploy workers/agy-egress and uncomment the [[services]] binding in " +
+            "edge-router/wrangler.toml."
         )
       );
     }

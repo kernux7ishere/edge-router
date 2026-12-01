@@ -53,7 +53,14 @@ binding = "OMNI_KEYS"
 binding = "OMNI_CACHE"
 
 # Serverless Antigravity egress (see workers/agy-egress). The Worker dials the
-# sticky proxy itself, so no VPS relay is needed. Deploy it before edge-router.
-[[services]]
-binding = "AGY_EGRESS"
-service = "agy-egress"
+# sticky proxy itself, so no VPS relay is needed.
+#
+# Cloudflare rejects a deploy when the named Worker does not exist, so this is
+# commented out until you actually use it. Enable it together with the proxy:
+#   1. npx wrangler deploy -c workers/agy-egress/wrangler.toml
+#   2. uncomment the two lines below
+#   3. npx wrangler secret put AGY_PROXY_URLS
+#   4. npx wrangler deploy
+# [[services]]
+# binding = "AGY_EGRESS"
+# service = "agy-egress"
