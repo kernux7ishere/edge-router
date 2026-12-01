@@ -21,6 +21,16 @@ function resolveIsDark(mode: ThemeMode): boolean {
   return false;
 }
 
+function applyTheme(mode: ThemeMode): void {
+  const dark = resolveIsDark(mode);
+  const root = document.documentElement;
+  root.classList.toggle("dark", dark);
+  // Keep <meta name="color-scheme"> in sync; CSS maps it back to the
+  // `color-scheme` property so native UI follows the user's choice.
+  const meta = document.querySelector<HTMLMetaElement>('meta[name="color-scheme"]');
+  if (meta) meta.content = mode === "dark" ? "dark" : mode === "light" ? "light" : "light dark";
+}
+
 export function ThemeProvider({ children }: { children: ReactNode }) {
   const [theme, setThemeState] = useState<ThemeMode>(() => {
     try {
@@ -34,23 +44,37 @@ export function ThemeProvider({ children }: { children: ReactNode }) {
 
   useEffect(() => {
     const apply = () => {
-      const dark = resolveIsDark(theme);
-      setIsDark(dark);
-      document.documentElement.classList.toggle("dark", dark);
+      setIsDark(resolveIsDark(theme));
+      applyTheme(theme);
     };
     apply();
+
+    // Stay in sync when the preference changes in another tab.
+    const onStorage = (e: StorageEvent) => {
+      if (e.key !== STORAGE_KEY && e.key !== null) return;
+      setThemeState(
+        e.key === null ? "system" : (e.newValue as ThemeMode | null) ?? "system"
+      );
+    };
+    window.addEventListener("storage", onStorage);
 
     if (theme === "system") {
       const mq = window.matchMedia("(prefers-color-scheme: dark)");
       mq.addEventListener("change", apply);
-      return () => mq.removeEventListener("change", apply);
+      return () => {
+        mq.removeEventListener("change", apply);
+        window.removeEventListener("storage", onStorage);
+      };
     }
+    return () => window.removeEventListener("storage", onStorage);
   }, [theme]);
 
   const setTheme = (mode: ThemeMode) => {
     setThemeState(mode);
     try {
-      localStorage.setItem(STORAGE_KEY, mode);
+      // "system" is the absence of an override, not a stored value.
+      if (mode === "system") localStorage.removeItem(STORAGE_KEY);
+      else localStorage.setItem(STORAGE_KEY, mode);
     } catch {}
   };
 

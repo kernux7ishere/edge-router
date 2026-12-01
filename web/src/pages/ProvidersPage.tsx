@@ -182,7 +182,7 @@ export default function ProvidersPage({
 
   const sections = useMemo(() => {
     const sortConnectedFirst = (items: ProviderItem[]) =>
-      [...items].sort((a, b) => {
+      items.toSorted((a, b) => {
         const ca = isProviderConnected(a) ? 0 : 1;
         const cb = isProviderConnected(b) ? 0 : 1;
         if (ca !== cb) return ca - cb;

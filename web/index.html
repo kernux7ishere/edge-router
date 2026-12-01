@@ -4,6 +4,7 @@
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>EdgeRouter — Serverless AI Gateway</title>
+    <meta name="color-scheme" content="light dark" />
     <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
     <link rel="preconnect" href="https://fonts.googleapis.com" />
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
@@ -12,13 +13,13 @@
       rel="stylesheet"
     />
     <script>
+      // Theme preference is stored as "light" | "dark"; absent means "follow system".
       (function () {
         try {
-          var saved = localStorage.getItem("edge_router_theme") || "system";
-          var dark =
-            saved === "dark" ||
-            (saved === "system" && window.matchMedia("(prefers-color-scheme: dark)").matches);
-          if (dark) document.documentElement.classList.add("dark");
+          var saved = localStorage.getItem("edge_router_theme");
+          var scheme = saved === "light" || saved === "dark" ? saved : "light dark";
+          document.querySelector('meta[name="color-scheme"]').content = scheme;
+          if (saved === "dark") document.documentElement.classList.add("dark");
         } catch (e) {}
       })();
     </script>

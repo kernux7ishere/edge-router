@@ -145,12 +145,12 @@ export default function ProviderDetailPage({
             priority: idx + 1,
             enabled: true,
           }));
-    return [...list].sort((a, b) => (a.priority ?? 1) - (b.priority ?? 1) || a.index - b.index);
+    return list.toSorted((a, b) => (a.priority ?? 1) - (b.priority ?? 1) || a.index - b.index);
   }, [provider]);
 
   const sortedAgyAccounts: AntigravityAccount[] = useMemo(() => {
     const list = agyStatus?.accounts || [];
-    return [...list].sort(
+    return list.toSorted(
       (a, b) => (a.priority ?? a.index + 1) - (b.priority ?? b.index + 1) || a.index - b.index
     );
   }, [agyStatus]);

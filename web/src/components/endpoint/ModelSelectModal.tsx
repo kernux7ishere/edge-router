@@ -90,7 +90,7 @@ export default function ModelSelectModal({
 
   const groupedProviders = useMemo(() => {
     const active = providers.filter(isProviderConfigured);
-    const sorted = [...active].sort((a, b) => a.name.localeCompare(b.name));
+    const sorted = active.toSorted((a, b) => a.name.localeCompare(b.name));
 
     const bareCounts = new Map<string, number>();
     for (const p of sorted) {

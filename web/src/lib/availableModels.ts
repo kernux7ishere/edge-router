@@ -82,7 +82,7 @@ export function sortModelsByEnabled<T extends string>(
   providerId: string,
   modelStates: Record<string, { enabled: boolean } | undefined>
 ): T[] {
-  return [...models].sort((a, b) => {
+  return models.toSorted((a, b) => {
     const aEnabled = modelStates[`${providerId}/${a}`]?.enabled !== false;
     const bEnabled = modelStates[`${providerId}/${b}`]?.enabled !== false;
     if (aEnabled === bEnabled) return 0;

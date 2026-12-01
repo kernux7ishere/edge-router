@@ -53,6 +53,11 @@
   --shadow-focus: 0 0 0 3px rgba(229, 106, 74, 0.18);
 
   color-scheme: light;
+  /* Let the persisted override (<meta name="color-scheme">) drive the scheme.
+     The author declaration above would otherwise win over the meta hint. */
+  &:has(> head > meta[name="color-scheme"][content="dark"]) {
+    color-scheme: dark;
+  }
 }
 
 .dark {

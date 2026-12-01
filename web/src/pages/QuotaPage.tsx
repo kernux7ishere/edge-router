@@ -294,7 +294,7 @@ export default function QuotaPage() {
       return times.length > 0 ? Math.min(...times) : Number.POSITIVE_INFINITY;
     };
 
-    return [...filtered].sort((a, b) => earliestReset(a.connectionId) - earliestReset(b.connectionId));
+    return filtered.toSorted((a, b) => earliestReset(a.connectionId) - earliestReset(b.connectionId));
   }, [connections, providerFilter, statusFilter, expiringFirst, quotaMap]);
 
   const budgetedKeys = useMemo(
