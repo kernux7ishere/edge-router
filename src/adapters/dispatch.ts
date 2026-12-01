@@ -1,5 +1,6 @@
 import { getProviderConfig } from "@/config/providers";
 import { normalizeProviderId } from "@/config/providerAliases";
+import { selectAntigravityProxy, type AntigravityEgress } from "@/config/antigravityEgress";
 import { getValidAntigravityAccessToken } from "@/oauth/antigravity";
 import { getValidProviderAccessToken, parseStoredOAuthCredential } from "@/oauth/config";
 import type { ChatCompletionRequest } from "@/types/openai";
@@ -46,9 +47,26 @@ export async function executeProviderRequest(opts: {
   }
 
   if (providerId === "antigravity") {
+    // The upstream proxy can come from a Proxy Pool (resolved in the cascade)
+    // or from the sticky AGY_PROXY_URLS list. Prefer the per-request pool.
+    const upstreamProxyUrl =
+      opts.upstreamProxyUrl || selectAntigravityProxy(opts.apiKey, env.AGY_PROXY_URLS);
+    if (env.AGY_REQUIRE_PROXY === "true" && !opts.proxyUrl && !upstreamProxyUrl) {
+      throw new Error(
+        "Antigravity is configured to require a proxy, but none is available. " +
+          "Set AGY_PROXY_URLS, a Proxy Pool assignment, or disable AGY_REQUIRE_PROXY."
+      );
+    }
+    const egress: AntigravityEgress = {
+      env,
+      relayUrl: opts.proxyUrl,
+      upstreamProxyUrl,
+    };
+
     const antigravResult = await getValidAntigravityAccessToken(
       env,
-      opts.apiKey ? { apiKey: opts.apiKey } : undefined
+      opts.apiKey ? { apiKey: opts.apiKey } : undefined,
+      egress
     );
     if (!antigravResult?.accessToken) {
       throw new Error("Antigravity: no valid access token");
@@ -59,7 +77,8 @@ export async function executeProviderRequest(opts: {
       antigravResult.projectId || "",
       modelName,
       customBaseUrl,
-      signal
+      signal,
+      egress
     );
   }
 

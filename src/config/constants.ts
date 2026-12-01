@@ -22,16 +22,24 @@ export const ANTIGRAVITY_PUBLIC_CONFIG = {
     "https://www.googleapis.com/auth/cclog",
     "https://www.googleapis.com/auth/experimentsandconfigs",
   ],
-  // Official CLI/IDE host ("daily" avoids 429 RESOURCE_EXHAUSTED on consumer accounts)
+  // Chat traffic uses the "daily" host to avoid 429 RESOURCE_EXHAUSTED on
+  // consumer accounts. Project discovery/onboarding must use the prod host:
+  // the daily host rejects auth/onboarding calls and silently fails to
+  // provision a cloudaicompanionProject.
   runtimeBaseUrl: "https://daily-cloudcode-pa.googleapis.com",
+  onboardingBaseUrl: "https://cloudcode-pa.googleapis.com",
   loadCodeAssistPath: "/v1internal:loadCodeAssist",
   onboardUserPath: "/v1internal:onboardUser",
   fetchAvailableModelsPath: "/v1internal:fetchAvailableModels",
   generateContentPath: "/v1internal:generateContent",
   streamGenerateContentPath: "/v1internal:streamGenerateContent?alt=sse",
-  userAgent:
-    "antigravity/hub/2.35.0 (aidev_client; os_type=windows; arch=amd64; cl=1028447422)",
-  defaultProjectId: "aicode-consumers",
+  // One consistent Antigravity Hub desktop fingerprint (captured from macOS
+  // arm64). OAuth, discovery and generation all use the same identity.
+  userAgent: "antigravity/hub/2.33.0 darwin/arm64",
+  // PLATFORM enum used by loadCodeAssist/onboardUser metadata: DARWIN_ARM64.
+  platform: 2,
+  ideType: 9,
+  pluginType: 2,
 };
 
 // Claude Code CLI OAuth

@@ -401,6 +401,12 @@ export async function dispatchWithCascade(
           adminCfg,
           candidate.provider,
           credential,
+          {
+            // Antigravity can dial the proxy itself via the AGY_EGRESS binding
+            // and must keep one sticky proxy per account.
+            allowNoRelay: candidate.provider === "antigravity",
+            stickyKey: candidate.provider === "antigravity" ? credential.apiKey : undefined,
+          },
         );
 
         let response: Response;

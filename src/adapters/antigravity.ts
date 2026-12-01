@@ -1,4 +1,6 @@
 import { ANTIGRAVITY_PUBLIC_CONFIG } from "@/config/constants";
+import { antigravityFetch, type AntigravityEgress } from "@/config/antigravityEgress";
+import { buildAntigravityFingerprint } from "./antigravityFingerprint";
 import { formatGeminiSSEChunkToOpenAI, formatGeminiToOpenAI, formatOpenAIToGemini } from "./gemini";
 import type { ChatCompletionRequest } from "@/types/openai";
 
@@ -11,7 +13,8 @@ export async function executeAntigravityRequest(
   projectId: string,
   modelName: string,
   overrideBaseUrl?: string,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  egress?: AntigravityEgress
 ): Promise<Response> {
   const geminiPayload = formatOpenAIToGemini(request);
   const upstreamModel = normalizeAntigravityModel(modelName);
@@ -62,6 +65,12 @@ export async function executeAntigravityRequest(
 
   geminiPayload.generationConfig = generationConfig;
 
+  const fingerprint = await buildAntigravityFingerprint({
+    payload: geminiPayload,
+    projectId,
+    model: upstreamModel,
+  });
+
   const isStream = request.stream ?? false;
   const runtimeBaseUrl = (overrideBaseUrl || ANTIGRAVITY_PUBLIC_CONFIG.runtimeBaseUrl).replace(/\/+$/, "");
   const endpoint = isStream
@@ -70,13 +79,13 @@ export async function executeAntigravityRequest(
 
   const envelope: Record<string, unknown> = {
     model: upstreamModel,
-    request: {
-      ...geminiPayload,
-    },
+    userAgent: fingerprint.userAgent,
+    requestId: fingerprint.requestId,
+    request: fingerprint.payload,
   };
   if (projectId) envelope.project = projectId;
 
-  const upstreamRes = await fetch(endpoint, {
+  const init: RequestInit = {
     method: "POST",
     headers: {
       Authorization: `Bearer ${accessToken}`,
@@ -86,7 +95,11 @@ export async function executeAntigravityRequest(
     },
     body: JSON.stringify(envelope),
     signal,
-  });
+  };
+
+  const upstreamRes = egress
+    ? await antigravityFetch(endpoint, init, egress)
+    : await fetch(endpoint, init);
 
   if (!upstreamRes.ok) {
     const errText = await upstreamRes.text();

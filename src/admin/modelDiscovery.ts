@@ -8,6 +8,11 @@
  */
 
 import { ANTIGRAVITY_PUBLIC_CONFIG } from "@/config/constants";
+import {
+  antigravityFetch,
+  resolveAntigravityEgress,
+  type AntigravityEgress,
+} from "@/config/antigravityEgress";
 import { getStaticCatalog } from "@/config/modelRegistry";
 import {
   GEMINI_NATIVE_BASE_URL,
@@ -103,7 +108,8 @@ export async function fetchAntigravityAvailableModels(
   accessToken: string,
   projectId?: string,
   timeoutMs = 8000,
-  overrideBaseUrl?: string
+  overrideBaseUrl?: string,
+  egress?: AntigravityEgress
 ): Promise<DiscoveryResult> {
   if (!accessToken) {
     return {
@@ -115,7 +121,7 @@ export async function fetchAntigravityAvailableModels(
     };
   }
 
-  const project = (projectId || ANTIGRAVITY_PUBLIC_CONFIG.defaultProjectId || "").trim();
+  const project = (projectId || "").trim();
   const body = JSON.stringify(project ? { project } : {});
   const attempts: string[] = [];
   let lastError: string | null = null;
@@ -130,7 +136,8 @@ export async function fetchAntigravityAvailableModels(
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), timeoutMs);
     try {
-      const res = await fetch(host + ANTIGRAVITY_PUBLIC_CONFIG.fetchAvailableModelsPath, {
+      const discoveryUrl = host + ANTIGRAVITY_PUBLIC_CONFIG.fetchAvailableModelsPath;
+      const discoveryInit: RequestInit = {
         method: "POST",
         headers: {
           Authorization: `Bearer ${accessToken}`,
@@ -140,7 +147,10 @@ export async function fetchAntigravityAvailableModels(
         },
         body,
         signal: controller.signal,
-      });
+      };
+      const res = egress
+        ? await antigravityFetch(discoveryUrl, discoveryInit, egress)
+        : await fetch(discoveryUrl, discoveryInit);
 
       const rawBody = await res.text().catch(() => "");
 
@@ -425,16 +435,25 @@ export async function discoverModels(
   if (id === "antigravity") {
     let accessToken = "";
     let projectId = "";
+    // Discovery is read-only but still authenticated: keep it on the account's
+    // sticky proxy so it does not appear as a second IP for the same token.
+    const agyEgress = credentials.env
+      ? resolveAntigravityEgress(credentials.env, apiKey)
+      : undefined;
 
     if (credentials.env) {
       try {
         const { getValidAntigravityAccessToken, discoverCompanionProject } = await import("@/oauth/antigravity");
-        const agyAuth = await getValidAntigravityAccessToken(credentials.env).catch(() => null);
+        const agyAuth = await getValidAntigravityAccessToken(
+          credentials.env,
+          undefined,
+          agyEgress
+        ).catch(() => null);
         if (agyAuth?.accessToken) {
           accessToken = agyAuth.accessToken;
           projectId = agyAuth.projectId || "";
           if (!projectId) {
-            projectId = await discoverCompanionProject(accessToken).catch(() => "");
+            projectId = await discoverCompanionProject(accessToken, agyEgress).catch(() => "");
           }
         }
       } catch {}
@@ -457,15 +476,33 @@ export async function discoverModels(
       };
     }
 
-    const result = await fetchAntigravityAvailableModels(accessToken, projectId, timeoutMs, baseUrl);
+    const result = await fetchAntigravityAvailableModels(
+      accessToken,
+      projectId,
+      timeoutMs,
+      baseUrl,
+      agyEgress
+    );
 
     if (result.source === "catalog" && credentials.env && apiKey && accessToken === apiKey) {
       try {
         const { getValidAntigravityAccessToken, discoverCompanionProject } = await import("@/oauth/antigravity");
-        const agyAuth = await getValidAntigravityAccessToken(credentials.env).catch(() => null);
+        const agyAuth = await getValidAntigravityAccessToken(
+          credentials.env,
+          undefined,
+          agyEgress
+        ).catch(() => null);
         if (agyAuth?.accessToken && agyAuth.accessToken !== accessToken) {
-          const fallbackPid = agyAuth.projectId || (await discoverCompanionProject(agyAuth.accessToken).catch(() => ""));
-          return await fetchAntigravityAvailableModels(agyAuth.accessToken, fallbackPid, timeoutMs, baseUrl);
+          const fallbackPid =
+            agyAuth.projectId ||
+            (await discoverCompanionProject(agyAuth.accessToken, agyEgress).catch(() => ""));
+          return await fetchAntigravityAvailableModels(
+            agyAuth.accessToken,
+            fallbackPid,
+            timeoutMs,
+            baseUrl,
+            agyEgress
+          );
         }
       } catch {}
     }

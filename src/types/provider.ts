@@ -212,6 +212,12 @@ export interface EnvBindings {
   ASSETS?: Fetcher;
   /** Optional dedicated Worker that egresses Gemini traffic from a US region. */
   GEMINI_EGRESS?: Fetcher;
+  /** Optional serverless egress Worker that tunnels Antigravity through a proxy. */
+  AGY_EGRESS?: Fetcher;
+  /** Sticky HTTP/SOCKS5 proxies for Antigravity, comma or newline separated. */
+  AGY_PROXY_URLS?: string;
+  /** Set to "true" to refuse direct Antigravity egress when no proxy is set. */
+  AGY_REQUIRE_PROXY?: string;
   AI?: {
     run: (model: string, input: Record<string, unknown>) => Promise<any>;
   };

@@ -9,6 +9,7 @@ export default defineConfig({
     alias: {
       "@": path.resolve(rootDir, "./src"),
       "@web": path.resolve(rootDir, "./web/src"),
+      "cloudflare:sockets": path.resolve(rootDir, "./tests/stubs/cloudflare-sockets.ts"),
     },
   },
   test: {

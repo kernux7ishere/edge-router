@@ -1,4 +1,5 @@
 import { ANTIGRAVITY_PUBLIC_CONFIG } from "@/config/constants";
+import { antigravityFetch, resolveAntigravityEgress, type AntigravityEgress } from "@/config/antigravityEgress";
 import { maskSecret } from "@/admin/auth";
 import {
   getAntigravityOAuthCredentials,
@@ -40,7 +41,8 @@ export async function exchangeAntigravityCode(
   code: string,
   redirectUri: string,
   clientId = ANTIGRAVITY_PUBLIC_CONFIG.clientId,
-  clientSecret = ANTIGRAVITY_PUBLIC_CONFIG.clientSecret
+  clientSecret = ANTIGRAVITY_PUBLIC_CONFIG.clientSecret,
+  egress?: AntigravityEgress
 ): Promise<AntigravityTokens> {
   if (!clientId || !clientSecret) {
     throw new Error("Google OAuth credentials are not configured.");
@@ -54,15 +56,18 @@ export async function exchangeAntigravityCode(
     redirect_uri: redirectUri,
   };
 
-  const response = await fetch(ANTIGRAVITY_PUBLIC_CONFIG.tokenUrl, {
+  const init: RequestInit = {
     method: "POST",
     headers: {
       "Content-Type": "application/x-www-form-urlencoded",
       Accept: "application/json",
-      "User-Agent": "Antigravity-CLI/2.5.0",
+      "User-Agent": ANTIGRAVITY_PUBLIC_CONFIG.userAgent,
     },
     body: new URLSearchParams(bodyParams),
-  });
+  };
+  const response = egress
+    ? await antigravityFetch(ANTIGRAVITY_PUBLIC_CONFIG.tokenUrl, init, egress)
+    : await fetch(ANTIGRAVITY_PUBLIC_CONFIG.tokenUrl, init);
 
   if (!response.ok) {
     const errText = await response.text();
@@ -82,8 +87,8 @@ export async function exchangeAntigravityCode(
   };
 
   const [proj, email] = await Promise.all([
-    discoverCompanionProject(tokens.access_token).catch(() => ""),
-    fetchGoogleUserEmail(tokens.access_token).catch(() => ""),
+    discoverCompanionProject(tokens.access_token, egress).catch(() => ""),
+    fetchGoogleUserEmail(tokens.access_token, egress).catch(() => ""),
   ]);
   tokens.project_id = proj;
   if (email) tokens.email = email;
@@ -91,13 +96,19 @@ export async function exchangeAntigravityCode(
   return tokens;
 }
 
-export async function fetchGoogleUserEmail(accessToken: string): Promise<string> {
+export async function fetchGoogleUserEmail(
+  accessToken: string,
+  egress?: AntigravityEgress
+): Promise<string> {
   if (!accessToken) return "";
   try {
-    const res = await fetch(ANTIGRAVITY_PUBLIC_CONFIG.userInfoUrl, {
+    const init: RequestInit = {
       headers: { Authorization: `Bearer ${accessToken}` },
       signal: typeof AbortSignal !== "undefined" && "timeout" in AbortSignal ? AbortSignal.timeout(4000) : undefined,
-    });
+    };
+    const res = egress
+      ? await antigravityFetch(ANTIGRAVITY_PUBLIC_CONFIG.userInfoUrl, init, egress)
+      : await fetch(ANTIGRAVITY_PUBLIC_CONFIG.userInfoUrl, init);
     if (!res.ok) return "";
     const u = (await res.json()) as { email?: string };
     return typeof u?.email === "string" ? u.email.trim() : "";
@@ -146,7 +157,8 @@ export async function antigravityAccessCacheKey(refreshToken: string): Promise<s
 export async function refreshAntigravityToken(
   refreshToken: string,
   clientId = ANTIGRAVITY_PUBLIC_CONFIG.clientId,
-  clientSecret = ANTIGRAVITY_PUBLIC_CONFIG.clientSecret
+  clientSecret = ANTIGRAVITY_PUBLIC_CONFIG.clientSecret,
+  egress?: AntigravityEgress
 ): Promise<{ access_token: string; expires_at: number }> {
   const bodyParams: Record<string, string> = {
     grant_type: "refresh_token",
@@ -155,15 +167,18 @@ export async function refreshAntigravityToken(
     refresh_token: refreshToken,
   };
 
-  const response = await fetch(ANTIGRAVITY_PUBLIC_CONFIG.tokenUrl, {
+  const init: RequestInit = {
     method: "POST",
     headers: {
       "Content-Type": "application/x-www-form-urlencoded",
       Accept: "application/json",
-      "User-Agent": "Antigravity-CLI/2.5.0",
+      "User-Agent": ANTIGRAVITY_PUBLIC_CONFIG.userAgent,
     },
     body: new URLSearchParams(bodyParams),
-  });
+  };
+  const response = egress
+    ? await antigravityFetch(ANTIGRAVITY_PUBLIC_CONFIG.tokenUrl, init, egress)
+    : await fetch(ANTIGRAVITY_PUBLIC_CONFIG.tokenUrl, init);
 
   if (!response.ok) {
     const errText = await response.text();
@@ -177,60 +192,139 @@ export async function refreshAntigravityToken(
   };
 }
 
-export async function discoverCompanionProject(accessToken: string): Promise<string> {
-  const url = `${ANTIGRAVITY_PUBLIC_CONFIG.runtimeBaseUrl}${ANTIGRAVITY_PUBLIC_CONFIG.loadCodeAssistPath}`;
-  const response = await fetch(url, {
+const ONBOARD_MAX_ATTEMPTS = 2;
+const ONBOARD_RETRY_DELAY_MS = 2000;
+
+function loadCodeAssistMetadata(): Record<string, number> {
+  return {
+    ideType: ANTIGRAVITY_PUBLIC_CONFIG.ideType,
+    platform: ANTIGRAVITY_PUBLIC_CONFIG.platform,
+    pluginType: ANTIGRAVITY_PUBLIC_CONFIG.pluginType,
+  };
+}
+
+function loadCodeAssistHeaders(accessToken: string): Record<string, string> {
+  // The real Antigravity IDE only sends Content-Type + UA here. Extra
+  // X-Goog-Api-Client / Client-Metadata headers make Google silently refuse to
+  // provision a cloudaicompanionProject.
+  return {
+    Authorization: `Bearer ${accessToken}`,
+    "Content-Type": "application/json",
+    "User-Agent": ANTIGRAVITY_PUBLIC_CONFIG.userAgent,
+  };
+}
+
+/**
+ * Resolves the real cloudaicompanionProject bound to an account.
+ *
+ * Project discovery/onboarding must run on the prod host: the daily chat host
+ * rejects these calls. We never fall back to a shared project id.
+ */
+export async function discoverCompanionProject(
+  accessToken: string,
+  egress?: AntigravityEgress
+): Promise<string> {
+  const base = ANTIGRAVITY_PUBLIC_CONFIG.onboardingBaseUrl;
+  const url = `${base}${ANTIGRAVITY_PUBLIC_CONFIG.loadCodeAssistPath}`;
+  const init: RequestInit = {
     method: "POST",
-    headers: {
-      Authorization: `Bearer ${accessToken}`,
-      "Content-Type": "application/json",
-      "User-Agent": "Antigravity-CLI/2.5.0",
-    },
-    body: JSON.stringify({ metadata: { ideType: "ANTIGRAVITY", platform: "LINUX" } }),
-  });
+    headers: loadCodeAssistHeaders(accessToken),
+    body: JSON.stringify({ metadata: loadCodeAssistMetadata() }),
+  };
 
-  if (!response.ok) {
-    const onboardUrl = `${ANTIGRAVITY_PUBLIC_CONFIG.runtimeBaseUrl}${ANTIGRAVITY_PUBLIC_CONFIG.onboardUserPath}`;
-    const onboardRes = await fetch(onboardUrl, {
-      method: "POST",
-      headers: {
-        Authorization: `Bearer ${accessToken}`,
-        "Content-Type": "application/json",
-        "User-Agent": "Antigravity-CLI/2.5.0",
-      },
-      body: JSON.stringify({ tierId: "free-tier" }),
-    });
-
-    if (!onboardRes.ok) {
-      return "";
-    }
-
-    const onboardData = (await onboardRes.json()) as any;
-    return extractProjectId(onboardData);
+  let data: any = null;
+  try {
+    const response = egress
+      ? await antigravityFetch(url, init, egress)
+      : await fetch(url, init);
+    if (response.ok) data = await response.json();
+  } catch {
+    data = null;
   }
 
-  const data = (await response.json()) as any;
-  return extractProjectId(data);
+  const projectId = extractProjectId(data);
+  if (projectId) return projectId;
+
+  return onboardAntigravityProject(accessToken, pickTierId(data), egress);
+}
+
+function pickTierId(data: any): string {
+  if (Array.isArray(data?.allowedTiers)) {
+    for (const tier of data.allowedTiers) {
+      if (tier && typeof tier === "object" && tier.isDefault === true) {
+        const id = typeof tier.id === "string" ? tier.id.trim() : "";
+        if (id) return id;
+      }
+    }
+  }
+  return "legacy-tier";
+}
+
+async function onboardAntigravityProject(
+  accessToken: string,
+  tierId: string,
+  egress?: AntigravityEgress
+): Promise<string> {
+  const url = `${ANTIGRAVITY_PUBLIC_CONFIG.onboardingBaseUrl}${ANTIGRAVITY_PUBLIC_CONFIG.onboardUserPath}`;
+
+  for (let attempt = 1; attempt <= ONBOARD_MAX_ATTEMPTS; attempt++) {
+    try {
+      const init: RequestInit = {
+        method: "POST",
+        headers: loadCodeAssistHeaders(accessToken),
+        body: JSON.stringify({ tierId, metadata: loadCodeAssistMetadata() }),
+      };
+      const response = egress
+        ? await antigravityFetch(url, init, egress)
+        : await fetch(url, init);
+      if (!response.ok) {
+        if (attempt === ONBOARD_MAX_ATTEMPTS) return "";
+        await new Promise((resolve) => setTimeout(resolve, ONBOARD_RETRY_DELAY_MS));
+        continue;
+      }
+
+      const data = (await response.json()) as any;
+      if (data?.done === true) {
+        return extractProjectId(data.response) || extractProjectId(data);
+      }
+      if (attempt < ONBOARD_MAX_ATTEMPTS) {
+        await new Promise((resolve) => setTimeout(resolve, ONBOARD_RETRY_DELAY_MS));
+      }
+    } catch {
+      if (attempt < ONBOARD_MAX_ATTEMPTS) {
+        await new Promise((resolve) => setTimeout(resolve, ONBOARD_RETRY_DELAY_MS));
+      }
+    }
+  }
+  return "";
 }
 
 function extractProjectId(data: any): string {
   if (!data) return "";
-  if (typeof data.cloudaicompanionProject === "string") return data.cloudaicompanionProject;
-  if (data.cloudaicompanionProject && typeof data.cloudaicompanionProject.id === "string") {
-    return data.cloudaicompanionProject.id;
+  if (typeof data.cloudaicompanionProject === "string") {
+    return data.cloudaicompanionProject.trim();
   }
-  if (typeof data.projectId === "string") return data.projectId;
+  if (data.cloudaicompanionProject && typeof data.cloudaicompanionProject.id === "string") {
+    return data.cloudaicompanionProject.id.trim();
+  }
+  if (typeof data.projectId === "string") return data.projectId.trim();
   return "";
 }
 
 export async function getValidAntigravityAccessToken(
   env: EnvBindings,
-  preselected?: { apiKey: string }
+  preselected?: { apiKey: string },
+  egress?: AntigravityEgress
 ): Promise<{ accessToken: string; projectId: string }> {
   const { clientId, clientSecret } = await getAntigravityOAuthCredentials(env);
 
   const credential =
     preselected ?? (await (await import("@/routing/keyPool")).selectActiveCredential(env, "antigravity"));
+
+  // Admin flows call this without an explicit egress. Still keep token refresh
+  // and project discovery on the same sticky proxy as generation.
+  const resolvedEgress: AntigravityEgress | undefined =
+    egress ?? resolveAntigravityEgress(env, credential.apiKey);
 
   if (!credential.apiKey && !env.ANTIGRAVITY_REFRESH_TOKEN && !env.ANTIGRAVITY_ACCESS_TOKEN) {
     throw new Error("Antigravity is not configured. Complete OAuth login or import credentials.");
@@ -239,12 +333,12 @@ export async function getValidAntigravityAccessToken(
   if (!credential.apiKey && env.ANTIGRAVITY_ACCESS_TOKEN) {
     return {
       accessToken: env.ANTIGRAVITY_ACCESS_TOKEN,
-      projectId: env.ANTIGRAVITY_PROJECT_ID || ANTIGRAVITY_PUBLIC_CONFIG.defaultProjectId,
+      projectId: env.ANTIGRAVITY_PROJECT_ID || "",
     };
   }
 
   let refreshToken = env.ANTIGRAVITY_REFRESH_TOKEN || "";
-  let projectId = env.ANTIGRAVITY_PROJECT_ID || ANTIGRAVITY_PUBLIC_CONFIG.defaultProjectId;
+  let projectId = env.ANTIGRAVITY_PROJECT_ID || "";
 
   if (credential.apiKey) {
     try {
@@ -267,10 +361,11 @@ export async function getValidAntigravityAccessToken(
     const renewed = await refreshAntigravityToken(
       refreshToken,
       clientId,
-      clientSecret || env.ANTIGRAVITY_CLIENT_SECRET
+      clientSecret || env.ANTIGRAVITY_CLIENT_SECRET,
+      resolvedEgress
     );
     if (!projectId) {
-      projectId = await discoverCompanionProject(renewed.access_token).catch(() => "");
+      projectId = await discoverCompanionProject(renewed.access_token, resolvedEgress).catch(() => "");
     }
 
     await env.OMNI_CACHE.put(cacheKey, renewed.access_token, { expirationTtl: 3000 });
@@ -280,10 +375,11 @@ export async function getValidAntigravityAccessToken(
   const renewed = await refreshAntigravityToken(
     refreshToken,
     clientId,
-    clientSecret || env.ANTIGRAVITY_CLIENT_SECRET
+    clientSecret || env.ANTIGRAVITY_CLIENT_SECRET,
+    resolvedEgress
   );
   if (!projectId) {
-    projectId = await discoverCompanionProject(renewed.access_token).catch(() => "");
+    projectId = await discoverCompanionProject(renewed.access_token, resolvedEgress).catch(() => "");
   }
   return { accessToken: renewed.access_token, projectId };
 }
@@ -347,12 +443,15 @@ export async function listAntigravityAccounts(env: EnvBindings): Promise<Antigra
   for (let i = 0; i < creds.length; i++) {
     const parsed = parseAntigravityCredential(creds[i].apiKey);
     let email = parsed.email;
-    const projectId = parsed.projectId || ANTIGRAVITY_PUBLIC_CONFIG.defaultProjectId;
+    const projectId = parsed.projectId || "";
 
     if (!email && parsed.refreshToken) {
       try {
         const tok = await getValidAntigravityAccessToken(env, { apiKey: creds[i].apiKey });
-        const resolved = await fetchGoogleUserEmail(tok.accessToken);
+        const resolved = await fetchGoogleUserEmail(
+          tok.accessToken,
+          resolveAntigravityEgress(env, creds[i].apiKey)
+        );
         if (resolved) {
           email = resolved;
           updatedCreds[i] = {

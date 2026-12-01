@@ -29,7 +29,7 @@ import {
   refreshAntigravityToken,
   upsertAntigravityAccount,
 } from "./oauth/antigravity";
-import { ANTIGRAVITY_PUBLIC_CONFIG } from "./config/constants";
+import { resolveAntigravityEgress } from "./config/antigravityEgress";
 import { executeMcpTool, handleMcpSse, MCP_TOOLS_LIST } from "./mcp/server";
 import { adminRouter } from "./admin/routes";
 import { fromBase64, getStoredProviderIcon } from "./admin/providerIcons";
@@ -478,7 +478,17 @@ app.get("/api/oauth/antigravity/callback", async (c) => {
 
   try {
     const { clientId, clientSecret } = await getAntigravityOAuthCredentials(c.env);
-    const tokens = await exchangeAntigravityCode(code, redirectUri, clientId, clientSecret);
+    // Token exchange and the initial project discovery must use the same
+    // sticky proxy as generation, otherwise the account's refresh token shows
+    // up from a Cloudflare IP before moving to the residential proxy.
+    const egress = resolveAntigravityEgress(c.env);
+    const tokens = await exchangeAntigravityCode(
+      code,
+      redirectUri,
+      clientId,
+      clientSecret,
+      egress
+    );
 
     await upsertAntigravityAccount(c.env, {
       refreshToken: tokens.refresh_token,
@@ -515,7 +525,14 @@ app.post("/api/oauth/antigravity/import", async (c) => {
       }
       const redirectUri = "http://127.0.0.1:443/callback";
       const { clientId, clientSecret } = await getAntigravityOAuthCredentials(c.env);
-      const tokens = await exchangeAntigravityCode(code, redirectUri, clientId, clientSecret);
+      const egress = resolveAntigravityEgress(c.env);
+      const tokens = await exchangeAntigravityCode(
+        code,
+        redirectUri,
+        clientId,
+        clientSecret,
+        egress
+      );
 
       await upsertAntigravityAccount(c.env, {
         refreshToken: tokens.refresh_token,
@@ -554,15 +571,13 @@ app.post("/api/oauth/antigravity/import", async (c) => {
 
   try {
     const { clientId, clientSecret } = await getAntigravityOAuthCredentials(c.env);
-    const renewed = await refreshAntigravityToken(refreshToken, clientId, clientSecret);
+    const egress = resolveAntigravityEgress(c.env);
+    const renewed = await refreshAntigravityToken(refreshToken, clientId, clientSecret, egress);
     if (!projectId) {
-      projectId = await discoverCompanionProject(renewed.access_token).catch(() => "");
+      projectId = await discoverCompanionProject(renewed.access_token, egress).catch(() => "");
     }
     if (!email) {
-      email = await fetchGoogleUserEmail(renewed.access_token).catch(() => "");
-    }
-    if (!projectId) {
-      projectId = ANTIGRAVITY_PUBLIC_CONFIG.defaultProjectId;
+      email = await fetchGoogleUserEmail(renewed.access_token, egress).catch(() => "");
     }
   } catch (err: unknown) {
     return c.json(

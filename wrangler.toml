@@ -39,6 +39,11 @@ CACHE_TTL_SECONDS = "3600"
 # HEAVY_FALLBACK_URL = ""
 QUOTA_MAX_REQUESTS = "1000"
 QUOTA_WINDOW_SECONDS = "60"
+# Antigravity sticky proxies (comma/newline separated). Prefer a Proxy Pool
+# assignment instead; this is the fallback for simple deployments.
+# AGY_PROXY_URLS = "http://user:pass@203.0.113.10:8080"
+# Refuse direct Cloudflare egress when no Antigravity proxy is configured.
+# AGY_REQUIRE_PROXY = "false"
 
 [observability]
 enabled = true
@@ -54,3 +59,9 @@ binding = "OMNI_CACHE"
 [[services]]
 binding = "GEMINI_EGRESS"
 service = "gemini-egress"
+
+# Serverless Antigravity egress (see workers/agy-egress). The Worker dials the
+# sticky proxy itself, so no VPS relay is needed. Deploy it before edge-router.
+[[services]]
+binding = "AGY_EGRESS"
+service = "agy-egress"

@@ -1,6 +1,7 @@
 import type { AdminConfig, ProxyEntry, ProxyPool, ProxyStrategy } from "@/admin/store";
 import type { ProviderCredential } from "@/admin/store";
 import { normalizeProviderId } from "@/config/providerAliases";
+import { stickyIndex } from "@/config/sticky";
 
 /** In-memory round-robin cursors, keyed by provider + pool. */
 const rotationIndex: Record<string, number> = {};
@@ -20,10 +21,18 @@ export function selectProxyEntry(
   pool: ProxyPool | undefined,
   strategy: ProxyStrategy = "round-robin",
   cursorKey = "",
+  stickyKey = "",
 ): string | undefined {
   const entries = enabledEntries(pool);
   if (entries.length === 0) return undefined;
-  if (entries.length === 1 || strategy === "none") return entries[0].url;
+  if (entries.length === 1) return entries[0].url;
+
+  // A sticky key (e.g. an account credential) always maps to the same entry,
+  // even across isolates. This is what prevents one account from hopping
+  // between proxy IPs on every request.
+  if (stickyKey) return entries[stickyIndex(stickyKey, entries.length)].url;
+
+  if (strategy === "none") return entries[0].url;
 
   if (strategy === "random") {
     return entries[Math.floor(Math.random() * entries.length)].url;
@@ -33,6 +42,16 @@ export function selectProxyEntry(
   const current = rotationIndex[key] || 0;
   rotationIndex[key] = (current + 1) % entries.length;
   return entries[current % entries.length].url;
+}
+
+export interface ResolveProxyOptions {
+  /**
+   * Allow returning an upstream proxy without a relay URL. Used by providers
+   * that can dial the proxy themselves via a service binding (Antigravity).
+   */
+  allowNoRelay?: boolean;
+  /** Deterministic entry assignment instead of round-robin. */
+  stickyKey?: string;
 }
 
 export interface ResolvedRequestProxy {
@@ -60,7 +79,8 @@ export interface ResolvedRequestProxy {
 export function resolveRequestProxy(
   cfg: Pick<AdminConfig, "providerProxyUrls" | "proxyPools" | "proxyAssignments" | "gatewaySettings">,
   providerId: string,
-  credential?: Pick<ProviderCredential, "proxyPoolId">,
+  credential?: Pick<ProviderCredential, "proxyPoolId"> & { apiKey?: string },
+  options: ResolveProxyOptions = {},
 ): ResolvedRequestProxy {
   const pid = normalizeProviderId(providerId);
   const override = (credential?.proxyPoolId || "").trim();
@@ -85,14 +105,24 @@ export function resolveRequestProxy(
   // Merely configuring a global relay must not enable proxying for everyone.
   if (!poolId) return providerRelay && relayUrl ? { relayUrl } : {};
 
-  // Cloudflare Workers cannot dial a proxy directly; require a configured relay.
-  if (!relayUrl) return {};
+  // Cloudflare Workers cannot dial a proxy directly; providers that egress via
+  // a service binding (Antigravity) may opt out of the relay requirement.
+  if (!relayUrl && !options.allowNoRelay) return {};
 
   const pool = cfg.proxyPools?.[poolId];
-  const upstreamProxyUrl = selectProxyEntry(pool, strategy, `${pid}:${poolId}`);
+  const upstreamProxyUrl = selectProxyEntry(
+    pool,
+    strategy,
+    `${pid}:${poolId}`,
+    options.stickyKey || "",
+  );
 
   // An explicitly assigned but disabled/empty pool must not silently degrade
   // to direct relay egress: that would violate the pool's disabled state.
   if (!upstreamProxyUrl) return {};
-  return { relayUrl, upstreamProxyUrl, poolId };
+  return {
+    ...(relayUrl ? { relayUrl } : {}),
+    upstreamProxyUrl,
+    poolId,
+  };
 }

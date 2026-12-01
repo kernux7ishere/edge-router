@@ -436,3 +436,38 @@ describe("relay header encoding round-trip", () => {
   expect(Buffer.from(encoded, "base64url").toString("utf8")).toBe(proxy);
   });
 });
+
+describe("sticky upstream proxies for service-binding egress", () => {
+  it("returns an upstream proxy without a relay when allowed", () => {
+  const cfg = {
+  proxyPools: { pool_a: pool() },
+  proxyAssignments: { antigravity: { poolId: "pool_a", strategy: "round-robin" as const } },
+  };
+  const first = resolveRequestProxy(cfg, "antigravity", undefined, { allowNoRelay: true });
+  expect(first.relayUrl).toBeUndefined();
+  expect(first.upstreamProxyUrl).toBe("http://10.0.0.1:8080");
+  });
+
+  it("pins one account to one pool entry regardless of strategy", () => {
+  const cfg = {
+  proxyPools: { pool_a: pool() },
+  proxyAssignments: { antigravity: { poolId: "pool_a", strategy: "round-robin" as const } },
+  };
+  const account = { apiKey: "refresh-token-account-1" };
+  const picks = Array.from({ length: 6 }, () =>
+  resolveRequestProxy(cfg, "antigravity", account, {
+  allowNoRelay: true,
+  stickyKey: account.apiKey,
+  }).upstreamProxyUrl,
+  );
+  expect(new Set(picks).size).toBe(1);
+  });
+
+  it("still requires a relay for providers that cannot dial proxies", () => {
+  const cfg = {
+  proxyPools: { pool_a: pool() },
+  proxyAssignments: { gemini: { poolId: "pool_a", strategy: "none" as const } },
+  };
+  expect(resolveRequestProxy(cfg, "gemini")).toEqual({});
+  });
+});

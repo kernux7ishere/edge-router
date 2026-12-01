@@ -1,4 +1,9 @@
 import { ANTIGRAVITY_PUBLIC_CONFIG } from "@/config/constants";
+import {
+  antigravityFetch,
+  resolveAntigravityEgress,
+  type AntigravityEgress,
+} from "@/config/antigravityEgress";
 import { PROVIDER_REGISTRY } from "@/config/providers";
 import { buildModelsUrl, isGoogleAiStudioKey, normalizeProviderId, stripTrailingSlashes } from "@/config/providerAliases";
 import { getValidAntigravityAccessToken, listAntigravityAccounts } from "@/oauth/antigravity";
@@ -260,14 +265,19 @@ async function fetchAntigravityQuota(
   cred: ProviderCredential,
   baseUrl?: string
 ): Promise<Omit<ConnectionQuotaResult, "connectionId" | "provider" | "fetchedAt">> {
-  const { accessToken, projectId: tokenProjectId } = await getValidAntigravityAccessToken(env, {
-    apiKey: cred.apiKey,
-  });
+  const egress = resolveAntigravityEgress(env, cred.apiKey);
+  const agyFetch = (url: string, init: RequestInit): Promise<Response> =>
+    egress ? antigravityFetch(url, init, egress) : fetch(url, init);
+  const { accessToken, projectId: tokenProjectId } = await getValidAntigravityAccessToken(
+    env,
+    { apiKey: cred.apiKey },
+    egress
+  );
   const runtimeBase = stripTrailingSlashes(baseUrl || ANTIGRAVITY_PUBLIC_CONFIG.runtimeBaseUrl);
 
   let subscriptionInfo: any = null;
   try {
-    const subRes = await fetch(`${runtimeBase}${ANTIGRAVITY_PUBLIC_CONFIG.loadCodeAssistPath}`, {
+    const subRes = await agyFetch(`${runtimeBase}${ANTIGRAVITY_PUBLIC_CONFIG.loadCodeAssistPath}`, {
       method: "POST",
       headers: {
         Authorization: `Bearer ${accessToken}`,
@@ -294,7 +304,7 @@ async function fetchAntigravityQuota(
       ? subscriptionInfo.paidTier.id
       : "Free");
 
-  const modelsRes = await fetch(`${runtimeBase}${ANTIGRAVITY_PUBLIC_CONFIG.fetchAvailableModelsPath}`, {
+  const modelsRes = await agyFetch(`${runtimeBase}${ANTIGRAVITY_PUBLIC_CONFIG.fetchAvailableModelsPath}`, {
     method: "POST",
     headers: {
       Authorization: `Bearer ${accessToken}`,
@@ -348,7 +358,7 @@ async function fetchAntigravityQuota(
 
   let summaryMap: Record<string, QuotaRow> = {};
   try {
-    const summaryRes = await fetch(`${runtimeBase}/v1internal:retrieveUserQuotaSummary`, {
+    const summaryRes = await agyFetch(`${runtimeBase}/v1internal:retrieveUserQuotaSummary`, {
       method: "POST",
       headers: {
         Authorization: `Bearer ${accessToken}`,

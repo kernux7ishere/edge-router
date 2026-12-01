@@ -1,0 +1,13 @@
+name = "agy-egress"
+main = "index.ts"
+compatibility_date = "2025-02-24"
+
+# Only reachable from edge-router via the AGY_EGRESS service binding.
+workers_dev = false
+
+[vars]
+# Comma-separated allowlist for tunneled targets.
+ALLOWED_HOSTS = "daily-cloudcode-pa.googleapis.com,cloudcode-pa.googleapis.com,oauth2.googleapis.com,www.googleapis.com,accounts.google.com"
+
+# No [placement] is needed: egress IP is determined by the upstream proxy that
+# edge-router passes in `x-agy-proxy`. Deploy this Worker before edge-router.
