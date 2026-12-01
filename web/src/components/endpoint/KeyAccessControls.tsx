@@ -1,19 +1,10 @@
 import { useState } from "react";
 import type { ComboConfig, ProviderItem } from "@web/lib/api";
 import { useI18n } from "@web/i18n";
+import { splitModelValue } from "@web/lib/modelValue";
 import Toggle from "@web/components/ui/Toggle";
 import ProviderIcon from "@web/components/ui/ProviderIcon";
 import ModelSelectModal, { type SelectableModelItem } from "./ModelSelectModal";
-
-function splitModelValue(value: string): { label: string; path: string } {
-  const trimmed = (value || "").trim();
-  if (trimmed.endsWith("/*")) {
-    return { label: "*", path: trimmed.slice(0, -2) };
-  }
-  const slash = trimmed.indexOf("/");
-  if (slash <= 0) return { label: trimmed, path: trimmed };
-  return { label: trimmed.slice(slash + 1) || trimmed, path: trimmed.slice(0, slash) };
-}
 
 export default function KeyAccessControls({
   keyName,
@@ -100,15 +91,19 @@ export default function KeyAccessControls({
             </span>
           )}
           {allow.map((entry) => {
-          const { label, path } = splitModelValue(entry);
-          const combo = combos.find((c) => c.id === entry);
+          const { providerId, model, isWildcard, isCombo } = splitModelValue(entry, providers, combos);
+          const label = isWildcard ? `${providerId || model}/*` : model;
           return (
             <span
               key={entry}
               className="inline-flex min-w-0 items-center gap-1 rounded-full border border-border-subtle bg-surface px-2 py-0.5 text-xs text-text-main"
               title={entry}
             >
-              <ProviderIcon providerId={combo ? "combo" : path} size={14} className="shrink-0" />
+              <ProviderIcon
+                providerId={isCombo ? "combo" : providerId || model}
+                size={14}
+                className="shrink-0"
+              />
               <span className="min-w-0 truncate font-mono">{label}</span>
               <button
                 type="button"

@@ -43,7 +43,7 @@ export async function apiFetch<T = any>(
     },
   });
 
-  const data = await res.json().catch(() => ({}));
+  const data: any = await res.json().catch(() => ({}));
   if (!res.ok) {
     if (res.status === 401 && !tokenOverride && onUnauthorizedHandler) {
       onUnauthorizedHandler();

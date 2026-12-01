@@ -2,12 +2,15 @@ import { useMemo, useState } from "react";
 import type { ComboConfig, ProviderItem } from "@web/lib/api";
 import { isProviderConfigured } from "@web/lib/availableModels";
 import { matchesSearch, parseSearchQuery } from "@web/lib/modelSearchFilter";
+import { modelValueProviderIds, splitModelValue } from "@web/lib/modelValue";
 import Modal from "@web/components/ui/Modal";
 import ProviderIcon from "@web/components/ui/ProviderIcon";
 
 export interface SelectableModelItem {
   id: string;
+  /** What the picker shows, e.g. `river-ai/deepseek-ai/DeepSeek-V4.1-Flash`. */
   name: string;
+  /** Canonical stored value (provider/model), matched against allowlists. */
   value: string;
   providerId?: string;
 }
@@ -42,9 +45,14 @@ export default function ModelSelectModal({
   const [searchQuery, setSearchQuery] = useState("");
   const parsedQuery = useMemo(() => parseSearchQuery(searchQuery), [searchQuery]);
 
+  // A value typed by hand may carry the provider prefix (`river-ai/<model>`), so
+  // normalize it through the provider list before comparing.
   const addedSet = useMemo(
-    () => new Set(addedModelValues.map((v) => v.toLowerCase())),
-    [addedModelValues]
+    () =>
+      new Set(
+        addedModelValues.map((v) => splitModelValue(v, providers, combos).model.toLowerCase())
+      ),
+    [addedModelValues, providers, combos]
   );
 
   const isAddedValue = (val: string) => addedSet.has(val.toLowerCase());
@@ -61,15 +69,47 @@ export default function ModelSelectModal({
     );
   }, [enabledCombos, parsedQuery]);
 
+  const providerIds = useMemo(
+    () => modelValueProviderIds(providers, combos),
+    [providers, combos]
+  );
+
+  /**
+   * Display label for a model button. The stored value is the bare model id,
+   * so show the namespaced id (`provider/model`) whenever the client needs it
+   * to tell two providers apart, i.e. when the same bare id is also served by
+   * another provider or is ambiguous by itself.
+   */
+  const displayLabel = (providerId: string, model: string, bareCount: number) => {
+    if (bareCount > 1) return `${providerId}/${model}`;
+    const parts = splitModelValue(model, providers, combos);
+    if (parts.providerId) return `${providerId}/${model}`;
+    if (providerIds.includes(model.trim().toLowerCase())) return `${providerId}/${model}`;
+    return model;
+  };
+
   const groupedProviders = useMemo(() => {
     const active = providers.filter(isProviderConfigured);
     const sorted = [...active].sort((a, b) => a.name.localeCompare(b.name));
 
+    const bareCounts = new Map<string, number>();
+    for (const p of sorted) {
+      for (const m of p.models || []) {
+        const key = m.toLowerCase();
+        bareCounts.set(key, (bareCounts.get(key) || 0) + 1);
+      }
+    }
+
     return sorted
       .map((p) => {
         const items: SelectableModelItem[] = (p.models || []).map((m) => {
-          const value = m.startsWith(`${p.id}/`) ? m : `${p.id}/${m}`;
-          return { id: m, name: m, value, providerId: p.id };
+          const bare = m.startsWith(`${p.id}/`) ? m.slice(p.id.length + 1) : m;
+          return {
+            id: bare,
+            name: displayLabel(p.id, bare, bareCounts.get(m.toLowerCase()) || 0),
+            value: bare,
+            providerId: p.id,
+          };
         });
 
         let filteredItems = items;
@@ -104,7 +144,7 @@ export default function ModelSelectModal({
         };
       })
       .filter((g) => g.models.length > 0);
-  }, [providers, parsedQuery, allowProviderWildcard, addedSet]);
+  }, [providers, parsedQuery, allowProviderWildcard, addedSet, combos, providerIds]);
 
   const visibleModels = useMemo(
     () => groupedProviders.flatMap((g) => g.models),

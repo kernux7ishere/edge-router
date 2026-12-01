@@ -8,6 +8,7 @@ import {
 } from "@web/lib/api";
 import { useI18n } from "@web/i18n";
 import { useToast } from "@web/lib/toast";
+import { splitModelValue } from "@web/lib/modelValue";
 import Card from "@web/components/ui/Card";
 import Button from "@web/components/ui/Button";
 import Input from "@web/components/ui/Input";
@@ -86,17 +87,6 @@ const MODEL_PREVIEW_LIMIT = 8;
 function maskKey(fullKey: string): string {
   if (!fullKey || fullKey.length <= 10) return fullKey || "";
   return fullKey.slice(0, 6) + "•".repeat(Math.min(12, fullKey.length - 10)) + fullKey.slice(-4);
-}
-
-function splitModelValue(value: string): { label: string; path: string } {
-  const trimmed = (value || "").trim();
-  if (trimmed.endsWith("/*")) {
-    const providerId = trimmed.slice(0, -2);
-    return { label: "*", path: providerId };
-  }
-  const slash = trimmed.indexOf("/");
-  if (slash <= 0) return { label: trimmed, path: trimmed };
-  return { label: trimmed.slice(slash + 1) || trimmed, path: trimmed.slice(0, slash) };
 }
 
 function isKeyRestricted(vk: ApiKeyItem): boolean {
@@ -621,8 +611,12 @@ export default function EndpointPage() {
                           }`}
                         >
                           {previewModels.map((model) => {
-                            const { label, path } = splitModelValue(model);
-                            const combo = combos.find((c) => c.id === model);
+                            const { providerId, model: modelName, isWildcard, isCombo } = splitModelValue(
+                              model,
+                              providers,
+                              combos
+                            );
+                            const label = isWildcard ? `${providerId || modelName}/*` : modelName;
                             return (
                               <span
                                 key={model}
@@ -630,7 +624,7 @@ export default function EndpointPage() {
                                 title={model}
                               >
                                 <ProviderIcon
-                                  providerId={combo ? "combo" : path}
+                                  providerId={isCombo ? "combo" : providerId || modelName}
                                   size={13}
                                   className="shrink-0"
                                 />
