@@ -14,6 +14,7 @@ import {
 import { useI18n } from "@web/i18n";
 import { useToast } from "@web/lib/toast";
 import { sortModelsByEnabled } from "@web/lib/availableModels";
+import { enabledCredentials } from "@web/lib/credentialHealth";
 import Card from "@web/components/ui/Card";
 import Button from "@web/components/ui/Button";
 import Input from "@web/components/ui/Input";
@@ -64,7 +65,13 @@ export default function ProviderDetailPage({
   const [savingOauthCfg, setSavingOauthCfg] = useState(false);
 
   // Endpoint state
+  // `customBaseUrl` mirrors the stored override. `endpointDraft` is what the
+  // input edits; the two differ only while the admin has an unsaved change.
   const [customBaseUrl, setCustomBaseUrl] = useState("");
+  const [endpointDraft, setEndpointDraft] = useState("");
+  const [endpointEditOpen, setEndpointEditOpen] = useState(false);
+  const [endpointOverridden, setEndpointOverridden] = useState(false);
+  const [keyStrategyDraft, setKeyStrategyDraft] = useState(keyStrategy);
   const [proxyUrl, setProxyUrl] = useState("");
   const [savingEndpoint, setSavingEndpoint] = useState(false);
   const [savingProxy, setSavingProxy] = useState(false);
@@ -99,13 +106,19 @@ export default function ProviderDetailPage({
 
   const isAntigravity = providerId === "antigravity";
 
+  // The example request is generated for the provider shown on this page, so
+  // the request must be re-fetched whenever the page's provider changes.
   const loadSearchConfig = useCallback(async () => {
     try {
-      setSearchConfig(await apiFetch<SearchConfigResponse>("/api/admin/search/config"));
+      setSearchConfig(
+        await apiFetch<SearchConfigResponse>(
+          `/api/admin/search/config?provider=${encodeURIComponent(providerId)}`
+        )
+      );
     } catch {
       setSearchConfig(null);
     }
-  }, []);
+  }, [providerId]);
 
   const loadAll = useCallback(async () => {
     try {
@@ -128,8 +141,14 @@ export default function ProviderDetailPage({
       }
       const found = cfgRes.providers.find((p) => p.id === providerId);
       if (found) {
-        setCustomBaseUrl(found.baseUrl || "");
+        // A stored override only exists when the config flags it; otherwise the
+        // provider's baseUrl is the default. Keep the two apart so the Config
+        // card can show which URL is actually in effect.
+        const storedOverride = found.hasCustomEndpoint ? found.baseUrl || "" : "";
+        setCustomBaseUrl(storedOverride);
+        setEndpointDraft(storedOverride);
         setProxyUrl(found.proxyUrl || "");
+        setKeyStrategyDraft(found.keyStrategy || "priority");
       }
     } catch (err: any) {
       notify("error", err.message || "Failed to load provider details");
@@ -146,6 +165,8 @@ export default function ProviderDetailPage({
     setNewModel("");
     setAddKeyModalOpen(false);
     setEditingConnection(null);
+    setEndpointEditOpen(false);
+    setEndpointOverridden(false);
     loadAll();
   }, [providerId, loadAll]);
 
@@ -335,8 +356,11 @@ export default function ProviderDetailPage({
     try {
       await apiFetch(`/api/admin/providers/${encodeURIComponent(provider.id)}/endpoint`, {
         method: "POST",
-        body: JSON.stringify({ baseUrl: customBaseUrl.trim() }),
+        body: JSON.stringify({ baseUrl: endpointDraft.trim() }),
       });
+      setCustomBaseUrl(endpointDraft.trim());
+      setEndpointEditOpen(false);
+      setEndpointOverridden(false);
       notify("success", "Endpoint updated");
       await loadAll();
     } catch (err: any) {
@@ -355,6 +379,9 @@ export default function ProviderDetailPage({
         { method: "DELETE" }
       );
       setCustomBaseUrl(res.baseUrl || "");
+      setEndpointDraft(res.baseUrl || "");
+      setEndpointEditOpen(false);
+      setEndpointOverridden(false);
       notify("success", "Endpoint reset to default");
       await loadAll();
     } catch (err: any) {
@@ -527,12 +554,11 @@ export default function ProviderDetailPage({
     setDisablingFailed(true);
     try {
       for (const result of qualifying) {
-        const model = result.model.startsWith(`${provider.id}/`)
-          ? result.model.slice(provider.id.length + 1)
-          : result.model;
+        // Same canonical `provider/model` key the row toggle writes, so the
+        // disabled state lands on the entry GET /admin/config reads back.
         await apiFetch("/api/admin/models/toggle", {
           method: "POST",
-          body: JSON.stringify({ provider: provider.id, model, enabled: false }),
+          body: JSON.stringify({ provider: provider.id, model: result.model, enabled: false }),
         });
       }
       await loadAll();
@@ -619,6 +645,12 @@ export default function ProviderDetailPage({
   // `isSearchProvider` / `provider` are derived further down; keep this a
   // plain comparison so it can be declared before them.
   const isThisSearchActive = Boolean(provider) && activeSearchEngine === provider!.id;
+  // A search engine that needs a key but has no enabled connection (and no
+  // environment key) cannot serve a request, so it must not be activatable.
+  const searchNeedsConnection = Boolean(provider) &&
+    provider!.requiresKey !== false &&
+    !provider!.hasEnvKey &&
+    enabledCredentials(provider!.credentials).length === 0;
 
   const handleMakeActiveSearch = async () => {
     if (!provider) return;
@@ -728,6 +760,13 @@ export default function ProviderDetailPage({
     : connectionCount > 0 || Boolean(provider.hasEnvKey) || isKeyless;
   const nextPriority =
     sortedCredentials.reduce((max, c) => Math.max(max, c.priority ?? 1), 0) + 1;
+
+  // The Config card compares drafts against the stored values to decide when a
+  // Save button is needed.
+  const endpointSectionId = `provider-${provider.id}-endpoint-heading`;
+  const storedProxyPoolId = proxyAssignment?.poolId || "";
+  const storedProxyStrategy = proxyAssignment?.strategy || "round-robin";
+  const storedProxyUrl = provider.proxyUrl || "";
 
   // Enabled and "connected", but every connection is switched off: the provider
   // cannot serve anything. Shown as a banner so the dead state is obvious
@@ -1178,39 +1217,245 @@ export default function ProviderDetailPage({
         )}
       </Card>
 
-      {/* Endpoint Card — search/fetch providers use fixed upstreams, except
-          Jina Reader (optional self-hosted/custom base URL). */}
+      {/* Config Card — search/fetch providers use fixed upstreams, except
+          Jina Reader (optional self-hosted/custom base URL). Only one Save
+          button is visible at a time: the advanced sections each expose Save
+          only while their own value differs from what is stored. */}
       {(!isSearchProvider || provider.id === "jina-reader") && (
-      <Card title={t("providers.endpoint")} icon="link">
+      <Card title={t("providers.configTitle")} icon="tune">
         <div className="flex flex-col gap-4">
-          <Input
-            label={
-              provider.id === "jina-reader"
-                ? "Jina Reader Base URL"
-                : t("providers.customEndpointLabel")
-            }
-            placeholder={provider.defaultBaseUrl || "https://api.example.com/v1"}
-            hint={provider.defaultBaseUrl ? `Default: ${provider.defaultBaseUrl}` : undefined}
-            value={customBaseUrl}
-            onChange={(e) => setCustomBaseUrl(e.target.value)}
-          />
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <div className="flex items-center gap-2">
-              <Button size="sm" onClick={handleSaveEndpoint} loading={savingEndpoint}>
-                {t("common.save")}
-              </Button>
-              {provider.hasCustomEndpoint && (
-                <Button
-                  size="sm"
-                  variant="secondary"
-                  onClick={handleResetEndpoint}
-                  loading={savingEndpoint}
-                >
-                  {t("providers.resetEndpoint")}
-                </Button>
-              )}
+          {/* Endpoint */}
+          <section aria-labelledby={endpointSectionId} className="flex flex-col gap-2">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <h4 id={endpointSectionId} className="text-sm font-semibold text-text-main">
+                {provider.id === "jina-reader" ? "Jina Reader Base URL" : t("providers.endpoint")}
+              </h4>
+              <div className="flex flex-wrap items-center gap-2">
+                {endpointEditOpen ? (
+                  // First click opened the editor; this turns the (empty)
+                  // editor into a custom override.
+                  <Button
+                    size="sm"
+                    variant="secondary"
+                    icon="edit"
+                    onClick={() => {
+                      setEndpointOverridden(true);
+                      if (!endpointDraft.trim()) setEndpointDraft(provider.defaultBaseUrl || "");
+                    }}
+                  >
+                    {t("providers.customOverride")}
+                  </Button>
+                ) : (
+                  <Button
+                    size="sm"
+                    variant="secondary"
+                    icon="edit"
+                    onClick={() => {
+                      setEndpointDraft(customBaseUrl);
+                      setEndpointOverridden(false);
+                      setEndpointEditOpen(true);
+                    }}
+                  >
+                    {t("providers.editEndpoint")}
+                  </Button>
+                )}
+              </div>
             </div>
-            {!provider.isBuiltIn && (
+            {endpointEditOpen ? (
+              <Input
+                label={t("providers.endpointEffective")}
+                placeholder={provider.defaultBaseUrl || "https://api.example.com/v1"}
+                hint={
+                  provider.defaultBaseUrl
+                    ? `Default: ${provider.defaultBaseUrl} · ${t("providers.endpointDefaultHint")}`
+                    : t("providers.endpointDefaultHint")
+                }
+                value={endpointDraft}
+                onChange={(e) => {
+                  setEndpointDraft(e.target.value);
+                  setEndpointOverridden(true);
+                }}
+                autoFocus
+              />
+            ) : (
+              <p className="text-sm font-mono break-all text-text-main bg-surface-2/40 rounded-[10px] px-3 py-2.5">
+                {customBaseUrl || provider.defaultBaseUrl || "—"}
+              </p>
+            )}
+            {!endpointEditOpen && !provider.hasCustomEndpoint && provider.defaultBaseUrl && (
+              <p className="text-xs text-text-muted">{t("providers.endpointDefaultHint")}</p>
+            )}
+            {!endpointEditOpen && provider.hasCustomEndpoint && (
+              <p className="text-xs text-text-muted">
+                Default: <span className="font-mono">{provider.defaultBaseUrl || "—"}</span>
+              </p>
+            )}
+            {/* Save only for a real change of the stored override. Comparing
+                against the default as well would hide Save when both are empty
+                (custom providers with no default URL), leaving no way to
+                commit "revert to default". */}
+            {endpointEditOpen && endpointOverridden && endpointDraft.trim() !== customBaseUrl && (
+              <div className="flex flex-wrap items-center gap-2">
+                <Button size="sm" onClick={handleSaveEndpoint} loading={savingEndpoint}>
+                  {t("common.save")}
+                </Button>
+                {provider.hasCustomEndpoint && (
+                  <Button
+                    size="sm"
+                    variant="secondary"
+                    onClick={handleResetEndpoint}
+                    loading={savingEndpoint}
+                  >
+                    {t("providers.resetEndpoint")}
+                  </Button>
+                )}
+              </div>
+            )}
+          </section>
+
+          {/* Key Rotation strategy */}
+          <details className="pt-4 border-t border-border-subtle" data-config-section="key-strategy">
+            <summary className="flex cursor-pointer select-none items-center justify-between gap-2 text-sm font-semibold text-text-main [&::-webkit-details-marker]:hidden">
+              <span>{t("providers.keyStrategy.title")}</span>
+              <span className="material-symbols-outlined text-[18px] text-text-muted" aria-hidden="true">
+                expand_more
+              </span>
+            </summary>
+            <div className="flex flex-col gap-3 pt-3">
+              <div className="grid gap-3 md:grid-cols-[1fr_auto] md:items-end">
+                <label className="flex flex-col gap-1.5 text-sm font-medium text-text-main">
+                  {t("providers.keyStrategy.label")}
+                  <select
+                    value={keyStrategyDraft}
+                    onChange={(event) => setKeyStrategyDraft(event.target.value as typeof keyStrategy)}
+                    className="w-full py-2.5 px-3 text-sm bg-surface-2 border border-transparent rounded-[10px] text-text-main focus:outline-none focus:ring-2 focus:ring-brand-500/30"
+                  >
+                    <option value="priority">{t("providers.keyStrategy.priority")}</option>
+                    <option value="round-robin">{t("providers.keyStrategy.roundRobin")}</option>
+                    <option value="random">{t("providers.keyStrategy.random")}</option>
+                    <option value="least-used">{t("providers.keyStrategy.leastUsed")}</option>
+                  </select>
+                </label>
+                {keyStrategyDraft !== keyStrategy && (
+                  <Button
+                    size="sm"
+                    loading={savingKeyStrategy}
+                    onClick={async () => {
+                      setSavingKeyStrategy(true);
+                      try {
+                        await apiFetch(`/api/admin/providers/${encodeURIComponent(provider.id)}/key-strategy`, {
+                          method: "POST",
+                          body: JSON.stringify({ strategy: keyStrategyDraft }),
+                        });
+                        setKeyStrategy(keyStrategyDraft);
+                        notify("success", t("providers.keyStrategy.saved"));
+                      } catch (err: any) {
+                        notify("error", err.message || "Failed to save key strategy");
+                      } finally {
+                        setSavingKeyStrategy(false);
+                      }
+                    }}
+                  >
+                    {t("common.save")}
+                  </Button>
+                )}
+              </div>
+              <p className="text-xs text-text-muted">{t("providers.keyStrategy.hint")}</p>
+            </div>
+          </details>
+
+          {/* Proxy Pool Assignment */}
+          <details className="pt-4 border-t border-border-subtle" data-config-section="proxy-pool">
+            <summary className="flex cursor-pointer select-none items-center justify-between gap-2 text-sm font-semibold text-text-main [&::-webkit-details-marker]:hidden">
+              <span>Proxy Pool Assignment</span>
+              <span className="material-symbols-outlined text-[18px] text-text-muted" aria-hidden="true">
+                expand_more
+              </span>
+            </summary>
+            <div className="flex flex-col gap-3 pt-3">
+              <div className="grid gap-3 md:grid-cols-[1fr_1fr_auto] md:items-end">
+                <label className="flex flex-col gap-1.5 text-sm font-medium text-text-main">
+                  Proxy pool
+                  <select value={proxyAssignment?.poolId || ""} onChange={(event) => setProxyAssignment((current) => ({ poolId: event.target.value, strategy: current?.strategy || "round-robin" }))} className="w-full py-2.5 px-3 text-sm bg-surface-2 border border-transparent rounded-[10px] text-text-main focus:outline-none focus:ring-2 focus:ring-brand-500/30">
+                    <option value="">None (direct)</option>
+                    {proxyPools.map((pool) => <option key={pool.id} value={pool.id}>{pool.name}{pool.enabled ? "" : " (disabled)"}</option>)}
+                  </select>
+                </label>
+                <label className="flex flex-col gap-1.5 text-sm font-medium text-text-main">
+                  Rotation strategy
+                  <select value={proxyAssignment?.strategy || "round-robin"} onChange={(event) => setProxyAssignment((current) => ({ poolId: current?.poolId || "", strategy: event.target.value as "none" | "round-robin" | "random" }))} className="w-full py-2.5 px-3 text-sm bg-surface-2 border border-transparent rounded-[10px] text-text-main focus:outline-none focus:ring-2 focus:ring-brand-500/30">
+                    <option value="round-robin">Round-robin</option>
+                    <option value="random">Random</option>
+                    <option value="none">First enabled proxy only</option>
+                  </select>
+                </label>
+                {(proxyAssignment?.poolId || "") !== storedProxyPoolId ||
+                  (proxyAssignment?.strategy || "round-robin") !== storedProxyStrategy ? (
+                  <Button size="sm" loading={savingProxyAssignment} onClick={async () => {
+                    setSavingProxyAssignment(true);
+                    try {
+                      const result = await apiFetch<{ assignment: { poolId: string; strategy: "none" | "round-robin" | "random" } | null }>(`/api/admin/providers/${encodeURIComponent(provider.id)}/proxy-assignment`, { method: "POST", body: JSON.stringify({ poolId: proxyAssignment?.poolId || "", strategy: proxyAssignment?.strategy || "round-robin" }) });
+                      setProxyAssignment(result.assignment);
+                      notify("success", result.assignment ? "Proxy pool assigned to provider" : "Provider uses direct egress");
+                    } catch (err: any) {
+                      notify("error", err.message || "Failed to save proxy assignment");
+                    } finally {
+                      setSavingProxyAssignment(false);
+                    }
+                  }}>{t("common.save")}</Button>
+                ) : null}
+              </div>
+              <p className="text-xs text-text-muted">Connections can inherit this assignment, select their own pool, or force direct egress.</p>
+            </div>
+          </details>
+
+          {/* Egress Relay URL (advanced) */}
+          {provider.supportsProxy !== false && (
+            <details className="pt-4 border-t border-border-subtle" data-config-section="egress-relay">
+              <summary className="flex cursor-pointer select-none items-center justify-between gap-2 text-sm font-semibold text-text-main [&::-webkit-details-marker]:hidden">
+                <span>{t("providers.proxyLabel")}</span>
+                <span className="material-symbols-outlined text-[18px] text-text-muted" aria-hidden="true">
+                  expand_more
+                </span>
+              </summary>
+              <div className="flex flex-col gap-3 pt-3">
+                <Input
+                  label={t("providers.proxyLabel")}
+                  placeholder={t("providers.proxyPlaceholder")}
+                  hint={t("providers.proxyHint")}
+                  value={proxyUrl}
+                  onChange={(e) => setProxyUrl(e.target.value)}
+                />
+                {(proxyUrl.trim() !== storedProxyUrl || savingProxy) && (
+                  <div className="flex flex-wrap items-center gap-2">
+                    <Button size="sm" onClick={handleSaveProxy} loading={savingProxy}>
+                      {t("common.save")}
+                    </Button>
+                    {provider.hasProxy && (
+                      <Button
+                        size="sm"
+                        variant="secondary"
+                        onClick={handleResetProxy}
+                        loading={savingProxy}
+                      >
+                        {t("providers.resetProxy")}
+                      </Button>
+                    )}
+                  </div>
+                )}
+                {provider.hasProxy && (
+                  <div>
+                    <Badge variant="success" size="sm">
+                      Proxy active
+                    </Badge>
+                  </div>
+                )}
+              </div>
+            </details>
+          )}
+
+          {!provider.isBuiltIn && (
+            <div className="pt-4 border-t border-border-subtle flex justify-end">
               <Button
                 size="sm"
                 variant="secondary"
@@ -1219,112 +1464,6 @@ export default function ProviderDetailPage({
               >
                 {t("providers.deleteProvider")}
               </Button>
-            )}
-          </div>
-
-          <div className="pt-4 border-t border-border-subtle flex flex-col gap-3">
-            <h4 className="text-sm font-semibold text-text-main">{t("providers.keyStrategy.title")}</h4>
-            <div className="grid gap-3 md:grid-cols-[1fr_auto] md:items-end">
-              <label className="flex flex-col gap-1.5 text-sm font-medium text-text-main">
-                {t("providers.keyStrategy.label")}
-                <select
-                  value={keyStrategy}
-                  onChange={(event) => setKeyStrategy(event.target.value as typeof keyStrategy)}
-                  className="w-full py-2.5 px-3 text-sm bg-surface-2 border border-transparent rounded-[10px] text-text-main focus:outline-none focus:ring-2 focus:ring-brand-500/30"
-                >
-                  <option value="priority">{t("providers.keyStrategy.priority")}</option>
-                  <option value="round-robin">{t("providers.keyStrategy.roundRobin")}</option>
-                  <option value="random">{t("providers.keyStrategy.random")}</option>
-                  <option value="least-used">{t("providers.keyStrategy.leastUsed")}</option>
-                </select>
-              </label>
-              <Button
-                size="sm"
-                loading={savingKeyStrategy}
-                onClick={async () => {
-                  setSavingKeyStrategy(true);
-                  try {
-                    await apiFetch(`/api/admin/providers/${encodeURIComponent(provider.id)}/key-strategy`, {
-                      method: "POST",
-                      body: JSON.stringify({ strategy: keyStrategy }),
-                    });
-                    notify("success", t("providers.keyStrategy.saved"));
-                  } catch (err: any) {
-                    notify("error", err.message || "Failed to save key strategy");
-                  } finally {
-                    setSavingKeyStrategy(false);
-                  }
-                }}
-              >
-                {t("common.save")}
-              </Button>
-            </div>
-            <p className="text-xs text-text-muted">{t("providers.keyStrategy.hint")}</p>
-          </div>
-
-          <div className="pt-4 border-t border-border-subtle flex flex-col gap-3">
-  <h4 className="text-sm font-semibold text-text-main">Proxy Pool Assignment</h4>
-  <div className="grid gap-3 md:grid-cols-[1fr_1fr_auto] md:items-end">
-  <label className="flex flex-col gap-1.5 text-sm font-medium text-text-main">
-  Proxy pool
-  <select value={proxyAssignment?.poolId || ""} onChange={(event) => setProxyAssignment((current) => ({ poolId: event.target.value, strategy: current?.strategy || "round-robin" }))} className="w-full py-2.5 px-3 text-sm bg-surface-2 border border-transparent rounded-[10px] text-text-main focus:outline-none focus:ring-2 focus:ring-brand-500/30">
-  <option value="">None (direct)</option>
-  {proxyPools.map((pool) => <option key={pool.id} value={pool.id}>{pool.name}{pool.enabled ? "" : " (disabled)"}</option>)}
-  </select>
-  </label>
-  <label className="flex flex-col gap-1.5 text-sm font-medium text-text-main">
-  Rotation strategy
-  <select value={proxyAssignment?.strategy || "round-robin"} onChange={(event) => setProxyAssignment((current) => ({ poolId: current?.poolId || "", strategy: event.target.value as "none" | "round-robin" | "random" }))} className="w-full py-2.5 px-3 text-sm bg-surface-2 border border-transparent rounded-[10px] text-text-main focus:outline-none focus:ring-2 focus:ring-brand-500/30">
-  <option value="round-robin">Round-robin</option>
-  <option value="random">Random</option>
-  <option value="none">First enabled proxy only</option>
-  </select>
-  </label>
-  <Button size="sm" loading={savingProxyAssignment} onClick={async () => {
-    setSavingProxyAssignment(true);
-    try {
-      const result = await apiFetch<{ assignment: { poolId: string; strategy: "none" | "round-robin" | "random" } | null }>(`/api/admin/providers/${encodeURIComponent(provider.id)}/proxy-assignment`, { method: "POST", body: JSON.stringify({ poolId: proxyAssignment?.poolId || "", strategy: proxyAssignment?.strategy || "round-robin" }) });
-      setProxyAssignment(result.assignment);
-      notify("success", result.assignment ? "Proxy pool assigned to provider" : "Provider uses direct egress");
-    } catch (err: any) {
-      notify("error", err.message || "Failed to save proxy assignment");
-    } finally {
-      setSavingProxyAssignment(false);
-    }
-  }}>Save</Button>
-  </div>
-  <p className="text-xs text-text-muted">Connections can inherit this assignment, select their own pool, or force direct egress.</p>
-  </div>
-
-  {provider.supportsProxy !== false && (
-            <div className="pt-4 border-t border-border-subtle flex flex-col gap-3">
-              <Input
-                label={t("providers.proxyLabel")}
-                placeholder={t("providers.proxyPlaceholder")}
-                hint={t("providers.proxyHint")}
-                value={proxyUrl}
-                onChange={(e) => setProxyUrl(e.target.value)}
-              />
-              <div className="flex flex-wrap items-center gap-2">
-                <Button size="sm" onClick={handleSaveProxy} loading={savingProxy}>
-                  {t("common.save")}
-                </Button>
-                {provider.hasProxy && (
-                  <Button
-                    size="sm"
-                    variant="secondary"
-                    onClick={handleResetProxy}
-                    loading={savingProxy}
-                  >
-                    {t("providers.resetProxy")}
-                  </Button>
-                )}
-                {provider.hasProxy && (
-                  <Badge variant="success" size="sm">
-                    Proxy active
-                  </Badge>
-                )}
-              </div>
             </div>
           )}
         </div>
@@ -1337,15 +1476,22 @@ export default function ProviderDetailPage({
           title={t("providers.searchConfigTitle")}
           icon="travel_explore"
           action={
-            <Button
-              size="sm"
-              variant={isThisSearchActive ? "secondary" : "primary"}
-              icon={isThisSearchActive ? "check_circle" : "offline_pin"}
-              onClick={handleMakeActiveSearch}
-              disabled={isThisSearchActive}
-            >
-              {isThisSearchActive ? t("providers.searchActive") : t("providers.makeActiveSearch")}
-            </Button>
+            <div className="flex flex-col items-end gap-1">
+              <Button
+                size="sm"
+                variant={isThisSearchActive ? "secondary" : "primary"}
+                icon={isThisSearchActive ? "check_circle" : "offline_pin"}
+                onClick={handleMakeActiveSearch}
+                disabled={isThisSearchActive || searchNeedsConnection}
+              >
+                {isThisSearchActive ? t("providers.searchActive") : t("providers.makeActiveSearch")}
+              </Button>
+              {searchNeedsConnection && !isThisSearchActive && (
+                <p className="text-[11px] text-amber-600 dark:text-amber-400">
+                  {t("providers.addConnectionFirst")}
+                </p>
+              )}
+            </div>
           }
         >
           <div className="flex flex-col gap-4 text-sm">

@@ -19,7 +19,6 @@ export interface ModalProps {
   footer?: ReactNode;
   size?: keyof typeof sizes;
   closeOnOverlay?: boolean;
-  showTrafficLights?: boolean;
   className?: string;
 }
 
@@ -31,7 +30,6 @@ export default function Modal({
   footer,
   size = "md",
   closeOnOverlay = true,
-  showTrafficLights = true,
   className,
 }: ModalProps) {
   useEffect(() => {
@@ -65,38 +63,20 @@ export default function Modal({
           className
         )}
       >
-        {(title || showTrafficLights) && (
-          <div className="flex items-center justify-between px-4 py-3 border-b border-border-subtle">
-            <div className="flex items-center min-w-0">
-              {showTrafficLights && (
-                <div className="hidden lg:flex items-center gap-2 mr-4">
-                  <button
-                    type="button"
-                    onClick={onClose}
-                    aria-label="Close"
-                    title="Close"
-                    className="w-3.5 h-3.5 rounded-full bg-[#FF5F56] hover:brightness-90 transition-all cursor-pointer flex items-center justify-center group/dot"
-                  >
-                    <span className="text-[8px] font-bold text-white opacity-0 group-hover/dot:opacity-100 transition-opacity leading-none">
-                      ✕
-                    </span>
-                  </button>
-                  <div className="w-3.5 h-3.5 rounded-full bg-[#3a3a3a]/20 dark:bg-white/15" />
-                  <div className="w-3.5 h-3.5 rounded-full bg-[#3a3a3a]/20 dark:bg-white/15" />
-                </div>
-              )}
-              {title && <h2 className="text-base font-semibold text-text-main truncate">{title}</h2>}
-            </div>
-            <button
-              type="button"
-              onClick={onClose}
-              aria-label="Close"
-              className="lg:hidden p-1.5 rounded-[10px] text-text-muted hover:bg-surface-2 hover:text-text-main transition-colors"
-            >
-              <span className="material-symbols-outlined text-[20px]">close</span>
-            </button>
+        <div className="flex items-center justify-between gap-3 px-4 py-3 border-b border-border-subtle">
+          <div className="flex items-center min-w-0">
+            {title && <h2 className="text-base font-semibold text-text-main truncate">{title}</h2>}
           </div>
-        )}
+          <button
+            type="button"
+            onClick={onClose}
+            aria-label="Close"
+            title="Close"
+            className="shrink-0 p-1.5 rounded-[10px] text-text-muted hover:bg-surface-2 hover:text-text-main transition-colors"
+          >
+            <span className="material-symbols-outlined text-[20px]">close</span>
+          </button>
+        </div>
 
         <div className="p-6 max-h-[calc(85vh-100px)] overflow-y-auto custom-scrollbar">{children}</div>
 

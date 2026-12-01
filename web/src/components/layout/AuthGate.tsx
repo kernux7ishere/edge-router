@@ -70,12 +70,6 @@ export default function AuthGate({
       </div>
 
       <Card elev className="w-full max-w-md">
-        <div className="flex items-center gap-2 mb-5">
-          <div className="w-3 h-3 rounded-full bg-[#FF5F56]" />
-          <div className="w-3 h-3 rounded-full bg-[#FFBD2E]" />
-          <div className="w-3 h-3 rounded-full bg-[#27C93F]" />
-        </div>
-
         <div className="flex items-center gap-3 mb-4">
           <div className="flex items-center justify-center size-10 rounded-[10px] bg-gradient-to-br from-brand-500 to-brand-700 shadow-[var(--shadow-warm)]">
             <span className="material-symbols-outlined text-white text-[22px]">hub</span>

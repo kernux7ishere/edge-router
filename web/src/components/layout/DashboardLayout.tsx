@@ -1,4 +1,4 @@
-import { useState, type ReactNode } from "react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
 import { useToast, type ToastType } from "@web/lib/toast";
 import Sidebar, { type PageId } from "./Sidebar";
 import Header from "./Header";
@@ -30,7 +30,7 @@ function getToastStyle(type: ToastType) {
 
 export default function DashboardLayout({
   activePage,
-  onNavigate,
+  onNavigate: onNavigateProp,
   hasKV,
   hasAI,
   onLock,
@@ -45,6 +45,54 @@ export default function DashboardLayout({
 }) {
   const [sidebarOpen, setSidebarOpen] = useState(false);
   const { toasts, dismiss } = useToast();
+  const menuButtonRef = useRef<HTMLButtonElement | null>(null);
+  const mobileDrawerRef = useRef<HTMLDivElement | null>(null);
+  const mainRef = useRef<HTMLElement | null>(null);
+  const prevSidebarOpenRef = useRef(false);
+
+  // Navigating from the drawer always closes it; this is the single close
+  // path so a nav tap can never leave the drawer covering the content.
+  const onNavigate = (page: PageId) => {
+    setSidebarOpen(false);
+    onNavigateProp(page);
+  };
+
+  const closeDrawer = () => setSidebarOpen(false);
+
+  // Drawer as a modal dialog (per the Modern Web Guidance navigation-drawer
+  // guide): while open, move focus into the drawer, make the content behind it
+  // inert, and close on Escape. When it closes, restore the content and return
+  // focus to the menu button that opened it.
+  useEffect(() => {
+    const main = mainRef.current;
+    if (sidebarOpen) {
+      main?.setAttribute("inert", "");
+      document.body.style.overflow = "hidden";
+      const first = mobileDrawerRef.current?.querySelector<HTMLElement>(
+        "button, [href], input, select, textarea, [tabindex]:not([tabindex='-1'])"
+      );
+      first?.focus({ preventScroll: true });
+      const onKeyDown = (e: KeyboardEvent) => {
+        if (e.key === "Escape") closeDrawer();
+      };
+      document.addEventListener("keydown", onKeyDown);
+      prevSidebarOpenRef.current = true;
+      return () => {
+        document.removeEventListener("keydown", onKeyDown);
+        main?.removeAttribute("inert");
+        document.body.style.overflow = "";
+      };
+    }
+    if (prevSidebarOpenRef.current) {
+      prevSidebarOpenRef.current = false;
+      // Restore focus once the closing transition painted the drawer out of the
+      // way; refocusing synchronously would target a still-sliding panel.
+      const frame = requestAnimationFrame(() => {
+        menuButtonRef.current?.focus({ preventScroll: true });
+      });
+      return () => cancelAnimationFrame(frame);
+    }
+  }, [sidebarOpen]);
 
   return (
     <div className="flex h-screen w-full overflow-hidden bg-bg">
@@ -77,13 +125,15 @@ export default function DashboardLayout({
         })}
       </div>
 
-      {/* Mobile Sidebar Overlay */}
-      {sidebarOpen && (
-        <div
-          className="fixed inset-0 z-40 bg-black/25 lg:hidden"
-          onClick={() => setSidebarOpen(false)}
-        />
-      )}
+      {/* Mobile Sidebar Backdrop — clearly dims the content so the drawer
+          reads as a separate layer (never a half-readable page underneath). */}
+      <div
+        className={`fixed inset-0 z-40 bg-black/60 backdrop-blur-[2px] transition-opacity duration-300 lg:hidden ${
+          sidebarOpen ? "opacity-100" : "opacity-0 pointer-events-none"
+        }`}
+        onClick={closeDrawer}
+        aria-hidden="true"
+      />
 
       {/* Desktop Sidebar */}
       <div className="hidden lg:flex">
@@ -95,28 +145,38 @@ export default function DashboardLayout({
         />
       </div>
 
-      {/* Mobile Sidebar */}
+      {/* Mobile Sidebar (drawer) */}
       <div
-        className={`fixed inset-y-0 left-0 z-50 transform lg:hidden transition-transform duration-300 ease-in-out ${
-          sidebarOpen ? "translate-x-0" : "-translate-x-full"
+        ref={mobileDrawerRef}
+        role="dialog"
+        aria-modal="true"
+        aria-label="Navigation"
+        aria-hidden={!sidebarOpen}
+        className={`fixed inset-y-0 left-0 z-50 transform lg:hidden transition-transform duration-300 ease-in-out shadow-[var(--shadow-elev)] ${
+          sidebarOpen ? "translate-x-0" : "-translate-x-full pointer-events-none"
         }`}
       >
         <Sidebar
           activePage={activePage}
           onNavigate={onNavigate}
-          onClose={() => setSidebarOpen(false)}
+          onClose={closeDrawer}
           hasKV={hasKV}
           hasAI={hasAI}
         />
       </div>
 
       {/* Main Content */}
-      <main className="flex flex-col flex-1 h-full min-w-0 relative transition-colors duration-300 isolate">
+      <main
+        ref={mainRef}
+        className="flex flex-col flex-1 h-full min-w-0 relative transition-colors duration-300 isolate"
+      >
         <div className="landing-grid absolute inset-0 pointer-events-none -z-10" aria-hidden="true" />
         <Header
           activePage={activePage}
           onMenuClick={() => setSidebarOpen(true)}
           onLock={onLock}
+          menuOpen={sidebarOpen}
+          menuButtonRef={menuButtonRef}
         />
         <div
           data-scroll-root

@@ -42,11 +42,25 @@ function isProviderKeyless(p: ProviderItem): boolean {
   return p.id === "cloudflare-ai" || p.id === "pollinations";
 }
 
+type ProviderRole = "search" | "fetch";
+
+function isSearchFetchProvider(p: ProviderItem): boolean {
+  return p.category === "search" || p.category === "fetch";
+}
+
+/** All roles a provider serves. Search & fetch use the `roles` array; a
+ *  legacy single `category` is used as a fallback. */
+function getProviderRoles(p: ProviderItem): ProviderRole[] {
+  if (Array.isArray(p.roles) && p.roles.length > 0) return p.roles;
+  if (p.category === "search" || p.category === "fetch") return [p.category];
+  return [];
+}
+
 function getProviderCategory(
   p: ProviderItem
 ): "oauth" | "apikey" | "keyless" | "custom" | "search" | "fetch" {
-  if (p.category === "search") return "search";
-  if (p.category === "fetch") return "fetch";
+  // Search & fetch providers live in one merged section; roles decide badges.
+  if (isSearchFetchProvider(p)) return getProviderRoles(p)[0] === "fetch" ? "fetch" : "search";
   if (!p.isBuiltIn) return "custom";
   if (p.authType === "oauth" || p.hasOAuth) return "oauth";
   if (p.authType === "native-binding") return "keyless";
@@ -175,7 +189,7 @@ export default function ProvidersPage({
       const cat = getProviderCategory(p);
       if (categoryFilter === "oauth" && cat !== "oauth") return false;
       if (categoryFilter === "apikey" && cat !== "apikey" && cat !== "keyless") return false;
-      if (categoryFilter === "search" && cat !== "search" && cat !== "fetch") return false;
+      if (categoryFilter === "search" && !isSearchFetchProvider(p)) return false;
       if (categoryFilter === "custom" && cat !== "custom") return false;
       return true;
     });
@@ -202,19 +216,20 @@ export default function ProvidersPage({
     const custom = sortConnectedFirst(
       filteredProviders.filter((p) => getProviderCategory(p) === "custom")
     );
-    const search = sortConnectedFirst(
-      filteredProviders.filter((p) => getProviderCategory(p) === "search")
-    );
-    const fetch = sortConnectedFirst(
-      filteredProviders.filter((p) => getProviderCategory(p) === "fetch")
-    );
+    // Search and fetch share ONE section; a provider appears once and its
+    // role(s) are shown as badges on the card (e.g. Firecrawl = search + fetch).
+    const searchFetch = sortConnectedFirst(filteredProviders.filter(isSearchFetchProvider));
 
     return [
       { id: "oauth", title: t("providers.sectionOAuth"), icon: "verified_user", items: oauth },
       { id: "apikey", title: t("providers.sectionApiKey"), icon: "key", items: apikey },
       { id: "keyless", title: t("providers.sectionKeyless"), icon: "bolt", items: keyless },
-      { id: "search", title: t("providers.sectionSearch"), icon: "travel_explore", items: search },
-      { id: "fetch", title: t("providers.sectionFetch"), icon: "download", items: fetch },
+      {
+        id: "search-fetch",
+        title: t("providers.sectionSearchFetch"),
+        icon: "travel_explore",
+        items: searchFetch,
+      },
       { id: "custom", title: t("providers.sectionCustom"), icon: "extension", items: custom },
     ].filter((s) => s.items.length > 0);
   }, [filteredProviders, t, agyStatus]);
@@ -224,6 +239,8 @@ export default function ProvidersPage({
     const isKeyless = isProviderKeyless(p);
     const isConnected = isProviderConnected(p);
     const cat = getProviderCategory(p);
+    const searchFetch = isSearchFetchProvider(p);
+    const roles = searchFetch ? getProviderRoles(p) : [];
     // Enabled, has connections, but every one of them is switched off: the
     // provider cannot serve anything even though it looks configured.
     const isDead = isProviderDead(p) && !isKeyless;
@@ -282,20 +299,25 @@ export default function ProvidersPage({
             </Badge>
           )}
 
-          {isConnected && cat !== "search" && cat !== "fetch" && p.models.length > 0 && (
+          {isConnected && !searchFetch && p.models.length > 0 && (
             <Badge variant="default" size="sm">
               {t("providers.modelsCount", { count: p.models.length })}
             </Badge>
           )}
 
-          {cat === "search" ? (
-            <Badge variant="info" size="sm">
-              {t("providers.badgeSearch")}
-            </Badge>
-          ) : cat === "fetch" ? (
-            <Badge variant="info" size="sm">
-              {t("providers.badgeFetch")}
-            </Badge>
+          {searchFetch ? (
+            <>
+              {roles.includes("search") && (
+                <Badge key="role-search" variant="info" size="sm">
+                  {t("providers.badgeSearch")}
+                </Badge>
+              )}
+              {roles.includes("fetch") && (
+                <Badge key="role-fetch" variant="info" size="sm">
+                  {t("providers.badgeFetch")}
+                </Badge>
+              )}
+            </>
           ) : cat === "oauth" ? (
             <Badge variant="primary" size="sm">
               OAuth
@@ -310,7 +332,7 @@ export default function ProvidersPage({
             </Badge>
           ) : null}
 
-          {isProviderKeyless(p) && (cat === "search" || cat === "fetch") && (
+          {isProviderKeyless(p) && searchFetch && (
             <Badge variant="success" size="sm">
               {t("providers.badgeKeyless")}
             </Badge>

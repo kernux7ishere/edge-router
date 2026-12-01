@@ -20,8 +20,7 @@ import { envHasUsableCredential, KEYLESS_PROVIDERS as KEYLESS_PROVIDER_IDS } fro
 import { registerCustomProvider } from "./config/providers";
 import { ownEntries } from "./adapters/openai-compatible";
 import { augmentRequestWithWebSearch, dispatchSearch } from "./search/dispatcher";
-import { fetchWithJinaReader } from "./search/jina";
-import { getSearchProviderBaseUrl, getSearchProviderKey } from "./search/providers";
+import { dispatchFetchCascade, resolveFetchProviders } from "./search/fetchCascade";
 import { handleGenerateImages, handleEditImages } from "./adapters/images";
 import { handleAudioSpeech, handleAudioTranscriptions, handleAudioTranslations } from "./adapters/audio";
 import {
@@ -436,20 +435,28 @@ app.post("/v1/search", async (c) => {
 app.post("/v1/web/fetch", async (c) => {
   try {
     const cfg = await getAdminConfigShared(c.env);
-    // Single source of truth: the Jina Reader provider switch under
-    // Providers → Web Fetch (Settings no longer has a duplicate toggle).
-    const providerEnabled = cfg.providerStates?.["jina-reader"]?.enabled !== false;
-    if (!providerEnabled) {
+    const body = (await c.req.json()) as { url: string; provider?: string };
+    if (!body.url) return c.json({ error: { message: "Parameter 'url' is required" } }, 400);
+    // Cascade: Jina Reader first, then Firecrawl (JS-rendered fallback). An
+    // explicit `provider` in the request (or the active search engine when it
+    // can fetch) moves that engine to the front. Each step honours its provider
+    // switch and usability; see search/fetchCascade.
+    const { enabled, unusable } = await resolveFetchProviders(c.env, cfg);
+    if (enabled.length === 0) {
+      const notes = unusable.map((entry) => `${entry.id} (${entry.reason})`).join(", ");
       return c.json(
-        { error: { message: "Web fetch is disabled: enable the Jina Reader provider in Providers → Web Fetch." } },
+        {
+          error: {
+            message:
+              `Web fetch is disabled: enable Jina Reader (keyless) or Firecrawl (needs an API key) ` +
+              `in Providers → Web Fetch.${notes ? ` Unusable: ${notes}.` : ""}`,
+          },
+        },
         404
       );
     }
-    const body = (await c.req.json()) as { url: string };
-    if (!body.url) return c.json({ error: { message: "Parameter 'url' is required" } }, 400);
-    const apiKey = await getSearchProviderKey(c.env, cfg, "jina-reader");
-    const baseUrl = getSearchProviderBaseUrl(c.env, cfg, "jina-reader");
-    return c.json(await fetchWithJinaReader(body.url, { apiKey, baseUrl }));
+    const result = await dispatchFetchCascade(c.env, cfg, body.url, enabled, body.provider);
+    return c.json(result.response);
   } catch (err: unknown) {
     return c.json({ error: { message: err instanceof Error ? err.message : String(err) } }, 500);
   }

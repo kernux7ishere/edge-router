@@ -1,3 +1,4 @@
+import type { RefObject } from "react";
 import { useI18n, type TranslationKey } from "@web/i18n";
 import { useTheme } from "@web/lib/theme";
 import type { PageId } from "./Sidebar";
@@ -17,10 +18,16 @@ export default function Header({
   activePage,
   onMenuClick,
   onLock,
+  menuOpen = false,
+  menuButtonRef,
 }: {
   activePage: PageId;
   onMenuClick: () => void;
   onLock: () => void;
+  /** Whether the mobile navigation drawer is open (for aria-expanded). */
+  menuOpen?: boolean;
+  /** Trigger ref so the drawer can return focus here when it closes. */
+  menuButtonRef?: RefObject<HTMLButtonElement | null>;
 }) {
   const { locale, setLocale, t } = useI18n();
   const { isDark, toggleTheme } = useTheme();
@@ -30,10 +37,13 @@ export default function Header({
     <header className="shrink-0 flex items-center justify-between gap-3 px-4 lg:px-8 pt-3 pb-2.5 border-b border-border-subtle bg-surface/60 backdrop-blur-xl lg:bg-transparent lg:backdrop-blur-none z-20">
       <div className="flex items-center gap-3 min-w-0 flex-1">
         <button
+          ref={menuButtonRef}
           type="button"
           onClick={onMenuClick}
           className="lg:hidden text-text-main hover:text-primary transition-colors shrink-0"
           aria-label="Open menu"
+          aria-haspopup="dialog"
+          aria-expanded={menuOpen}
         >
           <span className="material-symbols-outlined">menu</span>
         </button>
@@ -98,7 +108,7 @@ export default function Header({
         <button
           type="button"
           onClick={onLock}
-          className="hidden sm:flex items-center justify-center size-9 rounded-full text-text-muted hover:text-text-main hover:bg-surface-2 transition-colors"
+          className="flex items-center justify-center size-9 rounded-full text-text-muted hover:text-text-main hover:bg-surface-2 transition-colors"
           aria-label={t("auth.lock")}
           title={t("auth.lock")}
         >

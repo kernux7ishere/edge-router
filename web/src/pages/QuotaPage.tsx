@@ -3,6 +3,7 @@ import {
   apiFetch,
   type ConnectionQuotaResult,
   type QuotaConnectionSummary,
+  type QuotaConnectionsResponse,
   type QuotaRow,
   type UsageSummaryItem,
   type ApiKeyItem,
@@ -160,6 +161,7 @@ export default function QuotaPage() {
   const { notify } = useToast();
 
   const [connections, setConnections] = useState<QuotaConnectionSummary[]>([]);
+  const [unsupportedConnections, setUnsupportedConnections] = useState<QuotaConnectionSummary[]>([]);
   const [quotaMap, setQuotaMap] = useState<Record<string, ConnectionQuotaResult>>({});
   const [loadingMap, setLoadingMap] = useState<Record<string, boolean>>({});
   const [keyItems, setKeyItems] = useState<ApiKeyItem[]>([]);
@@ -210,12 +212,13 @@ export default function QuotaPage() {
     setCountdown(60);
     try {
       const [quotasRes, keysRes, usageRes] = await Promise.all([
-        apiFetch<{ ok: boolean; connections: QuotaConnectionSummary[] }>("/api/admin/quotas"),
+        apiFetch<QuotaConnectionsResponse>("/api/admin/quotas"),
         apiFetch<{ keys: ApiKeyItem[] }>("/api/admin/virtual-keys"),
         apiFetch<{ summaries: UsageSummaryItem[] }>("/api/admin/usage"),
       ]);
       const list = quotasRes.connections || [];
       setConnections(list);
+      setUnsupportedConnections(quotasRes.unsupported || []);
       setKeyItems(keysRes.keys || []);
       setUsageSummaries(usageRes.summaries || []);
       setInitialLoading(false);
@@ -260,9 +263,10 @@ export default function QuotaPage() {
         method: "PATCH",
         body: JSON.stringify({ id: credId, index: conn.index, enabled }),
       });
-      setConnections((prev) =>
-        prev.map((c) => (c.connectionId === conn.connectionId ? { ...c, enabled } : c))
-      );
+      const patch = (prev: QuotaConnectionSummary[]) =>
+        prev.map((c) => (c.connectionId === conn.connectionId ? { ...c, enabled } : c));
+      setConnections(patch);
+      setUnsupportedConnections(patch);
     } catch (err: any) {
       notify("error", err.message || "Failed to update connection");
     }
@@ -287,7 +291,12 @@ export default function QuotaPage() {
     if (!expiringFirst) return filtered;
 
     const earliestReset = (connId: string) => {
-      const rows = quotaMap[connId]?.quotas || [];
+      // Prefer a freshly fetched result, else the buckets the list already
+      // carries (the API probes supported providers up front).
+      const rows =
+        quotaMap[connId]?.quotas ||
+        connections.find((c) => c.connectionId === connId)?.quotas ||
+        [];
       const times = rows
         .map((r) => (r.resetAt ? new Date(r.resetAt).getTime() : Number.POSITIVE_INFINITY))
         .filter((ms) => Number.isFinite(ms));
@@ -296,6 +305,15 @@ export default function QuotaPage() {
 
     return filtered.toSorted((a, b) => earliestReset(a.connectionId) - earliestReset(b.connectionId));
   }, [connections, providerFilter, statusFilter, expiringFirst, quotaMap]);
+
+  const visibleUnsupported = useMemo(() => {
+    return unsupportedConnections.filter((c) => {
+      if (providerFilter !== "all" && c.provider !== providerFilter) return false;
+      if (statusFilter === "active" && !c.enabled) return false;
+      if (statusFilter === "disabled" && c.enabled) return false;
+      return true;
+    });
+  }, [unsupportedConnections, providerFilter, statusFilter]);
 
   const budgetedKeys = useMemo(
     () => keyItems.filter((vk) => vk.dailyBudgetUsd || vk.monthlyBudgetUsd),
@@ -399,12 +417,22 @@ export default function QuotaPage() {
             <p className="mt-1 text-xs text-text-muted max-w-md mx-auto">
               {t("quota.noConnectionsDesc")}
             </p>
+            {visibleUnsupported.length > 0 && (
+              <p className="mt-1 text-xs text-text-muted max-w-md mx-auto">
+                {t("quota.noQuotaProviders")}
+              </p>
+            )}
           </div>
         </Card>
       ) : (
         <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
           {visibleConnections.map((conn) => {
-            const result = quotaMap[conn.connectionId];
+            // The list response already carries the last fetched buckets.
+            const result =
+              quotaMap[conn.connectionId] ||
+              (conn.quotas?.length
+                ? ({ ...conn, quotas: conn.quotas, fetchedAt: "" } as ConnectionQuotaResult)
+                : undefined);
             const isLoading = Boolean(loadingMap[conn.connectionId]);
 
             return (
@@ -486,6 +514,52 @@ export default function QuotaPage() {
             );
           })}
         </div>
+      )}
+
+      {/* Connected providers without quota data (collapsed by default) */}
+      {visibleUnsupported.length > 0 && (
+        <details className="group rounded-xl border border-border bg-surface">
+          <summary className="flex cursor-pointer list-none items-center justify-between gap-2 px-4 py-3 text-sm font-medium text-text-main select-none [&::-webkit-details-marker]:hidden">
+            <span className="min-w-0 truncate">
+              {t("quota.unsupportedTitle", { count: visibleUnsupported.length })}
+            </span>
+            <span
+              className="material-symbols-outlined shrink-0 text-[18px] text-text-muted transition-transform group-open:rotate-180"
+              aria-hidden="true"
+            >
+              expand_more
+            </span>
+          </summary>
+          <div className="border-t border-border-subtle px-4 py-3">
+            <p className="mb-2 text-xs text-text-muted">{t("quota.unsupportedDesc")}</p>
+            <ul className="divide-y divide-border-subtle">
+              {visibleUnsupported.map((conn) => (
+                <li
+                  key={conn.connectionId}
+                  className={`flex items-center gap-2 py-1.5 px-1.5 rounded-lg transition-colors hover:bg-surface-2/40 ${
+                    conn.enabled ? "" : "opacity-60"
+                  }`}
+                >
+                  <ProviderIcon providerId={conn.provider} size={20} />
+                  <span className="text-xs font-medium text-text-main truncate min-w-0">
+                    {conn.providerName}
+                  </span>
+                  <span className="text-xs text-text-muted truncate min-w-0 flex-1">
+                    {conn.name}
+                    {conn.email && conn.email !== conn.name ? ` · ${conn.email}` : ""}
+                    {` · ${conn.maskedKey}`}
+                  </span>
+                  <span className="text-[10px] font-mono text-text-muted shrink-0">
+                    #{conn.priority}
+                  </span>
+                  <Badge variant={conn.enabled ? "success" : "default"} size="sm">
+                    {conn.enabled ? t("quota.activeOnly") : t("quota.disabledOnly")}
+                  </Badge>
+                </li>
+              ))}
+            </ul>
+          </div>
+        </details>
       )}
 
       {/* API Key Budgets */}

@@ -201,6 +201,8 @@ export interface ProviderItem {
   hasOAuth?: boolean;
   authModes?: Array<"oauth" | "apikey">;
   category?: string;
+  /** Every role the provider serves (source of truth for search/fetch). */
+  roles?: ("search" | "fetch")[];
   providerType?: "llm" | "search" | "fetch";
   requiresKey?: boolean;
   requiresUrl?: boolean;
@@ -314,6 +316,14 @@ export interface QuotaConnectionSummary {
   quotaSupported: boolean;
 }
 
+export interface QuotaConnectionsResponse {
+  ok: boolean;
+  /** Connections whose provider exposes quota data (main list). */
+  connections: QuotaConnectionSummary[];
+  /** Connected providers that do not expose quota data (collapsed disclosure). */
+  unsupported?: QuotaConnectionSummary[];
+}
+
 export interface ConnectionQuotaResult {
   connectionId: string;
   provider: string;
@@ -323,6 +333,26 @@ export interface ConnectionQuotaResult {
   message?: string;
   error?: string;
   fetchedAt: string;
+}
+
+/** Connection summary returned by GET /api/admin/quotas (with last buckets). */
+export interface QuotaConnectionSummary {
+  connectionId: string;
+  provider: string;
+  providerName: string;
+  index: number;
+  name: string;
+  email?: string;
+  maskedKey: string;
+  priority: number;
+  enabled: boolean;
+  authType: string;
+  isEnv?: boolean;
+  quotaSupported: boolean;
+  quotas?: QuotaRow[];
+  plan?: string;
+  error?: string;
+  message?: string;
 }
 
 export interface AntigravityStatusResponse {

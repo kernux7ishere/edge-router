@@ -38,6 +38,13 @@ export interface QuotaConnectionSummary {
   authType: string;
   isEnv?: boolean;
   quotaSupported: boolean;
+  /** Last fetched buckets (set by fetchConnectionQuota). */
+  quotas?: QuotaRow[];
+  plan?: string;
+  /** Fetch error, e.g. an auth failure worth surfacing. */
+  error?: string;
+  /** Human hint for providers without a quota API. */
+  message?: string;
 }
 
 export interface ConnectionQuotaResult {
@@ -63,7 +70,6 @@ const QUOTA_SUPPORTED_PROVIDERS = new Set([
   "cerebras",
   "sambanova",
   "mistral",
-  "nvidia",
   "alibaba",
 ]);
 
@@ -543,6 +549,37 @@ async function fetchOpenAICompatHeaderQuota(
     quotas,
     quotaSupported: true,
   };
+}
+
+/**
+ * Split quota connection summaries into those that actually carry quota data
+ * (main grid) and the remaining connected-but-unsupported connections.
+ *
+ * `quotaSupported` is a static "this provider has a quota API" flag, but some
+ * providers only expose numbers through the generic /models rate-limit probe
+ * and often return none. A connection with no buckets, no balance and no quota
+ * data is a placeholder card, so it is demoted to the unsupported list instead
+ * of filling the main grid (the Bug 25 symptom).
+ */
+export function partitionQuotaConnections(connections: QuotaConnectionSummary[]): {
+  supported: QuotaConnectionSummary[];
+  unsupported: QuotaConnectionSummary[];
+} {
+  const supported: QuotaConnectionSummary[] = [];
+  const unsupported: QuotaConnectionSummary[] = [];
+  for (const conn of connections) {
+    // A static "supported" provider still has no data until it answers: only a
+    // fetched result with buckets belongs in the main grid. Auth failures keep
+    // their card so the admin sees the broken connection.
+    const hasData = Array.isArray(conn.quotas) && conn.quotas.length > 0;
+    const authFailure = conn.quotaSupported && Boolean(conn.error);
+    const isSupported =
+      conn.quotaSupported && QUOTA_SUPPORTED_PROVIDERS.has(conn.provider) && (hasData || authFailure);
+    (isSupported ? supported : unsupported).push(
+      isSupported ? conn : { ...conn, quotaSupported: false }
+    );
+  }
+  return { supported, unsupported };
 }
 
 export async function listQuotaConnections(env: EnvBindings): Promise<QuotaConnectionSummary[]> {

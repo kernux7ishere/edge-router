@@ -11,11 +11,20 @@
  */
 
 export type SearchProviderCategory = "search" | "fetch";
+/** Provider may serve more than one role (e.g. Firecrawl does search AND fetch). */
+export type SearchProviderRole = SearchProviderCategory;
 
 export interface SearchProviderDefinition {
   id: string;
   name: string;
+  /**
+   * Single-role category kept for backward compatibility. It mirrors
+   * `roles[0]` and must never be the source of truth for multi-role
+   * providers — read `roles` instead.
+   */
   category: SearchProviderCategory;
+  /** Every role the provider can serve (source of truth). */
+  roles: SearchProviderRole[];
   description: string;
   authType: "apikey" | "native-binding";
   /** API key required before the provider can be used. */
@@ -39,6 +48,7 @@ export const SEARCH_PROVIDERS: Record<string, SearchProviderDefinition> = {
     id: "tavily",
     name: "Tavily",
     category: "search",
+    roles: ["search"],
     description: "AI-oriented web search with optional answer summaries.",
     authType: "apikey",
     requiresKey: true,
@@ -53,6 +63,7 @@ export const SEARCH_PROVIDERS: Record<string, SearchProviderDefinition> = {
     id: "exa",
     name: "Exa",
     category: "search",
+    roles: ["search"],
     description: "Neural search over a semantic web index.",
     authType: "apikey",
     requiresKey: true,
@@ -67,6 +78,7 @@ export const SEARCH_PROVIDERS: Record<string, SearchProviderDefinition> = {
     id: "firecrawl",
     name: "Firecrawl",
     category: "search",
+    roles: ["search", "fetch"],
     description: "Web search and crawling powered by Firecrawl.",
     authType: "apikey",
     requiresKey: true,
@@ -81,6 +93,7 @@ export const SEARCH_PROVIDERS: Record<string, SearchProviderDefinition> = {
     id: "serper",
     name: "Google Serper",
     category: "search",
+    roles: ["search"],
     description: "Google Search results via the Serper API.",
     authType: "apikey",
     requiresKey: true,
@@ -95,6 +108,7 @@ export const SEARCH_PROVIDERS: Record<string, SearchProviderDefinition> = {
     id: "jina-reader",
     name: "Jina Reader",
     category: "fetch",
+    roles: ["fetch"],
     description: "Converts any URL into clean Markdown for /v1/web/fetch and RAG.",
     authType: "native-binding",
     requiresKey: false,
@@ -111,7 +125,7 @@ export const SEARCH_PROVIDERS: Record<string, SearchProviderDefinition> = {
 /** Cascade order used when `provider` is `auto`. */
 export const SEARCH_PROVIDER_ORDER = ["tavily", "exa", "firecrawl", "serper"];
 
-export const FETCH_PROVIDER_ORDER = ["jina-reader"];
+export const FETCH_PROVIDER_ORDER: Array<"jina-reader" | "firecrawl"> = ["jina-reader", "firecrawl"];
 
 export function getSearchProviderDefinition(
   providerId: string
@@ -126,4 +140,21 @@ export function listSearchProviderDefinitions(): SearchProviderDefinition[] {
 
 export function isSearchProviderId(providerId: string): boolean {
   return Boolean(SEARCH_PROVIDERS[(providerId || "").trim().toLowerCase()]);
+}
+
+/**
+ * Roles for a provider. Falls back to the legacy single `category` for any
+ * definition that predates the multi-role registry.
+ */
+export function getSearchProviderRoles(
+  definition: Partial<Pick<SearchProviderDefinition, "roles" | "category">>
+): SearchProviderRole[] {
+  if (definition.roles && definition.roles.length > 0) return definition.roles;
+  return definition.category ? [definition.category] : [];
+}
+
+/** True when the provider serves the given role (e.g. `hasSearchProviderRole(id, "fetch")`). */
+export function hasSearchProviderRole(providerId: string, role: SearchProviderRole): boolean {
+  const definition = getSearchProviderDefinition(providerId);
+  return definition ? getSearchProviderRoles(definition).includes(role) : false;
 }

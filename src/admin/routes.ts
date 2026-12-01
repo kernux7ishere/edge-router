@@ -39,6 +39,7 @@ import {
   SEARCH_PROVIDERS,
   SEARCH_PROVIDER_ORDER,
   isSearchProviderId,
+  getSearchProviderDefinition,
 } from "@/config/searchProviders";
 import {
   encodeRelayProxy,
@@ -53,7 +54,7 @@ import {
 import { discoverModels } from "./modelDiscovery";
 import { classifyError, executeDirectProviderTest } from "./providerTest";
 import { resolveRequestProxy } from "@/routing/proxyResolver";
-import { fetchConnectionQuota, listQuotaConnections } from "./quotaTracker";
+import { fetchConnectionQuota, listQuotaConnections, partitionQuotaConnections } from "./quotaTracker";
 import { getSearchProviderBaseUrl } from "@/search/providers";
 import {
   discoverAndStoreProviderIcon,
@@ -138,6 +139,7 @@ async function buildSearchProviderItems(
         hasOAuth: false,
         authModes: definition.supportsApiKey ? ["apikey"] : [],
         category: definition.category,
+        roles: definition.roles,
         providerType: definition.category,
         requiresKey: definition.requiresKey,
         requiresUrl: Boolean(definition.requiresUrl),
@@ -1534,10 +1536,18 @@ async function serializeSearchConfig(
 adminRouter.get("/search/config", async (c) => {
   const cfg = await getAdminConfig(c.env);
   const activeProvider = cfg.searchConfig?.activeProvider || "auto";
+  // `?provider=<id>` scopes the example to that engine (the provider detail
+  // page) instead of the globally active one. Unknown ids fall back to the
+  // active engine so the example is always runnable.
+  const requestedProvider = (c.req.query("provider") || "").trim().toLowerCase();
+  const exampleProvider = isSearchProviderId(requestedProvider) ? requestedProvider : activeProvider;
+  const sampleEngine =
+    exampleProvider === "auto" ? "tavily" : exampleProvider;
   const engines = Object.values(SEARCH_PROVIDERS).map((definition) => ({
     id: definition.id,
     name: definition.name,
     category: definition.category,
+    roles: definition.roles,
     description: definition.description,
     requiresKey: definition.requiresKey,
     website: definition.website,
@@ -1555,7 +1565,7 @@ adminRouter.get("/search/config", async (c) => {
       endpoint: `${origin}/v1/search`,
       method: "POST",
       request: {
-        provider: activeProvider,
+        provider: exampleProvider,
         query: "cloudflare workers limits",
         limit: 5,
       },
@@ -1563,11 +1573,11 @@ adminRouter.get("/search/config", async (c) => {
         `curl -sS ${origin}/v1/search \\`,
         "  -H \"Authorization: Bearer $EDGEROUTER_KEY\" \\",
         "  -H \"Content-Type: application/json\" \\",
-        `  -d '${JSON.stringify({ provider: activeProvider, query: "cloudflare workers limits", limit: 5 })}'`,
+        `  -d '${JSON.stringify({ provider: exampleProvider, query: "cloudflare workers limits", limit: 5 })}'`,
       ].join("\n"),
       sampleResponse: {
         query: "cloudflare workers limits",
-        provider: activeProvider === "auto" ? "tavily" : activeProvider,
+        provider: sampleEngine,
         took_ms: 412,
         total_results: 1,
         results: [
@@ -1575,7 +1585,7 @@ adminRouter.get("/search/config", async (c) => {
             title: "Limits · Cloudflare Workers docs",
             url: "https://developers.cloudflare.com/workers/platform/limits/",
             content: "Workers plans differ in CPU time, memory, subrequests…",
-            engine: activeProvider === "auto" ? "tavily" : activeProvider,
+            engine: sampleEngine,
           },
         ],
       },
@@ -1595,6 +1605,36 @@ adminRouter.get("/search", async (c) => {
 adminRouter.post("/search", async (c) => {
   const body = (await c.req.json()) as Record<string, string>;
   const activeProvider = body.engine || body.activeProvider;
+
+  // Never activate a search engine that cannot serve a request: a provider
+  // whose definition requires a key needs at least one enabled credential
+  // (stored or from the environment). Keyless engines (e.g. Jina Reader) pass.
+  // A key submitted in the same legacy request counts once it is stored below.
+  const activating = activeProvider && activeProvider !== "auto" ? activeProvider : "";
+  if (activating) {
+    const definition = getSearchProviderDefinition(activating);
+    if (!definition) {
+      return c.json({ ok: false, error: `Unknown search engine "${activating}"` }, 400);
+    }
+    if (definition.requiresKey) {
+      const route = SEARCH_KEY_ROUTES.find((r) => r.id === definition.id);
+      const incoming = route ? body[route.field] : undefined;
+      const postedKey =
+        typeof incoming === "string" && incoming.trim() && !incoming.includes("****");
+      if (!postedKey) {
+        const credentials = await getProviderCredentials(c.env, definition.id).catch(() => []);
+        if (credentials.length === 0) {
+          return c.json(
+            {
+              ok: false,
+              error: `Add a connection (API key) for ${definition.name} before making it the active search engine.`,
+            },
+            400
+          );
+        }
+      }
+    }
+  }
 
   await mutateAdminConfig(c.env, (cfg) => {
     cfg.searchConfig = {
@@ -2212,8 +2252,34 @@ adminRouter.post("/circuits/:provider/reset", async (c) => {
 // Quota Tracker
 // ---------------------------------------------------------------------------
 adminRouter.get("/quotas", async (c) => {
-  const connections = await listQuotaConnections(c.env);
-  return c.json({ ok: true, connections });
+  const all = await listQuotaConnections(c.env);
+  // A static "this provider has a quota API" flag is not data: probe each
+  // supported connection (the dashboard refreshes quotas one by one anyway) so
+  // the main grid only lists connections that really returned buckets. Only
+  // statically supported providers are probed; others are never fetched.
+  const probed = await Promise.all(
+    all.map(async (conn) => {
+      if (!conn.quotaSupported) return conn;
+      try {
+        const result = await fetchConnectionQuota(c.env, conn.provider, {
+          index: conn.index,
+          id: conn.connectionId,
+        });
+        return {
+          ...conn,
+          quotas: result.quotas || [],
+          plan: result.plan,
+          quotaSupported: result.quotaSupported !== false,
+          error: result.error,
+          message: result.message,
+        };
+      } catch (err) {
+        return { ...conn, quotas: [], error: err instanceof Error ? err.message : String(err) };
+      }
+    })
+  );
+  const { supported: connections, unsupported } = partitionQuotaConnections(probed);
+  return c.json({ ok: true, connections, unsupported });
 });
 
 adminRouter.post("/quotas/fetch", async (c) => {

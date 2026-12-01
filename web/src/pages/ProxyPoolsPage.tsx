@@ -232,6 +232,7 @@ export default function ProxyPoolsPage() {
         <div className="flex flex-wrap items-center gap-2">
           <div className="relative isolate" ref={deployRef}>
             <Button
+              id="deploy-relay-trigger"
               ref={deployButtonRef}
               variant="secondary"
               icon="cloud_upload"
@@ -245,9 +246,12 @@ export default function ProxyPoolsPage() {
             {deployOpen && (
               <div
                 role="menu"
-                // Right-aligned under the trigger: the button sits at the end of
-                // the action row, so `left-0` pushed the menu off-screen left.
-                className="absolute right-0 top-full z-20 mt-2 w-[min(20rem,calc(100vw-2rem))] rounded-xl border border-border-subtle bg-surface shadow-xl"
+                aria-labelledby="deploy-relay-trigger"
+                // Start-aligned to the trigger on mobile (the button wraps to the
+                // left edge of the action row) and end-aligned on desktop (the
+                // button sits at the end of the row). A bare `right-0` pushed the
+                // menu off-screen on narrow screens.
+                className="absolute left-0 top-[calc(100%+0.5rem)] z-30 w-[min(20rem,calc(100vw-2rem))] rounded-xl border border-border-subtle bg-surface shadow-xl md:left-auto md:right-0"
               >
                 <a
                   role="menuitem"
@@ -256,7 +260,7 @@ export default function ProxyPoolsPage() {
                   target="_blank"
                   rel="noreferrer"
                 >
-                  <span className="block text-sm font-medium text-text-main">Node.js / Docker VPS</span>
+                  <span className="block text-sm font-medium text-text-main break-words">Node.js / Docker VPS</span>
                   <span className="mt-0.5 block text-xs text-text-muted">
                     Required for HTTP and SOCKS5 proxy pools
                   </span>
@@ -292,21 +296,28 @@ export default function ProxyPoolsPage() {
         </div>
       </div>
 
-      {/* Sections below are ordered: configuration first (dry-run relay), separated
-          from the pool list by a divider, so the page reads top-to-bottom. */}
+      {/* Extra room below the action row: the Deploy Relay menu is a floating
+          layer anchored under its trigger, and it is taller than the page gap,
+          so reserve its height while open (all widths) to keep the Proxy Relay
+          card title/subtitle and URL input visible instead of covered. */}
+      <div className={deployOpen ? "h-28 md:h-32" : undefined} aria-hidden="true" />
       <Card title="Proxy Relay" subtitle="Relay URL for all providers and connections assigned to a pool" icon="hub">
-        <div className="flex flex-col md:flex-row gap-3 items-end">
+        <div className="flex flex-col md:flex-row gap-3 md:items-end">
           <Input
             className="flex-1 w-full"
             label="Relay URL"
             placeholder="https://relay.example.com/?url={url}"
-            hint="Deploy the Node/Docker relay for HTTP and SOCKS5. Include ?token=... in the relay URL if RELAY_TOKEN is enabled."
             value={relayDraft}
             onChange={(event) => setRelayDraft(event.target.value)}
           />
           <Button onClick={saveRelay} loading={savingRelay}>{t("common.save")}</Button>
           {relayUrl && <Badge variant="success" size="sm">{t("common.active")}</Badge>}
         </div>
+        {/* Hint lives outside the input/button row: rendering it inside the
+            Input made `items-end` align the button with the hint's last line. */}
+        <p className="mt-2 text-xs text-text-muted">
+          Deploy the Node/Docker relay for HTTP and SOCKS5. Include ?token=... in the relay URL if RELAY_TOKEN is enabled.
+        </p>
         <p className="mt-3 text-xs text-text-muted">No proxy pools are used by default. Providers remain on direct egress until a pool is assigned.</p>
       </Card>
 
