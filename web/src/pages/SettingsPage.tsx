@@ -175,7 +175,7 @@ export default function SettingsPage() {
     try {
       const res = await apiFetch<{ searchConfig: SearchConfig }>("/api/admin/search", {
         method: "POST",
-        body: JSON.stringify(searchCfg),
+        body: JSON.stringify({ activeProvider: searchCfg.activeProvider }),
       });
       if (res.searchConfig) setSearchCfg(res.searchConfig);
       notify("success", "Search configuration saved");
@@ -330,69 +330,25 @@ export default function SettingsPage() {
               value={searchCfg.activeProvider}
               onChange={(e) => setSearchCfg({ ...searchCfg, activeProvider: e.target.value })}
             />
-            <Input
-              label="SearXNG Instance URL"
-              placeholder="https://searx.example.com"
-              value={searchCfg.searxngUrl}
-              onChange={(e) => setSearchCfg({ ...searchCfg, searxngUrl: e.target.value })}
-            />
+            <div className="flex flex-col gap-1.5 text-sm font-medium text-text-main">
+              {t("settings.searchProvidersTitle")}
+              <Button
+                size="md"
+                variant="secondary"
+                icon="travel_explore"
+                onClick={() => {
+                  window.history.pushState({}, "", "/providers");
+                  window.dispatchEvent(new PopStateEvent("popstate"));
+                }}
+              >
+                {t("settings.manageSearchProviders")}
+              </Button>
+            </div>
           </div>
 
-          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
-            <Input
-              label="Serper API Key"
-              placeholder="Enter key..."
-              value={searchCfg.serperApiKey}
-              onChange={(e) => setSearchCfg({ ...searchCfg, serperApiKey: e.target.value })}
-            />
-            <Input
-              label="Brave Search API Key"
-              placeholder="Enter key..."
-              value={searchCfg.braveApiKey}
-              onChange={(e) => setSearchCfg({ ...searchCfg, braveApiKey: e.target.value })}
-            />
-            <Input
-              label="Tavily API Key"
-              placeholder="tvly-..."
-              value={searchCfg.tavilyApiKey}
-              onChange={(e) => setSearchCfg({ ...searchCfg, tavilyApiKey: e.target.value })}
-            />
-            <Input
-              label="Firecrawl API Key"
-              placeholder="fc-..."
-              value={searchCfg.firecrawlApiKey}
-              onChange={(e) => setSearchCfg({ ...searchCfg, firecrawlApiKey: e.target.value })}
-            />
-            <Input
-              label="Exa API Key"
-              placeholder="Enter key..."
-              value={searchCfg.exaApiKey}
-              onChange={(e) => setSearchCfg({ ...searchCfg, exaApiKey: e.target.value })}
-            />
-            <Input
-              label="Context7 API Key"
-              placeholder="Enter key..."
-              value={searchCfg.context7ApiKey}
-              onChange={(e) => setSearchCfg({ ...searchCfg, context7ApiKey: e.target.value })}
-            />
-            <Input
-              label="Linkup API Key"
-              placeholder="Enter key..."
-              value={searchCfg.linkupApiKey}
-              onChange={(e) => setSearchCfg({ ...searchCfg, linkupApiKey: e.target.value })}
-            />
-            <Input
-              label="SearchAPI Key"
-              placeholder="Enter key..."
-              value={searchCfg.searchapiApiKey}
-              onChange={(e) => setSearchCfg({ ...searchCfg, searchapiApiKey: e.target.value })}
-            />
-            <Input
-              label="You.com (YDC) API Key"
-              placeholder="Enter key..."
-              value={searchCfg.ydcApiKey}
-              onChange={(e) => setSearchCfg({ ...searchCfg, ydcApiKey: e.target.value })}
-            />
+          <div className="flex items-start gap-2.5 px-3.5 py-3 rounded-xl bg-primary/8 border border-primary/20 text-xs text-text-muted">
+            <span className="material-symbols-outlined text-primary text-[16px]">info</span>
+            <span>{t("settings.searchProvidersHint")}</span>
           </div>
 
           <div className="pt-3 border-t border-border-subtle flex flex-col gap-3">

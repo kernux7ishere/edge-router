@@ -67,6 +67,7 @@ export default function ProviderDetailPage({
   const [savingEndpoint, setSavingEndpoint] = useState(false);
   const [savingProxy, setSavingProxy] = useState(false);
   const [confirmDeleteProvider, setConfirmDeleteProvider] = useState(false);
+  const [refreshingIcon, setRefreshingIcon] = useState(false);
 
   // Models state
   const [modelSearch, setModelSearch] = useState("");
@@ -175,6 +176,24 @@ export default function ProviderDetailPage({
   }
   };
 
+
+  const handleRefreshIcon = async () => {
+    if (!provider) return;
+    setRefreshingIcon(true);
+    try {
+      const res = await apiFetch<{ ok: boolean; iconUpdatedAt?: number; error?: string }>(
+        `/api/admin/providers/${encodeURIComponent(provider.id)}/icon`,
+        { method: "POST", body: JSON.stringify({}) }
+      );
+      if (!res.ok) throw new Error(res.error || t("providers.iconFetchFailed"));
+      notify("success", t("providers.iconRefreshed"));
+      await loadAll();
+    } catch (err: any) {
+      notify("error", err.message || t("providers.iconFetchFailed"));
+    } finally {
+      setRefreshingIcon(false);
+    }
+  };
 
   const handleToggleCredential = async (
   target: { id: string; index: number },
@@ -557,10 +576,23 @@ export default function ProviderDetailPage({
   const connectionCount = isAntigravity
     ? Math.max(provider.keyCount, agyStatus?.accountCount || 0)
     : sortedCredentials.length;
-  const isKeyless = provider.id === "cloudflare-ai" || provider.id === "pollinations";
+  const isSearchProvider =
+    provider.category === "search" ||
+    provider.category === "fetch" ||
+    provider.providerType === "search" ||
+    provider.providerType === "fetch";
+  const isKeyless =
+    typeof provider.requiresKey === "boolean"
+      ? !provider.requiresKey
+      : provider.id === "cloudflare-ai" || provider.id === "pollinations";
   const hasOAuth = Boolean(provider.hasOAuth || provider.authType === "oauth");
-  const supportsApiKey = !isAntigravity && (!hasOAuth || Boolean(provider.authModes?.includes("apikey")));
-  const isConnected = connectionCount > 0 || Boolean(provider.hasEnvKey) || isKeyless;
+  const supportsApiKey =
+    !isAntigravity &&
+    provider.supportsApiKey !== false &&
+    (!hasOAuth || Boolean(provider.authModes?.includes("apikey")));
+  const isConnected = provider.requiresUrl
+    ? Boolean(provider.baseUrl)
+    : connectionCount > 0 || Boolean(provider.hasEnvKey) || isKeyless;
   const nextPriority =
     sortedCredentials.reduce((max, c) => Math.max(max, c.priority ?? 1), 0) + 1;
 
@@ -581,7 +613,24 @@ export default function ProviderDetailPage({
 
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
           <div className="flex items-center gap-4 min-w-0">
-            <ProviderIcon providerId={provider.id} size={48} />
+            <div className="relative shrink-0">
+              <ProviderIcon providerId={provider.id} size={48} version={provider.iconUpdatedAt} />
+              {!provider.isBuiltIn && (
+                <button
+                  type="button"
+                  onClick={handleRefreshIcon}
+                  disabled={refreshingIcon}
+                  title={t("providers.refreshIcon")}
+                  className="absolute -bottom-1 -right-1 inline-flex items-center justify-center w-5 h-5 rounded-full bg-surface-2 border border-border text-text-muted hover:text-primary transition-colors cursor-pointer disabled:opacity-60"
+                >
+                  <span
+                    className={`material-symbols-outlined text-[13px] ${refreshingIcon ? "animate-spin" : ""}`}
+                  >
+                    {refreshingIcon ? "progress_activity" : "sync"}
+                  </span>
+                </button>
+              )}
+            </div>
             <div className="min-w-0">
               <div className="flex flex-wrap items-center gap-2">
                 <h1 className="text-xl sm:text-2xl font-bold text-text-main break-words">
@@ -590,6 +639,16 @@ export default function ProviderDetailPage({
                 {provider.authType === "oauth" && (
                   <Badge variant="primary" size="sm">
                     OAuth
+                  </Badge>
+                )}
+                {provider.category === "search" && (
+                  <Badge variant="info" size="sm">
+                    {t("providers.badgeSearch")}
+                  </Badge>
+                )}
+                {provider.category === "fetch" && (
+                  <Badge variant="info" size="sm">
+                    {t("providers.badgeFetch")}
                   </Badge>
                 )}
                 {!provider.isBuiltIn && (
@@ -652,7 +711,7 @@ export default function ProviderDetailPage({
                 </Button>
               )}
             </div>
-          ) : !hasOAuth && (isKeyless || sortedCredentials.length > 0) ? (
+          ) : !hasOAuth && (sortedCredentials.length > 0 || (supportsApiKey && isKeyless)) ? (
             <Button size="sm" icon="add" onClick={() => setAddKeyModalOpen(true)}>
               {t("common.add")}
             </Button>
@@ -798,9 +857,11 @@ export default function ProviderDetailPage({
               <div className="flex items-center gap-2.5 px-3.5 py-2.5 rounded-xl bg-primary/8 border border-primary/20 text-xs text-text-muted">
                 <span className="material-symbols-outlined text-primary text-[16px]">info</span>
                 <span>
-                  {provider.id === "cloudflare-ai"
-                    ? "Uses native Cloudflare Workers AI binding (env.AI) — no API key required."
-                    : "Works keyless by default. You can optionally add API keys for higher rate limits."}
+                  {provider.requiresUrl
+                    ? "No API key required. Set the service URL in the Endpoint section below."
+                    : provider.id === "cloudflare-ai"
+                      ? "Uses native Cloudflare Workers AI binding (env.AI) — no API key required."
+                      : "Works keyless by default. You can optionally add API keys for higher rate limits."}
                 </span>
               </div>
             )}
@@ -945,11 +1006,19 @@ export default function ProviderDetailPage({
         )}
       </Card>
 
-      {/* Endpoint Card */}
+      {/* Endpoint Card — search/fetch providers use fixed upstreams, except
+          self-hosted SearXNG and Jina Reader (optional custom base URL). */}
+      {(!isSearchProvider || provider.id === "searxng" || provider.id === "jina-reader") && (
       <Card title={t("providers.endpoint")} icon="link">
         <div className="flex flex-col gap-4">
           <Input
-            label={t("providers.customEndpointLabel")}
+            label={
+              provider.id === "searxng"
+                ? "SearXNG Instance URL"
+                : provider.id === "jina-reader"
+                  ? "Jina Reader Base URL"
+                  : t("providers.customEndpointLabel")
+            }
             placeholder={provider.defaultBaseUrl || "https://api.example.com/v1"}
             hint={provider.defaultBaseUrl ? `Default: ${provider.defaultBaseUrl}` : undefined}
             value={customBaseUrl}
@@ -1090,8 +1159,10 @@ export default function ProviderDetailPage({
           )}
         </div>
       </Card>
+      )}
 
-      {/* Available Models Card */}
+      {/* Available Models Card — search/fetch providers have no models. */}
+      {!isSearchProvider && (
       <Card
         title={
           isConnected
@@ -1281,6 +1352,7 @@ export default function ProviderDetailPage({
         </div>
         )}
       </Card>
+      )}
 
       {/* Add API Key Modal */}
       {supportsApiKey && (

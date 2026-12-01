@@ -18,6 +18,7 @@ import { getProviderCredentials } from "./routing/keyPool";
 import { registerCustomProvider } from "./config/providers";
 import { augmentRequestWithWebSearch, dispatchSearch } from "./search/dispatcher";
 import { fetchWithJinaReader } from "./search/jina";
+import { getSearchProviderBaseUrl, getSearchProviderKey } from "./search/providers";
 import { handleGenerateImages, handleEditImages } from "./adapters/images";
 import { handleAudioSpeech, handleAudioTranscriptions, handleAudioTranslations } from "./adapters/audio";
 import {
@@ -31,6 +32,7 @@ import {
 import { ANTIGRAVITY_PUBLIC_CONFIG } from "./config/constants";
 import { executeMcpTool, handleMcpSse, MCP_TOOLS_LIST } from "./mcp/server";
 import { adminRouter } from "./admin/routes";
+import { fromBase64, getStoredProviderIcon } from "./admin/providerIcons";
 import { APP_VERSION, APP_COMMIT_SHA } from "./config/version";
 import {
   extractBearer,
@@ -405,13 +407,17 @@ app.post("/v1/search", async (c) => {
 app.post("/v1/web/fetch", async (c) => {
   try {
     const cfg = await getAdminConfigShared(c.env);
-    const jinaEnabled = cfg.gatewaySettings?.enableJinaReader ?? c.env.ENABLE_JINA_READER !== "false";
-    if (!jinaEnabled) {
+    const providerEnabled = cfg.providerStates?.["jina-reader"]?.enabled !== false;
+    const globalEnabled =
+      cfg.gatewaySettings?.enableJinaReader ?? c.env.ENABLE_JINA_READER !== "false";
+    if (!providerEnabled || !globalEnabled) {
       return c.json({ error: { message: "Web fetch (Jina Reader) is disabled in Settings." } }, 404);
     }
     const body = (await c.req.json()) as { url: string };
     if (!body.url) return c.json({ error: { message: "Parameter 'url' is required" } }, 400);
-    return c.json(await fetchWithJinaReader(body.url));
+    const apiKey = await getSearchProviderKey(c.env, cfg, "jina-reader");
+    const baseUrl = getSearchProviderBaseUrl(c.env, cfg, "jina-reader");
+    return c.json(await fetchWithJinaReader(body.url, { apiKey, baseUrl }));
   } catch (err: unknown) {
     return c.json({ error: { message: err instanceof Error ? err.message : String(err) } }, 500);
   }
@@ -650,6 +656,31 @@ app.post("/api/mcp/messages", async (c) => {
     }
   }
   return c.json({ jsonrpc: "2.0", id: body.id, result: {} });
+});
+
+// Provider icons (public: rendered by <img>, never contains secrets).
+// Custom providers get their logo auto-discovered on creation; built-in
+// providers keep using the static /providers/<id>.png assets.
+app.get("/api/provider-icons/:id", async (c) => {
+  const id = c.req.param("id").trim().toLowerCase();
+  if (!id || id.includes("/") || id.includes("..")) {
+    return c.json({ error: { message: "Invalid provider id", type: "validation" } }, 400);
+  }
+
+  const icon = await getStoredProviderIcon(c.env, id);
+  if (!icon) {
+    return c.json({ error: { message: "Icon not found", type: "not_found" } }, 404);
+  }
+
+  return new Response(fromBase64(icon.data) as unknown as BodyInit, {
+    status: 200,
+    headers: {
+      "Content-Type": icon.contentType,
+      "Cache-Control": "public, max-age=300",
+      "X-Content-Type-Options": "nosniff",
+      "Content-Disposition": "inline",
+    },
+  });
 });
 
 // Admin API

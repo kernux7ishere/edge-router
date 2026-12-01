@@ -29,6 +29,7 @@ export default function AddCompatibleModal({
   );
   const [apiKeysText, setApiKeysText] = useState("");
   const [modelsText, setModelsText] = useState("");
+  const [iconUrl, setIconUrl] = useState("");
   const [supportsTools, setSupportsTools] = useState(true);
   const [supportsVision, setSupportsVision] = useState(false);
   const [submitting, setSubmitting] = useState(false);
@@ -59,6 +60,7 @@ export default function AddCompatibleModal({
           supportsStreaming: true,
           supportsTools,
           supportsVision,
+          iconUrl: iconUrl.trim() || undefined,
         }),
       });
       notify("success", res.message || "Provider saved");
@@ -66,6 +68,7 @@ export default function AddCompatibleModal({
       setId("");
       setApiKeysText("");
       setModelsText("");
+      setIconUrl("");
       onCreated();
       onClose();
     } catch (err: any) {
@@ -116,6 +119,13 @@ export default function AddCompatibleModal({
           placeholder={isAnthropic ? "https://api.anthropic.com/v1" : "https://api.openai.com/v1"}
           value={baseUrl}
           onChange={(e) => setBaseUrl(e.target.value)}
+        />
+        <Input
+          label={t("providers.iconUrl")}
+          placeholder="https://cdn.example.com/logo.png"
+          hint={t("providers.iconUrlHint")}
+          value={iconUrl}
+          onChange={(e) => setIconUrl(e.target.value)}
         />
         <div className="flex flex-col gap-1.5">
           <label className="text-sm font-medium text-text-main">API Keys (optional)</label>

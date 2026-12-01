@@ -210,6 +210,8 @@ export interface ComboRule {
 export interface EnvBindings {
   // Cloudflare bindings
   ASSETS?: Fetcher;
+  /** Optional dedicated Worker that egresses Gemini traffic from a US region. */
+  GEMINI_EGRESS?: Fetcher;
   AI?: {
     run: (model: string, input: Record<string, unknown>) => Promise<any>;
   };
@@ -266,8 +268,11 @@ export interface EnvBindings {
   LINKUP_API_KEY?: string;
   SEARCHAPI_API_KEY?: string;
   YDC_API_KEY?: string;
+  BRAVE_SEARCH_API_KEY?: string;
   SERPER_API_KEYS?: string;
   FIRECRAWL_API_KEYS?: string;
+  JINA_API_KEY?: string;
+  JINA_READER_API_KEY?: string;
 
   // Antigravity / Google Cloud Code Assist credentials
   ANTIGRAVITY_CLIENT_ID?: string;

@@ -6,7 +6,11 @@ import * as constants from "@/config/constants";
 import { DEFAULT_MODELS_CATALOG } from "@/config/constants";
 import { getStaticCatalog, listAllAvailableModels } from "@/config/modelRegistry";
 import { discoverModels } from "@/admin/modelDiscovery";
-import { DEFAULT_COMBOS as LIVE_COMBOS, type AdminConfig } from "@/admin/store";
+import {
+  DEFAULT_COMBOS as LIVE_COMBOS,
+  migrateAdminConfigToV2,
+  type AdminConfig,
+} from "@/admin/store";
 import { APP_COMMIT_SHA } from "@/config/version";
 import type { ChatCompletionRequest } from "@/types/openai";
 
@@ -184,8 +188,6 @@ describe("Model Subsystem & Gateway Regression Suite", () => {
   });
 
   it("migrateAdminConfigToV2 consolidates duplicate providers and cleans redundant customModels", async () => {
-    const { migrateAdminConfigToV2 } = await import("@/admin/store");
-
     const mockConfig: any = {
       version: 1,
       _seq: 1,
@@ -241,7 +243,7 @@ describe("Model Subsystem & Gateway Regression Suite", () => {
 
     const migrated = await migrateAdminConfigToV2(undefined, mockConfig);
     expect(migrated).toBe(true);
-    expect(mockConfig.version).toBe(3);
+    expect(mockConfig.version).toBe(4);
     expect(mockConfig.customProviders["openrouter-free-models"]).toBeUndefined();
     expect(mockConfig.customProviders["groq-lpu-ultra-fast-inference"]).toBeUndefined();
     expect(mockConfig.customModels["antigravity"]).toBeUndefined();
@@ -251,6 +253,52 @@ describe("Model Subsystem & Gateway Regression Suite", () => {
 
     const secondRun = await migrateAdminConfigToV2(undefined, mockConfig);
     expect(secondRun).toBe(false);
+  });
+
+  it("migrates legacy search API keys into the provider credential store", async () => {
+    const kvStore: Record<string, string> = {};
+    const env: any = {
+      OMNI_KEYS: {
+        get: async (key: string) => kvStore[key] ?? null,
+        put: async (key: string, value: string) => {
+          kvStore[key] = value;
+        },
+        delete: async (key: string) => {
+          delete kvStore[key];
+        },
+      },
+    };
+    const mockConfig: any = {
+      version: 3,
+      _seq: 1,
+      providerStates: {},
+      customProviders: {},
+      modelStates: {},
+      customModels: {},
+      removedModels: {},
+      virtualKeys: {},
+      combos: {},
+      providerBaseUrls: {},
+      searchConfig: {
+        activeProvider: "auto",
+        searxngUrl: "https://searx.example.com",
+        tavilyApiKey: "tvly-legacy-secret",
+        braveApiKey: "brave-legacy-secret",
+      },
+    };
+
+    const migrated = await migrateAdminConfigToV2(env, mockConfig);
+    expect(migrated).toBe(true);
+    expect(mockConfig.version).toBe(4);
+    expect(mockConfig.searchConfig.tavilyApiKey).toBe("");
+    expect(mockConfig.searchConfig.braveApiKey).toBe("");
+    expect(mockConfig.searchConfig.searxngUrl).toBe("");
+    expect(mockConfig.providerBaseUrls.searxng).toBe("https://searx.example.com");
+
+    const tavily = JSON.parse(kvStore["credentials_tavily"]);
+    expect(tavily.map((item: any) => item.apiKey)).toEqual(["tvly-legacy-secret"]);
+    const brave = JSON.parse(kvStore["credentials_brave"]);
+    expect(brave.map((item: any) => item.apiKey)).toEqual(["brave-legacy-secret"]);
   });
 
   it("removed /api/admin/presets returns 404 and new admin endpoints work", async () => {

@@ -27,6 +27,13 @@ function environmentCredentials(env: EnvBindings, providerId: string): ProviderC
     tavily: env.TAVILY_API_KEYS || e.TAVILY_API_KEY,
     serper: env.SERPER_API_KEYS || e.SERPER_API_KEY,
     firecrawl: env.FIRECRAWL_API_KEYS || env.FIRECRAWL_API_KEY,
+    brave: e.BRAVE_SEARCH_API_KEY || e.BRAVE_API_KEY,
+    exa: e.EXA_API_KEY,
+    context7: e.CONTEXT7_API_KEY,
+    linkup: e.LINKUP_API_KEY,
+    searchapi: e.SEARCHAPI_API_KEY,
+    ydc: e.YDC_API_KEY,
+    "jina-reader": e.JINA_API_KEY || e.JINA_READER_API_KEY,
     nvidia: e.NVIDIA_API_KEYS || e.NVIDIA_API_KEY,
   };
 

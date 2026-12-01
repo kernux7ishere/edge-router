@@ -283,6 +283,99 @@ describe("Admin API & SPA Assets Routing", () => {
     expect(updated.searchConfig.tavilyApiKey).toBe("tvly****9876");
   });
 
+  it("exposes search and web-fetch providers as first-class provider entries", async () => {
+    const { env } = createMockEnv();
+
+    const keyRes = await app.request(
+      "/api/admin/providers/tavily/keys",
+      {
+        method: "POST",
+        headers: authHeaders,
+        body: JSON.stringify({ keys: ["tvly-provider-secret"] }),
+      },
+      env
+    );
+    expect(keyRes.status).toBe(200);
+
+    const configRes = await app.request(
+      "/api/admin/config",
+      { headers: authHeaders },
+      env
+    );
+    expect(configRes.status).toBe(200);
+    const body = (await configRes.json()) as {
+      providers: Array<{
+        id: string;
+        category?: string;
+        providerType?: string;
+        keyCount: number;
+        requiresKey?: boolean;
+        supportsApiKey?: boolean;
+        keys: string[];
+      }>;
+    };
+
+    const tavily = body.providers.find((p) => p.id === "tavily");
+    expect(tavily).toBeDefined();
+    expect(tavily?.category).toBe("search");
+    expect(tavily?.providerType).toBe("search");
+    expect(tavily?.keyCount).toBe(1);
+    expect(tavily?.keys[0]).toBe("tvly****cret");
+
+    const searxng = body.providers.find((p) => p.id === "searxng");
+    expect(searxng?.category).toBe("search");
+    expect(searxng?.requiresKey).toBe(false);
+
+    const jina = body.providers.find((p) => p.id === "jina-reader");
+    expect(jina?.category).toBe("fetch");
+    expect(jina?.providerType).toBe("fetch");
+    expect(jina?.supportsApiKey).toBe(true);
+  });
+
+  it("dispatches /v1/search using provider credentials", async () => {
+    const { env } = createMockEnv();
+    await setStoredProviderCredentials(env, "serper", [{ apiKey: "serper-test-key" }]);
+    invalidateCache();
+
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.includes("google.serper.dev")) {
+        return new Response(
+          JSON.stringify({
+            organic: [{ title: "Provider Result", link: "https://example.com", snippet: "ok" }],
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } }
+        );
+      }
+      return new Response("not found", { status: 404 });
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    const res = await app.request(
+      "/v1/search",
+      {
+        method: "POST",
+        headers: authHeaders,
+        body: JSON.stringify({ query: "edge router", provider: "serper" }),
+      },
+      env
+    );
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as {
+      provider: string;
+      results: Array<{ title: string; url: string }>;
+      total_results: number;
+    };
+    expect(body.provider).toBe("serper");
+    expect(body.total_results).toBe(1);
+    expect(body.results[0]).toEqual({
+      title: "Provider Result",
+      url: "https://example.com",
+      content: "ok",
+      engine: "serper",
+    });
+  });
+
   it("toggles individual models and serves SPA assets on non-API routes", async () => {
     const { env } = createMockEnv();
 

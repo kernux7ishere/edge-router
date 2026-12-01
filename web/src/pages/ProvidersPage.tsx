@@ -16,14 +16,19 @@ import SegmentedControl from "@web/components/ui/SegmentedControl";
 import ProviderIcon from "@web/components/ui/ProviderIcon";
 import AddCompatibleModal from "@web/components/providers/AddCompatibleModal";
 
-type CategoryFilter = "all" | "oauth" | "apikey" | "custom";
+type CategoryFilter = "all" | "oauth" | "apikey" | "search" | "custom";
 type StatusFilter = "all" | "configured" | "disabled";
 
 function isProviderKeyless(p: ProviderItem): boolean {
+  if (typeof p.requiresKey === "boolean") return !p.requiresKey;
   return p.id === "cloudflare-ai" || p.id === "pollinations";
 }
 
-function getProviderCategory(p: ProviderItem): "oauth" | "apikey" | "keyless" | "custom" {
+function getProviderCategory(
+  p: ProviderItem
+): "oauth" | "apikey" | "keyless" | "custom" | "search" | "fetch" {
+  if (p.category === "search") return "search";
+  if (p.category === "fetch") return "fetch";
   if (!p.isBuiltIn) return "custom";
   if (p.authType === "oauth" || p.hasOAuth) return "oauth";
   if (p.authType === "native-binding") return "keyless";
@@ -94,7 +99,9 @@ export default function ProvidersPage({
     p.id === "antigravity" ? Math.max(p.keyCount, agyStatus?.accountCount || 0) : p.keyCount;
 
   const isProviderConnected = (p: ProviderItem) =>
-    getEffectiveKeys(p) > 0 || Boolean(p.hasEnvKey) || isProviderKeyless(p);
+    p.requiresUrl
+      ? Boolean(p.baseUrl)
+      : getEffectiveKeys(p) > 0 || Boolean(p.hasEnvKey) || isProviderKeyless(p);
 
   const filteredProviders = useMemo(() => {
     const list = config?.providers || [];
@@ -107,6 +114,7 @@ export default function ProvidersPage({
       const cat = getProviderCategory(p);
       if (categoryFilter === "oauth" && cat !== "oauth") return false;
       if (categoryFilter === "apikey" && cat !== "apikey" && cat !== "keyless") return false;
+      if (categoryFilter === "search" && cat !== "search" && cat !== "fetch") return false;
       if (categoryFilter === "custom" && cat !== "custom") return false;
       return true;
     });
@@ -133,11 +141,19 @@ export default function ProvidersPage({
     const custom = sortConnectedFirst(
       filteredProviders.filter((p) => getProviderCategory(p) === "custom")
     );
+    const search = sortConnectedFirst(
+      filteredProviders.filter((p) => getProviderCategory(p) === "search")
+    );
+    const fetch = sortConnectedFirst(
+      filteredProviders.filter((p) => getProviderCategory(p) === "fetch")
+    );
 
     return [
       { id: "oauth", title: t("providers.sectionOAuth"), icon: "verified_user", items: oauth },
       { id: "apikey", title: t("providers.sectionApiKey"), icon: "key", items: apikey },
       { id: "keyless", title: t("providers.sectionKeyless"), icon: "bolt", items: keyless },
+      { id: "search", title: t("providers.sectionSearch"), icon: "travel_explore", items: search },
+      { id: "fetch", title: t("providers.sectionFetch"), icon: "download", items: fetch },
       { id: "custom", title: t("providers.sectionCustom"), icon: "extension", items: custom },
     ].filter((s) => s.items.length > 0);
   }, [filteredProviders, t, agyStatus]);
@@ -158,7 +174,7 @@ export default function ProvidersPage({
       >
         <div className="flex items-start justify-between gap-3">
           <div className="flex items-center gap-3 min-w-0">
-            <ProviderIcon providerId={p.id} size={36} />
+            <ProviderIcon providerId={p.id} size={36} version={p.iconUpdatedAt} />
             <div className="min-w-0">
               <h3 className="font-semibold text-sm text-text-main truncate">{p.name}</h3>
               <p className="text-xs font-mono text-text-muted truncate">{p.id}</p>
@@ -196,13 +212,21 @@ export default function ProvidersPage({
             </Badge>
           )}
 
-          {isConnected && (
+          {isConnected && cat !== "search" && cat !== "fetch" && p.models.length > 0 && (
             <Badge variant="default" size="sm">
               {t("providers.modelsCount", { count: p.models.length })}
             </Badge>
           )}
 
-          {cat === "oauth" ? (
+          {cat === "search" ? (
+            <Badge variant="info" size="sm">
+              {t("providers.badgeSearch")}
+            </Badge>
+          ) : cat === "fetch" ? (
+            <Badge variant="info" size="sm">
+              {t("providers.badgeFetch")}
+            </Badge>
+          ) : cat === "oauth" ? (
             <Badge variant="primary" size="sm">
               OAuth
             </Badge>
@@ -216,7 +240,13 @@ export default function ProvidersPage({
             </Badge>
           ) : null}
 
-          {p.freeTier && cat !== "keyless" && (
+          {isProviderKeyless(p) && (cat === "search" || cat === "fetch") && (
+            <Badge variant="success" size="sm">
+              {t("providers.badgeKeyless")}
+            </Badge>
+          )}
+
+          {p.freeTier && cat !== "keyless" && !isProviderKeyless(p) && (
             <Badge variant="success" size="sm">
               Free Tier
             </Badge>
@@ -264,6 +294,7 @@ export default function ProvidersPage({
                 { value: "all", label: t("providers.categoryAll") },
                 { value: "oauth", label: t("providers.categoryOAuth") },
                 { value: "apikey", label: t("providers.categoryApiKey") },
+                { value: "search", label: t("providers.categorySearch") },
                 { value: "custom", label: t("providers.categoryCustom") },
               ]}
             />

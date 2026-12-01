@@ -104,6 +104,11 @@ export interface ProviderItem {
   hasOAuth?: boolean;
   authModes?: Array<"oauth" | "apikey">;
   category?: string;
+  providerType?: "llm" | "search" | "fetch";
+  requiresKey?: boolean;
+  requiresUrl?: boolean;
+  supportsApiKey?: boolean;
+  description?: string;
   website?: string;
   apiKeyUrl?: string;
   signupUrl?: string;
@@ -115,6 +120,8 @@ export interface ProviderItem {
   supportsStreaming: boolean;
   supportsTools: boolean;
   supportsVision: boolean;
+  iconUrl?: string;
+  iconUpdatedAt?: number;
   keyCount: number;
   hasEnvKey?: boolean;
   keys: string[];

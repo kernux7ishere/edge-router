@@ -25,6 +25,7 @@ import {
   type ComboConfig,
   type GatewaySettings,
   type ProxyStrategy,
+  type AdminSearchConfig,
 } from "./store";
 import { extractBearer, resolvePrincipal, unauthorized, maskSecret } from "./auth";
 import { getProviderCredentials, markKeyRateLimited, selectActiveCredential } from "@/routing/keyPool";
@@ -33,6 +34,7 @@ import { getUsageSummary } from "@/routing/costTracker";
 import { getCircuitStatus, resetCircuit } from "@/routing/circuitBreaker";
 import { getStaticCatalog } from "@/config/modelRegistry";
 import { normalizeProviderId } from "@/config/providerAliases";
+import { SEARCH_PROVIDERS, isSearchProviderId } from "@/config/searchProviders";
 import {
   encodeRelayProxy,
   isValidProxyUrl,
@@ -47,6 +49,11 @@ import { discoverModels } from "./modelDiscovery";
 import { classifyError, executeDirectProviderTest } from "./providerTest";
 import { resolveRequestProxy } from "@/routing/proxyResolver";
 import { fetchConnectionQuota, listQuotaConnections } from "./quotaTracker";
+import { getSearchProviderBaseUrl } from "@/search/providers";
+import {
+  discoverAndStoreProviderIcon,
+  removeStoredProviderIcon,
+} from "./providerIcons";
 
 export { classifyError, executeDirectProviderTest };
 
@@ -62,6 +69,118 @@ adminRouter.use("*", async (c, next) => {
   }
   return next();
 });
+
+async function validateSearchProviderKey(
+  id: string,
+  apiKey: string,
+  env: EnvBindings
+): Promise<{ valid: boolean; error?: string }> {
+  const definition = SEARCH_PROVIDERS[id];
+  if (!definition) return { valid: false, error: "Unknown search provider" };
+  if (!definition.requiresKey) return { valid: true };
+  if (!apiKey.trim()) return { valid: false, error: "API key is required" };
+
+  const req = { query: "edge-router connectivity check", limit: 1 } as any;
+  try {
+    if (id === "serper") {
+      const { searchWithSerper } = await import("@/search/serper");
+      await searchWithSerper(req, apiKey);
+    } else if (id === "brave") {
+      const { searchWithBrave } = await import("@/search/brave");
+      await searchWithBrave(req, apiKey);
+    } else if (id === "tavily") {
+      const { searchWithTavily } = await import("@/search/tavily");
+      await searchWithTavily(req, apiKey);
+    } else if (id === "jina-reader") {
+      const { fetchWithJinaReader } = await import("@/search/jina");
+      await fetchWithJinaReader("https://example.com", { apiKey });
+    } else {
+      const extras = await import("@/search/extras");
+      const driver =
+        id === "firecrawl"
+          ? extras.searchWithFirecrawl
+          : id === "exa"
+            ? extras.searchWithExa
+            : id === "context7"
+              ? extras.searchWithContext7
+              : id === "linkup"
+                ? extras.searchWithLinkup
+                : id === "searchapi"
+                  ? extras.searchWithSearchAPI
+                  : id === "ydc"
+                    ? extras.searchWithYDC
+                    : null;
+      if (!driver) return { valid: true };
+      await driver(req, apiKey);
+    }
+    return { valid: true };
+  } catch (err: unknown) {
+    return { valid: false, error: err instanceof Error ? err.message : String(err) };
+  }
+}
+
+async function buildSearchProviderItems(
+  env: EnvBindings,
+  cfg: Awaited<ReturnType<typeof getAdminConfig>>
+): Promise<any[]> {
+  return Promise.all(
+    Object.values(SEARCH_PROVIDERS).map(async (definition) => {
+      const id = definition.id;
+      const storedCreds = await getStoredProviderCredentials(env, id);
+      const effectiveCreds = await getProviderCredentials(env, id);
+      const enabledStored = storedCreds.filter((cred) => cred.enabled !== false).length;
+      const hasEnvKey = effectiveCreds.length > enabledStored;
+      const baseUrl = getSearchProviderBaseUrl(env, cfg, id);
+
+      return {
+        id,
+        name: definition.name,
+        isBuiltIn: true,
+        enabled: cfg.providerStates?.[id]?.enabled ?? true,
+        keyStrategy: cfg.providerSettings?.[id]?.keyStrategy ?? "priority",
+        baseUrl,
+        defaultBaseUrl: definition.defaultBaseUrl || "",
+        hasCustomEndpoint: Boolean(cfg.providerBaseUrls?.[id] || (id === "searxng" && cfg.searchConfig?.searxngUrl)),
+        proxyUrl: cfg.providerProxyUrls?.[id] || "",
+        hasProxy: Boolean(cfg.providerProxyUrls?.[id]),
+        supportsProxy: false,
+        authType: definition.authType,
+        hasOAuth: false,
+        authModes: definition.supportsApiKey ? ["apikey"] : [],
+        category: definition.category,
+        providerType: definition.category,
+        requiresKey: definition.requiresKey,
+        requiresUrl: Boolean(definition.requiresUrl),
+        supportsApiKey: definition.supportsApiKey,
+        description: definition.description,
+        website: definition.website,
+        apiKeyUrl: definition.apiKeyUrl,
+        signupUrl: definition.signupUrl,
+        notice: definition.notice,
+        protocol: definition.category,
+        models: [],
+        allModels: [],
+        freeTier: !definition.requiresKey,
+        supportsStreaming: false,
+        supportsTools: false,
+        supportsVision: false,
+        keyCount: storedCreds.length,
+        hasEnvKey,
+        keys: storedCreds.map((cred) => maskSecret(cred.apiKey)),
+        credentials: storedCreds.map((item, idx) => ({
+          id: item.id || `idx_${idx}`,
+          index: idx,
+          name: item.name || `Key #${idx + 1}`,
+          maskedKey: maskSecret(item.apiKey),
+          priority: item.priority ?? idx + 1,
+          enabled: item.enabled !== false,
+          createdAt: item.createdAt,
+          ...(item.proxyPoolId ? { proxyPoolId: item.proxyPoolId } : {}),
+        })),
+      };
+    })
+  );
+}
 
 // ---------------------------------------------------------------------------
 // GET /config — API key values masked, never returned in cleartext
@@ -167,6 +286,8 @@ adminRouter.get("/config", async (c) => {
       supportsStreaming: cp.supportsStreaming,
       supportsTools: cp.supportsTools,
       supportsVision: cp.supportsVision,
+      iconUrl: cp.iconUrl,
+      iconUpdatedAt: cp.iconUpdatedAt,
       keyCount: keys.length,
       hasEnvKey: effectiveCreds.length > storedCreds.filter((c) => c.enabled !== false).length,
       keys: keys.map(maskSecret),
@@ -183,13 +304,14 @@ adminRouter.get("/config", async (c) => {
     };
   });
 
-  const [builtInProviders, customProvidersList] = await Promise.all([
+  const [builtInProviders, customProvidersList, searchProvidersList] = await Promise.all([
     Promise.all(builtInPromises),
     Promise.all(customPromises),
+    buildSearchProviderItems(c.env, cfg),
   ]);
 
   return c.json({
-    providers: [...builtInProviders, ...customProvidersList],
+    providers: [...builtInProviders, ...customProvidersList, ...searchProvidersList],
     hasKV: Boolean(c.env.OMNI_KEYS),
     hasAI: Boolean(c.env.AI),
     providerStates: cfg.providerStates,
@@ -220,7 +342,8 @@ adminRouter.post("/providers/:id/toggle", async (c) => {
   const body = (await c.req.json().catch(() => ({}))) as { enabled?: boolean };
   const enabled = typeof body.enabled === "boolean" ? body.enabled : undefined;
   const cfg = await mutateAdminConfig(c.env, (cfg) => {
-    const current = cfg.providerStates[id]?.enabled ?? (PROVIDER_REGISTRY[id] || cfg.customProviders[id] ? true : false);
+    const known = PROVIDER_REGISTRY[id] || cfg.customProviders[id] || isSearchProviderId(id);
+    const current = cfg.providerStates[id]?.enabled ?? (known ? true : false);
     cfg.providerStates[id] = { enabled: enabled ?? !current };
   });
   return c.json({ ok: true, id, providerStates: cfg.providerStates });
@@ -255,6 +378,7 @@ adminRouter.post("/providers/:id/endpoint", async (c) => {
     cfg.providerBaseUrls?.[id] ||
     (id === "azure" ? c.env.AZURE_OPENAI_ENDPOINT : undefined) ||
     staticCfg?.baseUrl ||
+    SEARCH_PROVIDERS[id]?.defaultBaseUrl ||
     "";
   return c.json({
     ok: true,
@@ -271,7 +395,7 @@ adminRouter.delete("/providers/:id/endpoint", async (c) => {
   return c.json({
     ok: true,
     id,
-    baseUrl: staticCfg?.baseUrl || "",
+    baseUrl: staticCfg?.baseUrl || SEARCH_PROVIDERS[id]?.defaultBaseUrl || "",
     hasCustomEndpoint: false,
   });
 });
@@ -589,10 +713,92 @@ adminRouter.post("/providers", async (c) => {
       supportsStreaming: body.supportsStreaming ?? true,
       supportsTools: body.supportsTools ?? false,
       supportsVision: body.supportsVision ?? false,
+      ...(body.iconUrl?.trim() ? { iconUrl: body.iconUrl.trim() } : {}),
     };
   });
   if (apiKeys.length) await appendProviderKeys(c.env, id, apiKeys);
-  return c.json({ ok: true, id, provider: { ...cfg.customProviders[id], apiKeys: apiKeys.map(maskSecret) } });
+
+  // Best-effort logo discovery: fetch the provider's favicon/logo once so the
+  // UI shows the real brand instead of initials. Failures never block creation.
+  let iconUpdatedAt: number | undefined;
+  try {
+    const iconResult = await discoverAndStoreProviderIcon(c.env, id, {
+      iconUrl: body.iconUrl?.trim() || "",
+      baseUrl,
+    });
+    if (iconResult.ok && iconResult.updatedAt) {
+      iconUpdatedAt = iconResult.updatedAt;
+      await mutateAdminConfig(c.env, (mut) => {
+        const created = mut.customProviders[id];
+        if (created) created.iconUpdatedAt = iconResult.updatedAt;
+      });
+    }
+  } catch {
+    // Ignore icon errors — the provider is already saved.
+  }
+
+  return c.json({
+    ok: true,
+    id,
+    provider: { ...cfg.customProviders[id], apiKeys: apiKeys.map(maskSecret), iconUpdatedAt },
+  });
+});
+
+adminRouter.post("/providers/:id/icon", async (c) => {
+  const id = normalizeProviderId(c.req.param("id"));
+  const body = (await c.req.json().catch(() => ({}))) as { iconUrl?: string };
+  const cfg = await getAdminConfig(c.env);
+  const custom = cfg.customProviders[id];
+  const explicitIconUrl = body.iconUrl?.trim() || custom?.iconUrl?.trim() || "";
+  const baseUrl =
+    cfg.providerBaseUrls?.[id] ||
+    custom?.baseUrl ||
+    PROVIDER_REGISTRY[id]?.baseUrl ||
+    (isSearchProviderId(id) ? getSearchProviderBaseUrl(c.env, cfg, id) : "");
+
+  if (!explicitIconUrl && !baseUrl) {
+    return c.json(
+      { ok: false, error: "Provider has no base URL to discover an icon from" },
+      400
+    );
+  }
+
+  const result = await discoverAndStoreProviderIcon(c.env, id, {
+    iconUrl: explicitIconUrl,
+    baseUrl,
+  });
+  if (!result.ok) {
+    return c.json({ ok: false, error: result.error }, 422);
+  }
+
+  if (custom || explicitIconUrl) {
+    await mutateAdminConfig(c.env, (mut) => {
+      const cp = mut.customProviders[id];
+      if (!cp) return;
+      cp.iconUpdatedAt = result.updatedAt;
+      if (explicitIconUrl) cp.iconUrl = explicitIconUrl;
+    });
+  }
+
+  return c.json({
+    ok: true,
+    id,
+    iconUpdatedAt: result.updatedAt,
+    source: result.source,
+    contentType: result.contentType,
+  });
+});
+
+adminRouter.delete("/providers/:id/icon", async (c) => {
+  const id = normalizeProviderId(c.req.param("id"));
+  await removeStoredProviderIcon(c.env, id);
+  await mutateAdminConfig(c.env, (mut) => {
+    const cp = mut.customProviders[id];
+    if (!cp) return;
+    delete cp.iconUpdatedAt;
+    delete cp.iconUrl;
+  });
+  return c.json({ ok: true, id });
 });
 
 adminRouter.delete("/providers/:id", async (c) => {
@@ -712,6 +918,10 @@ adminRouter.post("/providers/:id/validate", async (c) => {
     proxyPoolId?: string;
   };
   const apiKey = body.apiKey?.trim() || "";
+  if (isSearchProviderId(id)) {
+    const result = await validateSearchProviderKey(id, apiKey, c.env);
+    return c.json({ ok: true, ...result });
+  }
   if (!apiKey && id !== "cloudflare-ai" && id !== "pollinations" && id !== "freeapikey") {
     return c.json({ ok: true, valid: false, error: "API key is required" });
   }
@@ -1317,32 +1527,43 @@ adminRouter.post("/models/toggle", async (c) => {
 // ---------------------------------------------------------------------------
 // Search config — API keys masked in GET response; masked values ignored on POST
 // ---------------------------------------------------------------------------
-function resolveUpdatedSecret(incoming: string | undefined, existing: string | undefined): string | undefined {
-  if (incoming === undefined) return existing;
-  const trimmed = incoming.trim();
-  if (trimmed.includes("****")) return existing;
-  return trimmed;
+const SEARCH_KEY_ROUTES: Array<{ id: string; field: keyof AdminSearchConfig }> = [
+  { id: "serper", field: "serperApiKey" },
+  { id: "brave", field: "braveApiKey" },
+  { id: "tavily", field: "tavilyApiKey" },
+  { id: "firecrawl", field: "firecrawlApiKey" },
+  { id: "exa", field: "exaApiKey" },
+  { id: "context7", field: "context7ApiKey" },
+  { id: "linkup", field: "linkupApiKey" },
+  { id: "searchapi", field: "searchapiApiKey" },
+  { id: "ydc", field: "ydcApiKey" },
+];
+
+async function serializeSearchConfig(
+  env: EnvBindings,
+  cfg: Awaited<ReturnType<typeof getAdminConfig>>
+): Promise<Record<string, string>> {
+  const out: Record<string, string> = {
+    engine: cfg.searchConfig.activeProvider || "auto",
+    activeProvider: cfg.searchConfig.activeProvider || "auto",
+    searxngUrl:
+      cfg.providerBaseUrls?.searxng || cfg.searchConfig.searxngUrl || env.SEARXNG_URL || "",
+  };
+
+  for (const { id, field } of SEARCH_KEY_ROUTES) {
+    const stored = await getStoredProviderCredentials(env, id);
+    const first = stored.find((cred) => cred.enabled !== false)?.apiKey;
+    out[field] = maskSecret(first || String(cfg.searchConfig?.[field] || ""));
+  }
+
+  return out;
 }
 
 adminRouter.get("/search", async (c) => {
   const cfg = await getAdminConfig(c.env);
-  const sc = cfg.searchConfig;
   return c.json({
     ok: true,
-    searchConfig: {
-      engine: sc.activeProvider || "auto",
-      activeProvider: sc.activeProvider || "auto",
-      searxngUrl: sc.searxngUrl || "",
-      serperApiKey: maskSecret(sc.serperApiKey),
-      braveApiKey: maskSecret(sc.braveApiKey),
-      tavilyApiKey: maskSecret(sc.tavilyApiKey),
-      firecrawlApiKey: maskSecret(sc.firecrawlApiKey),
-      exaApiKey: maskSecret(sc.exaApiKey),
-      context7ApiKey: maskSecret(sc.context7ApiKey),
-      linkupApiKey: maskSecret(sc.linkupApiKey),
-      searchapiApiKey: maskSecret(sc.searchapiApiKey),
-      ydcApiKey: maskSecret(sc.ydcApiKey),
-    },
+    searchConfig: await serializeSearchConfig(c.env, cfg),
     envSearx: c.env.SEARXNG_URL || "",
     hasTavilyEnv: Boolean(c.env.TAVILY_API_KEYS),
   });
@@ -1351,39 +1572,33 @@ adminRouter.get("/search", async (c) => {
 adminRouter.post("/search", async (c) => {
   const body = (await c.req.json()) as Record<string, string>;
   const activeProvider = body.engine || body.activeProvider;
-  const cfg = await mutateAdminConfig(c.env, (cfg) => {
-    const prev = cfg.searchConfig;
+
+  await mutateAdminConfig(c.env, (cfg) => {
     cfg.searchConfig = {
-      activeProvider: (activeProvider || prev.activeProvider || "auto") as any,
-      searxngUrl: body.searxngUrl !== undefined ? body.searxngUrl.trim() : prev.searxngUrl,
-      tavilyApiKey: resolveUpdatedSecret(body.tavilyApiKey, prev.tavilyApiKey),
-      serperApiKey: resolveUpdatedSecret(body.serperApiKey, prev.serperApiKey),
-      braveApiKey: resolveUpdatedSecret(body.braveApiKey, prev.braveApiKey),
-      firecrawlApiKey: resolveUpdatedSecret(body.firecrawlApiKey, prev.firecrawlApiKey),
-      exaApiKey: resolveUpdatedSecret(body.exaApiKey, prev.exaApiKey),
-      context7ApiKey: resolveUpdatedSecret(body.context7ApiKey, prev.context7ApiKey),
-      linkupApiKey: resolveUpdatedSecret(body.linkupApiKey, prev.linkupApiKey),
-      searchapiApiKey: resolveUpdatedSecret(body.searchapiApiKey, prev.searchapiApiKey),
-      ydcApiKey: resolveUpdatedSecret(body.ydcApiKey, prev.ydcApiKey),
+      ...cfg.searchConfig,
+      activeProvider: (activeProvider || cfg.searchConfig?.activeProvider || "auto") as any,
     };
+    if (body.searxngUrl !== undefined) {
+      if (!cfg.providerBaseUrls) cfg.providerBaseUrls = {};
+      const trimmed = body.searxngUrl.trim();
+      if (trimmed) cfg.providerBaseUrls.searxng = trimmed;
+      else delete cfg.providerBaseUrls.searxng;
+      cfg.searchConfig.searxngUrl = "";
+    }
   });
-  const sc = cfg.searchConfig;
-  return c.json({
-    ok: true,
-    searchConfig: {
-      activeProvider: sc.activeProvider,
-      searxngUrl: sc.searxngUrl,
-      tavilyApiKey: maskSecret(sc.tavilyApiKey),
-      serperApiKey: maskSecret(sc.serperApiKey),
-      braveApiKey: maskSecret(sc.braveApiKey),
-      firecrawlApiKey: maskSecret(sc.firecrawlApiKey),
-      exaApiKey: maskSecret(sc.exaApiKey),
-      context7ApiKey: maskSecret(sc.context7ApiKey),
-      linkupApiKey: maskSecret(sc.linkupApiKey),
-      searchapiApiKey: maskSecret(sc.searchapiApiKey),
-      ydcApiKey: maskSecret(sc.ydcApiKey),
-    },
-  });
+
+  // Legacy clients still POST keys here. Store them in the provider credential
+  // store so the new Providers UI sees the same source of truth.
+  for (const { id, field } of SEARCH_KEY_ROUTES) {
+    const incoming = body[field];
+    if (typeof incoming !== "string") continue;
+    const trimmed = incoming.trim();
+    if (!trimmed || trimmed.includes("****")) continue;
+    await appendProviderKeys(c.env, id, [trimmed]);
+  }
+
+  const cfg = await getAdminConfig(c.env);
+  return c.json({ ok: true, searchConfig: await serializeSearchConfig(c.env, cfg) });
 });
 
 adminRouter.post("/search/test", async (c) => {

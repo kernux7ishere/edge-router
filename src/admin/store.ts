@@ -61,6 +61,10 @@ export interface CustomProvider {
   supportsStreaming: boolean;
   supportsTools: boolean;
   supportsVision: boolean;
+  /** Explicit icon URL; when empty the icon is discovered from `baseUrl`. */
+  iconUrl?: string;
+  /** Timestamp of the last stored icon, used for cache busting. */
+  iconUpdatedAt?: number;
 }
 
 export interface AdminSearchConfig {
@@ -377,7 +381,7 @@ const DEFAULT_COMBOS: Record<string, ComboConfig> = buildDefaultCombos();
 export { DEFAULT_COMBOS };
 
 const DEFAULT_ADMIN_CONFIG: AdminConfig = {
-  version: 3,
+  version: 4,
   _seq: 0,
   _deletedDefaultCombos: [],
   providerStates: {},
@@ -493,7 +497,106 @@ function mergeCombos(p: Partial<AdminConfig>): Record<string, ComboConfig> {
  * NEVER call mutateAdminConfig(), getAdminConfig(), or any helper that calls them here.
  * Persist directly via kv.put() to avoid infinite recursion.
  */
-export async function migrateAdminConfigToV2(
+const SEARCH_KEY_CONFIG_FIELDS: Array<{ id: string; field: keyof AdminSearchConfig }> = [
+  { id: "serper", field: "serperApiKey" },
+  { id: "brave", field: "braveApiKey" },
+  { id: "tavily", field: "tavilyApiKey" },
+  { id: "firecrawl", field: "firecrawlApiKey" },
+  { id: "exa", field: "exaApiKey" },
+  { id: "context7", field: "context7ApiKey" },
+  { id: "linkup", field: "linkupApiKey" },
+  { id: "searchapi", field: "searchapiApiKey" },
+  { id: "ydc", field: "ydcApiKey" },
+];
+
+/**
+ * Moves legacy `searchConfig.*ApiKey` values into the provider credential
+ * store (KV `credentials_<id>`) so search providers behave like every other
+ * provider. Also moves the SearXNG URL to `providerBaseUrls.searxng`.
+ *
+ * Called from `migrateAdminConfigToV2`; persists directly through KV to avoid
+ * re-entering the config mutators.
+ */
+async function migrateLegacySearchProviderKeys(
+  env: EnvBindings | undefined,
+  cfg: AdminConfig
+): Promise<boolean> {
+  const kv = env?.OMNI_KEYS;
+  let changed = false;
+  const now = new Date().toISOString();
+
+  for (const { id, field } of SEARCH_KEY_CONFIG_FIELDS) {
+    const raw = String((cfg.searchConfig as any)?.[field] || "").trim();
+    if (!raw) continue;
+
+    const incoming = raw
+      .split(",")
+      .map((key) => key.trim())
+      .filter(Boolean);
+    if (incoming.length === 0) continue;
+
+    const existing: ProviderCredential[] = [];
+    if (kv) {
+      try {
+        const stored = await kv.get("credentials_" + id);
+        if (stored) {
+          const parsed = JSON.parse(stored);
+          if (Array.isArray(parsed)) existing.push(...parsed);
+        }
+        if (existing.length === 0) {
+          const legacy = await kv.get(KV_CUSTOM_KEYS_PREFIX + id);
+          for (const key of (legacy || "").split(",")) {
+            const trimmed = key.trim();
+            if (trimmed) existing.push({ apiKey: trimmed, enabled: true });
+          }
+        }
+      } catch {}
+    } else {
+      existing.push(...(inMemoryCredentials[id] || []));
+    }
+
+    const merged = new Map<string, ProviderCredential>();
+    for (const item of existing) {
+      const apiKey = String(item?.apiKey || "").trim();
+      if (apiKey) merged.set(apiKey, item);
+    }
+    let priority =
+      existing.reduce((max, item, idx) => Math.max(max, item.priority ?? idx + 1), 0) + 1;
+    for (const apiKey of incoming) {
+      if (merged.has(apiKey)) continue;
+      merged.set(apiKey, {
+        apiKey,
+        priority: priority++,
+        enabled: true,
+        createdAt: now,
+      });
+    }
+
+    const list = Array.from(merged.values());
+    if (kv) {
+      await Promise.all([
+        kv.put("credentials_" + id, JSON.stringify(list)),
+        kv.put(KV_CUSTOM_KEYS_PREFIX + id, list.map((item) => item.apiKey).join(",")),
+      ]);
+    } else {
+      inMemoryCredentials[id] = list;
+    }
+    (cfg.searchConfig as any)[field] = "";
+    changed = true;
+  }
+
+  const searxUrl = String(cfg.searchConfig?.searxngUrl || "").trim();
+  if (searxUrl) {
+    if (!cfg.providerBaseUrls) cfg.providerBaseUrls = {};
+    if (!cfg.providerBaseUrls.searxng) cfg.providerBaseUrls.searxng = searxUrl;
+    cfg.searchConfig.searxngUrl = "";
+    changed = true;
+  }
+
+  return changed;
+}
+
+async function migrateAdminConfigToV2Body(
   env: EnvBindings | undefined,
   cfg: AdminConfig
 ): Promise<boolean> {
@@ -693,6 +796,27 @@ export async function migrateAdminConfigToV2(
 }
 
 /**
+ * Idempotent AdminConfig migration entry point.
+ *
+ * v2/v3 → v4 additionally moves legacy search API keys into the provider
+ * credential store, turning search engines into first-class providers.
+ */
+export async function migrateAdminConfigToV2(
+  env: EnvBindings | undefined,
+  cfg: AdminConfig
+): Promise<boolean> {
+  if (cfg.version && cfg.version >= 4) return false;
+
+  if (!cfg.version || cfg.version < 3) {
+    await migrateAdminConfigToV2Body(env, cfg);
+  }
+  await migrateLegacySearchProviderKeys(env, cfg);
+
+  cfg.version = 4;
+  return true;
+}
+
+/**
  * Loads (and memoizes) the canonical config object. The returned object is
  * shared and must be treated as read-only: request hot paths use it directly to
  * avoid cloning on every call, while `getAdminConfig` keeps returning an
@@ -735,7 +859,7 @@ async function loadAdminConfig(env: EnvBindings): Promise<AdminConfig> {
         gatewaySettings: { ...(p.gatewaySettings ?? {}) },
       };
 
-      if (!p.version || p.version < 3) {
+      if (!p.version || p.version < 4) {
         try {
           const migrated = await migrateAdminConfigToV2(env, merged);
           if (migrated && kv) {

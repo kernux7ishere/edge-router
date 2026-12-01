@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 
 const ICON_ALIASES: Record<string, string> = {
   ag: "antigravity",
@@ -97,14 +97,19 @@ const ICON_ALIASES: Record<string, string> = {
   "brave-search": "brave",
 };
 
-const failedIds = new Set<string>();
-
 function resolveIconSrc(providerId?: string): string | null {
   if (!providerId) return null;
   const norm = providerId.trim().toLowerCase();
   const aliased = ICON_ALIASES[norm] || norm;
-  if (failedIds.has(norm) || failedIds.has(aliased)) return null;
   return `/providers/${aliased}.png`;
+}
+
+function resolveDynamicIconSrc(providerId?: string, version?: number | string): string | null {
+  if (!providerId) return null;
+  const norm = providerId.trim().toLowerCase();
+  if (!norm) return null;
+  const query = version !== undefined && version !== "" ? `?v=${encodeURIComponent(String(version))}` : "";
+  return `/api/provider-icons/${encodeURIComponent(norm)}${query}`;
 }
 
 export default function ProviderIcon({
@@ -113,18 +118,31 @@ export default function ProviderIcon({
   size = 32,
   className = "",
   fallbackText,
+  version,
 }: {
   providerId?: string;
   alt?: string;
   size?: number;
   className?: string;
   fallbackText?: string;
+  /** Cache-busting value for auto-discovered custom provider icons. */
+  version?: number | string;
 }) {
-  const src = resolveIconSrc(providerId);
-  const [errored, setErrored] = useState(false);
+  const norm = providerId?.trim().toLowerCase() || "";
+  const staticSrc = resolveIconSrc(providerId);
+  const dynamicSrc = resolveDynamicIconSrc(providerId, version);
+  const candidates = [staticSrc, dynamicSrc].filter(Boolean) as string[];
+  const [attempt, setAttempt] = useState(0);
   const label = fallbackText || (providerId ? providerId.slice(0, 2).toUpperCase() : "?");
 
-  if (!src || errored) {
+  // Reset when the provider or its icon changes (after an icon refresh).
+  useEffect(() => {
+    setAttempt(0);
+  }, [norm, version]);
+
+  const src = candidates[attempt] || null;
+
+  if (!src) {
     return (
       <span
         className={`inline-flex items-center justify-center font-bold rounded-lg bg-brand-500/15 text-brand-600 dark:text-brand-300 shrink-0 ${className}`.trim()}
@@ -148,10 +166,7 @@ export default function ProviderIcon({
       className={`rounded-lg object-contain shrink-0 ${className}`.trim()}
       loading="lazy"
       decoding="async"
-      onError={() => {
-        if (providerId) failedIds.add(providerId.trim().toLowerCase());
-        setErrored(true);
-      }}
+      onError={() => setAttempt((current) => current + 1)}
     />
   );
 }

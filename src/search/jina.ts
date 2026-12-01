@@ -1,19 +1,30 @@
 import type { WebFetchResponse } from "@/types/search";
 
+export interface JinaReaderOptions {
+  apiKey?: string;
+  baseUrl?: string;
+}
+
 /**
  * Jina Reader driver (converts URLs into clean Markdown).
  */
-export async function fetchWithJinaReader(targetUrl: string): Promise<WebFetchResponse> {
+export async function fetchWithJinaReader(
+  targetUrl: string,
+  options: JinaReaderOptions = {}
+): Promise<WebFetchResponse> {
   const cleanTarget = targetUrl.trim();
-  const jinaUrl = `https://r.jina.ai/${cleanTarget}`;
+  const baseUrl = (options.baseUrl || "https://r.jina.ai").replace(/\/+$/, "");
+  const jinaUrl = `${baseUrl}/${cleanTarget}`;
 
-  const res = await fetch(jinaUrl, {
-    headers: {
-      Accept: "text/markdown",
-      "X-Return-Format": "markdown",
-      "User-Agent": "EdgeRouter/1.0",
-    },
-  });
+  const headers: Record<string, string> = {
+    Accept: "text/markdown",
+    "X-Return-Format": "markdown",
+    "User-Agent": "EdgeRouter/1.0",
+  };
+  const apiKey = options.apiKey?.trim();
+  if (apiKey) headers.Authorization = `Bearer ${apiKey}`;
+
+  const res = await fetch(jinaUrl, { headers });
 
   if (!res.ok) {
     throw new Error(`Jina Reader HTTP error ${res.status}`);

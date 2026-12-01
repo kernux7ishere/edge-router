@@ -3,158 +3,133 @@ import { searchWithSearXNG } from "./searxng";
 import { searchWithTavily } from "./tavily";
 import { searchWithSerper } from "./serper";
 import { searchWithBrave } from "./brave";
-import { getAdminConfig } from "@/admin/store";
+import {
+  searchWithContext7,
+  searchWithExa,
+  searchWithFirecrawl,
+  searchWithLinkup,
+  searchWithSearchAPI,
+  searchWithYDC,
+} from "./extras";
+import { getAdminConfigShared } from "@/admin/store";
+import {
+  SEARCH_PROVIDER_ORDER,
+  getSearchProviderDefinition,
+} from "@/config/searchProviders";
+import {
+  getSearchProviderBaseUrl,
+  getSearchProviderKeys,
+  isProviderEnabled,
+} from "./providers";
+import type { AdminConfig } from "@/admin/store";
 import type { SearchRequest, SearchResponse, SearchResultItem } from "@/types/search";
 import type { ChatCompletionRequest } from "@/types/openai";
 import type { EnvBindings } from "@/types/provider";
 
+type SearchDriver = (
+  req: SearchRequest,
+  key: string,
+  env: EnvBindings,
+  cfg: AdminConfig
+) => Promise<SearchResultItem[]>;
+
+const SEARCH_DRIVERS: Record<string, SearchDriver> = {
+  searxng: (req, _key, env, cfg) =>
+    searchWithSearXNG(req, getSearchProviderBaseUrl(env, cfg, "searxng")),
+  serper: (req, key) => searchWithSerper(req, key),
+  brave: (req, key) => searchWithBrave(req, key),
+  tavily: (req, key) => searchWithTavily(req, key),
+  firecrawl: (req, key) => searchWithFirecrawl(req, key),
+  exa: (req, key) => searchWithExa(req, key),
+  context7: (req, key) => searchWithContext7(req, key),
+  linkup: (req, key) => searchWithLinkup(req, key),
+  searchapi: (req, key) => searchWithSearchAPI(req, key),
+  ydc: (req, key) => searchWithYDC(req, key),
+  duckduckgo: (req) => searchWithDuckDuckGo(req),
+};
+
+function normalizeProviderOrder(requested: string | undefined): string[] {
+  const requestedId = (requested || "auto").trim().toLowerCase();
+  if (!requestedId || requestedId === "auto") return SEARCH_PROVIDER_ORDER;
+
+  const definition = getSearchProviderDefinition(requestedId);
+  if (!definition || definition.category !== "search") {
+    // Unknown / fetch provider → behave like auto so clients still get results.
+    return SEARCH_PROVIDER_ORDER;
+  }
+
+  // Explicit provider first, then the keyless fallback (legacy behaviour).
+  return [requestedId, ...(requestedId === "duckduckgo" ? [] : ["duckduckgo"])];
+}
+
+async function runProvider(
+  providerId: string,
+  req: SearchRequest,
+  env: EnvBindings,
+  cfg: AdminConfig
+): Promise<SearchResultItem[] | null> {
+  if (!isProviderEnabled(cfg, providerId)) return null;
+
+  const driver = SEARCH_DRIVERS[providerId];
+  if (!driver) return null;
+
+  const definition = getSearchProviderDefinition(providerId);
+  if (!definition) return null;
+
+  if (providerId === "searxng") {
+    const baseUrl = getSearchProviderBaseUrl(env, cfg, "searxng");
+    if (!baseUrl) return null;
+    return driver(req, "", env, cfg);
+  }
+
+  if (!definition.requiresKey) {
+    return driver(req, "", env, cfg);
+  }
+
+  const keys = await getSearchProviderKeys(env, cfg, providerId);
+  if (keys.length === 0) return null;
+
+  let lastError: unknown = null;
+  for (const key of keys.slice(0, 3)) {
+    try {
+      return await driver(req, key, env, cfg);
+    } catch (err) {
+      lastError = err;
+    }
+  }
+  throw lastError ?? new Error(`${providerId} failed`);
+}
+
 /**
- * Dispatches web search with dynamic cascade fallback:
- * 1. Reads preferences and credentials from AdminConfig (KV OMNI_KEYS) and env vars.
- * 2. Supports SearXNG, Serper, Brave, Tavily, Firecrawl, Exa, Context7, Linkup, SearchAPI, YDC,
- *    and universal keyless DuckDuckGo fallback.
+ * Dispatches web search with dynamic cascade fallback.
+ *
+ * Credentials and enabled/disabled state come from the provider store
+ * (AdminConfig `providerStates`) just like LLM providers. Legacy
+ * `searchConfig.*ApiKey` values are still honoured as a fallback.
  */
 export async function dispatchSearch(
   req: SearchRequest,
   env: EnvBindings
 ): Promise<SearchResponse> {
   const startTime = Date.now();
-  const adminCfg = await getAdminConfig(env);
-  const searchCfg = adminCfg.searchConfig;
-
-  const requestedProvider = req.provider || searchCfg.activeProvider || "auto";
+  const adminCfg = await getAdminConfigShared(env);
+  const requested = req.provider || adminCfg.searchConfig?.activeProvider || "auto";
+  const order = normalizeProviderOrder(requested);
 
   let results: SearchResultItem[] = [];
-  let usedProvider = requestedProvider;
+  let usedProvider = (requested || "auto").toLowerCase();
 
-  // 1. SearXNG
-  const searxUrl = searchCfg.searxngUrl?.trim() || env.SEARXNG_URL?.trim();
-  if (
-    searxUrl &&
-    searxUrl.length > 0 &&
-    searxUrl.toLowerCase() !== "opcional" &&
-    (requestedProvider === "auto" || requestedProvider === "searxng")
-  ) {
-    try {
-      results = await searchWithSearXNG(req, searxUrl);
-      usedProvider = "searxng";
-    } catch (err) {
-      console.warn("SearXNG failed or unavailable, trying next...", err);
-    }
-  }
+  for (const providerId of order) {
+    if (results.length > 0) break;
 
-  // 2. Google Serper
-  const serperKey = searchCfg.serperApiKey?.trim() || (env as any).SERPER_API_KEY?.trim() || env.SERPER_API_KEYS?.split(",")[0]?.trim();
-  if (results.length === 0 && serperKey && (requestedProvider === "auto" || requestedProvider === "serper")) {
     try {
-      results = await searchWithSerper(req, serperKey);
-      usedProvider = "serper";
+      const providerResults = await runProvider(providerId, req, env, adminCfg);
+      if (providerResults && providerResults.length > 0) {
+        results = providerResults;
+        usedProvider = providerId;
+      }
     } catch (err) {
-      console.warn("Google Serper failed:", err);
-    }
-  }
-
-  // 3. Brave Search
-  const braveKey = searchCfg.braveApiKey?.trim() || (env as any).BRAVE_SEARCH_API_KEY?.trim();
-  if (results.length === 0 && braveKey && (requestedProvider === "auto" || requestedProvider === "brave")) {
-    try {
-      results = await searchWithBrave(req, braveKey);
-      usedProvider = "brave";
-    } catch (err) {
-      console.warn("Brave Search failed:", err);
-    }
-  }
-
-  // 4. Tavily Search
-  const tavilyKey = searchCfg.tavilyApiKey?.trim() || env.TAVILY_API_KEYS?.split(",")[0]?.trim();
-  if (results.length === 0 && tavilyKey && (requestedProvider === "auto" || requestedProvider === "tavily")) {
-    try {
-      results = await searchWithTavily(req, tavilyKey);
-      usedProvider = "tavily";
-    } catch (err) {
-      console.warn("Tavily failed:", err);
-    }
-  }
-
-  // 5. Firecrawl
-  const firecrawlKey = searchCfg.firecrawlApiKey?.trim() || env.FIRECRAWL_API_KEY?.trim();
-  if (results.length === 0 && firecrawlKey && (requestedProvider === "auto" || requestedProvider === "firecrawl")) {
-    try {
-      const { searchWithFirecrawl } = await import("./extras");
-      results = await searchWithFirecrawl(req, firecrawlKey);
-      usedProvider = "firecrawl";
-    } catch (err) {
-      console.warn("Firecrawl failed:", err);
-    }
-  }
-
-  // 6. Exa
-  const exaKey = searchCfg.exaApiKey?.trim() || env.EXA_API_KEY?.trim();
-  if (results.length === 0 && exaKey && (requestedProvider === "auto" || requestedProvider === "exa")) {
-    try {
-      const { searchWithExa } = await import("./extras");
-      results = await searchWithExa(req, exaKey);
-      usedProvider = "exa";
-    } catch (err) {
-      console.warn("Exa failed:", err);
-    }
-  }
-
-  // 7. Context7
-  const context7Key = searchCfg.context7ApiKey?.trim() || env.CONTEXT7_API_KEY?.trim();
-  if (results.length === 0 && context7Key && (requestedProvider === "auto" || requestedProvider === "context7")) {
-    try {
-      const { searchWithContext7 } = await import("./extras");
-      results = await searchWithContext7(req, context7Key);
-      usedProvider = "context7";
-    } catch (err) {
-      console.warn("Context7 failed:", err);
-    }
-  }
-
-  // 8. Linkup
-  const linkupKey = searchCfg.linkupApiKey?.trim() || env.LINKUP_API_KEY?.trim();
-  if (results.length === 0 && linkupKey && (requestedProvider === "auto" || requestedProvider === "linkup")) {
-    try {
-      const { searchWithLinkup } = await import("./extras");
-      results = await searchWithLinkup(req, linkupKey);
-      usedProvider = "linkup";
-    } catch (err) {
-      console.warn("Linkup failed:", err);
-    }
-  }
-
-  // 9. SearchAPI
-  const searchapiKey = searchCfg.searchapiApiKey?.trim() || env.SEARCHAPI_API_KEY?.trim();
-  if (results.length === 0 && searchapiKey && (requestedProvider === "auto" || requestedProvider === "searchapi")) {
-    try {
-      const { searchWithSearchAPI } = await import("./extras");
-      results = await searchWithSearchAPI(req, searchapiKey);
-      usedProvider = "searchapi";
-    } catch (err) {
-      console.warn("SearchAPI failed:", err);
-    }
-  }
-
-  // 10. You.com (YDC)
-  const ydcKey = searchCfg.ydcApiKey?.trim() || env.YDC_API_KEY?.trim();
-  if (results.length === 0 && ydcKey && (requestedProvider === "auto" || requestedProvider === "ydc")) {
-    try {
-      const { searchWithYDC } = await import("./extras");
-      results = await searchWithYDC(req, ydcKey);
-      usedProvider = "ydc";
-    } catch (err) {
-      console.warn("YDC failed:", err);
-    }
-  }
-
-  // 11. DuckDuckGo universal keyless fallback
-  if (results.length === 0) {
-    try {
-      results = await searchWithDuckDuckGo(req);
-      usedProvider = "duckduckgo";
-    } catch (err) {
-      console.warn("DuckDuckGo failed:", err);
+      console.warn(`[search] ${providerId} failed:`, err);
     }
   }
 
