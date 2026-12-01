@@ -156,28 +156,11 @@ export function relayControlUrl(relayUrl: string | null | undefined, path: strin
 const PROXY_UNSUPPORTED_PROVIDERS = new Set([
   "cloudflare-ai",
   "antigravity",
-  "kiro",
-  "bedrock",
-  "bedrock-xai",
-  "vertex",
-  "vertex-partner",
   "ollama",
-  "gemini-cli",
   "github",
-  "commandcode",
-  "trae",
-  "zed",
 ]);
 
-const PROXY_UNSUPPORTED_PROTOCOLS = new Set([
-  "bedrock",
-  "bedrock-xai",
-  "vertex",
-  "vertex-partner",
-  "kiro",
-  "ollama",
-  "gemini-cli",
-]);
+const PROXY_UNSUPPORTED_PROTOCOLS = new Set(["ollama"]);
 
 export function supportsUpstreamProxy(
   providerId: string,

@@ -8,13 +8,14 @@
  *
  * Eligibility is deliberately narrow:
  *   - one unambiguous provider candidate
- *   - plain OpenAI-compatible request/response surface (or Gemini's OpenAI
- *     compatibility base URL, or Anthropic via Cloudflare AI Gateway `/compat`)
+ *   - a plain OpenAI-compatible surface (incl. Gemini's OpenAI compatibility
+ *     base URL and Ollama's OpenAI-compatible endpoint)
  *   - no body-mutating provider quirks / header hooks
  *
- * Anything else either falls back to the normal parser (small bodies) or is
- * rejected/forwarded to `HEAVY_FALLBACK_URL` (large bodies), never full-parsed
- * inside the Worker.
+ * Anthropic `/v1/messages` bodies (custom Anthropic-compatible providers) are
+ * forwarded verbatim to `HEAVY_FALLBACK_URL` when configured. Anything else
+ * either falls back to the normal parser (small bodies) or is rejected, never
+ * full-parsed inside the Worker.
  */
 
 import { forbidden, type AuthPrincipal } from "@/admin/auth";
@@ -154,70 +155,6 @@ async function rejectLargeBody(
   return errorResponse(413, message, code);
 }
 
-async function forwardAnthropicViaAiGateway(opts: LargeFastPathOptions): Promise<Response | null> {
-  const { env, adminCfg, body } = opts;
-  const compatUrl = (env.CF_AIG_COMPAT_URL || "").trim();
-  const gatewayToken = (env.CF_AIG_TOKEN || "").trim();
-
-  if (!compatUrl || !gatewayToken) {
-    return rejectLargeBody(
-      opts,
-      "Large Anthropic requests require Cloudflare AI Gateway compatibility mode. " +
-        "Configure CF_AIG_COMPAT_URL and CF_AIG_TOKEN, or set HEAVY_FALLBACK_URL.",
-      "large_body_anthropic_gateway_missing",
-      false,
-    );
-  }
-
-  const candidateModel = body.model!;
-  const credential = await selectCredentialForAttempt(
-    env,
-    "anthropic",
-    candidateModel,
-    new Set<string>(),
-    keyStrategyFor(adminCfg, "anthropic"),
-  );
-  if (!credential) {
-    await opts.body.cancel();
-    return errorResponse(
-      503,
-      "No Anthropic key is available for this large request.",
-      "no_anthropic_key",
-    );
-  }
-
-  const provider = getProviderConfig("anthropic");
-  const cred = parseCredentialPayload(credential.apiKey);
-  const headers: Record<string, string> = {
-    "Content-Type": "application/json",
-    ...(provider?.headers || {}),
-    Accept: body.stream ? "text/event-stream" : "application/json",
-    "cf-aig-authorization": `Bearer ${gatewayToken}`,
-    "cf-aig-collect-log-payload": "false",
-  };
-  if (cred.token) headers.Authorization = `Bearer ${cred.token}`;
-
-  const { relayUrl, upstreamProxyUrl } = resolveRequestProxy(adminCfg, "anthropic", credential);
-  const timeoutMs = boundedInt(env.CASCADE_TIMEOUT_MS, 45000, 5000, 120000);
-  const response = await withDeadline(
-    (signal) =>
-      proxiedFetch(
-        compatUrl,
-        {
-          method: "POST",
-          headers,
-          // Keep the `anthropic/<model>` prefix: AI Gateway expects it.
-          body: body.makeBody(),
-          signal,
-        },
-        relayUrl,
-        upstreamProxyUrl,
-      ),
-    timeoutMs,
-  );
-  return forwardUpstreamResponse(response);
-}
-
 /**
  * Attempts to forward a large chat-completions body without parsing it.
  *
@@ -302,20 +239,24 @@ export async function tryLargeBodyFastPath(
     provider?.protocol ||
     (provider?.authType === "anthropic" ? "anthropic" : "openai");
 
-  // --- Path 2: Anthropic through Cloudflare AI Gateway `/compat` ---
-  if (providerId === "anthropic") {
-    return forwardAnthropicViaAiGateway(opts);
+  // --- Anthropic `/v1/messages` bodies can only be forwarded verbatim ---
+  if (protocol === "anthropic") {
+    const fallbackUrl = (env.HEAVY_FALLBACK_URL || "").trim();
+    if (!fallbackUrl) {
+      return rejectLargeBody(
+        opts,
+        "Large Anthropic-compatible requests need HEAVY_FALLBACK_URL; the streaming " +
+          "fast path cannot rewrite /v1/messages payloads.",
+        "large_body_anthropic_fallback_missing",
+        false,
+      );
+    }
+    // Forward the untouched request so the Anthropic body arrives byte-for-byte.
+    return forwardToHeavyFallback(opts, fallbackUrl);
   }
 
   // --- Path 1: plain OpenAI-compatible passthrough (incl. Gemini compat) ---
   const headerHooks = provider?.headerHooks;
-  if (headerHooks?.includes("nousAttribution")) {
-    return rejectLargeBody(
-      opts,
-      `Provider '${providerId}' mutates the request body (nousAttribution); ` +
-        "large-body streaming is unavailable.",
-    );
-  }
   if (provider?.quirks && Object.keys(provider.quirks).length > 0) {
     return rejectLargeBody(
       opts,
@@ -382,8 +323,6 @@ export async function tryLargeBodyFastPath(
     );
   } else if (!base) {
     return rejectLargeBody(opts, `Provider '${providerId}' has no base URL configured.`);
-  } else if (providerId === "azure") {
-    endpoint = `${base}/openai/deployments/${targetModel}/chat/completions?api-version=2024-02-15-preview`;
   } else {
     endpoint = base.endsWith("/chat/completions") ? base : `${base}/chat/completions`;
   }
@@ -396,10 +335,6 @@ export async function tryLargeBodyFastPath(
   if (token) headers.Authorization = `Bearer ${token}`;
   if (providerId === "openrouter") headers["X-Title"] = "EdgeRouter";
   applyHeaderHooks(headerHooks, headers, cred, providerId);
-  if (providerId === "azure") {
-    headers["api-key"] = token;
-    delete headers.Authorization;
-  }
 
   const { relayUrl, upstreamProxyUrl } = resolveRequestProxy(adminCfg, providerId, credential);
   // No manual relay/proxy -> use the dedicated US-egress Worker when bound.

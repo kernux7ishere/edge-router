@@ -146,7 +146,7 @@ export async function executeDirectProviderTest(
         signal: controller.signal,
       });
     } else {
-      if (!apiKey && providerId !== "pollinations" && providerId !== "freeapikey") {
+      if (!apiKey && providerId !== "pollinations") {
         return {
           provider: providerId,
           model,

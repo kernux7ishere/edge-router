@@ -90,10 +90,20 @@ async function setupCustomProvider() {
 async function setupAnthropic(extra: Partial<EnvBindings> = {}) {
   const env = createMockEnv(extra);
   await mutateAdminConfig(env, (cfg) => {
-    cfg.customModels = { ...(cfg.customModels || {}), anthropic: ["claude-sonnet-4-6"] };
-    cfg.providerStates = { ...cfg.providerStates, anthropic: { enabled: true } };
+    cfg.customProviders = {
+      ...(cfg.customProviders || {}),
+      "claude-relay": {
+        id: "claude-relay",
+        name: "Claude Relay",
+        baseUrl: "https://claude-relay.test/v1",
+        models: ["claude-sonnet-4-6"],
+        protocol: "anthropic",
+        authType: "bearer",
+      } as never,
+    };
+    cfg.providerStates = { ...cfg.providerStates, "claude-relay": { enabled: true } };
   });
-  await setStoredProviderCredentials(env, "anthropic", [{ apiKey: "sk-ant-test" }]);
+  await setStoredProviderCredentials(env, "claude-relay", [{ apiKey: "sk-ant-test" }]);
   return env;
 }
 
@@ -158,45 +168,11 @@ describe("large-body streaming fast path", () => {
     expect(sent[0].body.length).toBe(raw.length - "coarena/".length);
   });
 
-  it("routes a large anthropic body through Cloudflare AI Gateway /compat", async () => {
-    const compatUrl =
-      "https://gateway.ai.cloudflare.com/v1/acct/gw/compat/chat/completions";
-    const env = await setupAnthropic({
-      CF_AIG_COMPAT_URL: compatUrl,
-      CF_AIG_TOKEN: "aig-secret",
-    });
-    const sent = stubUpstream();
-    const raw = JSON.stringify({
-      model: "anthropic/claude-sonnet-4-6",
-      stream: true,
-      messages: [{ role: "user", content: LARGE_FILLER }],
-    });
-
-    const res = await app.request(
-      "/v1/chat/completions",
-      { method: "POST", headers: auth, body: raw },
-      env,
-    );
-
-    expect(res.status).toBe(200);
-    expect(sent).toHaveLength(1);
-    expect(sent[0].url).toBe(compatUrl);
-    expect(sent[0].headers.get("authorization")).toBe("Bearer sk-ant-test");
-    expect(sent[0].headers.get("cf-aig-authorization")).toBe("Bearer aig-secret");
-    expect(sent[0].headers.get("cf-aig-collect-log-payload")).toBe("false");
-    expect(sent[0].headers.get("accept")).toBe("text/event-stream");
-    expect(sent[0].headers.has("content-length")).toBe(false);
-    // AI Gateway needs the provider prefix intact.
-    const forwarded = JSON.parse(sent[0].body);
-    expect(forwarded.model).toBe("anthropic/claude-sonnet-4-6");
-    expect(forwarded.messages[0].content).toHaveLength(LARGE_FILLER.length);
-  });
-
-  it("rejects a large anthropic body when AI Gateway is not configured", async () => {
+  it("rejects a large Anthropic-compatible body without HEAVY_FALLBACK_URL", async () => {
     const env = await setupAnthropic();
     const sent = stubUpstream();
     const raw = JSON.stringify({
-      model: "anthropic/claude-sonnet-4-6",
+      model: "claude-relay/claude-sonnet-4-6",
       messages: [{ role: "user", content: LARGE_FILLER }],
     });
 
@@ -209,14 +185,14 @@ describe("large-body streaming fast path", () => {
     expect(res.status).toBe(413);
     expect(sent).toHaveLength(0);
     const json = (await res.json()) as any;
-    expect(json.error.code).toBe("large_body_anthropic_gateway_missing");
+    expect(json.error.code).toBe("large_body_anthropic_fallback_missing");
   });
 
   it("forwards unsupported large bodies to HEAVY_FALLBACK_URL", async () => {
     const env = await setupAnthropic({ HEAVY_FALLBACK_URL: "https://heavy.test/forward" });
     const sent = stubUpstream();
     const raw = JSON.stringify({
-      model: "anthropic/claude-sonnet-4-6",
+      model: "claude-relay/claude-sonnet-4-6",
       messages: [{ role: "user", content: LARGE_FILLER }],
     });
 

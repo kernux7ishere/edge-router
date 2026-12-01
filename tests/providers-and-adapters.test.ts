@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import app from "@/index";
-import { PROVIDER_REGISTRY } from "@/config/providers";
+import { PROVIDER_REGISTRY, registerCustomProvider } from "@/config/providers";
 import {
   GEMINI_NATIVE_BASE_URL,
   GEMINI_OPENAI_COMPAT_BASE_URL,
@@ -26,10 +26,90 @@ import {
   formatOllamaToOpenAIResponse,
   formatOpenAIToOllamaRequest,
 } from "@/adapters/ollama";
-import { crc32, parseAwsCredential, parseEventFrame, signAwsRequest } from "@/adapters/aws";
 import { executeOpenAICompatible } from "@/adapters/openai-compatible";
 import { invalidateCache } from "@/admin/store";
 import type { EnvBindings } from "@/types/provider";
+
+/** Provider ids removed from the core stack; they must not resolve to a built-in. */
+const DELETED_PROVIDER_IDS = [
+  "claude",
+  "codex",
+  "gemini-cli",
+  "kiro",
+  "cline",
+  "clinepass",
+  "kilocode",
+  "grok-cli",
+  "xai",
+  "codebuddy-cn",
+  "codebuddy-intl",
+  "muse",
+  "nous",
+  "minimax",
+  "minimax-cn",
+  "minimax-code",
+  "minimax-code-global",
+  "kimchi",
+  "xiaomi-mimo",
+  "xiaomi-tokenplan",
+  "trae",
+  "zed",
+  "openai",
+  "anthropic",
+  "azure",
+  "bedrock",
+  "bedrock-xai",
+  "vertex",
+  "vertex-partner",
+  "alicode",
+  "alicode-intl",
+  "alims-intl",
+  "alitp-intl",
+  "glm-cn",
+  "commandcode",
+  "perplexity",
+  "perplexity-agent",
+  "opencode-go",
+  "opencode-zen",
+  "opendesign-go",
+  "deeprelay",
+  "bazaarlink",
+  "api-airforce",
+  "agnes",
+  "byteplus",
+  "poolside",
+  "chutes",
+  "cohere",
+  "featherless",
+  "fireworks",
+  "hyperbolic",
+  "nebius",
+  "siliconflow",
+  "together",
+  "venice",
+  "vercel-ai-gateway",
+  "volcengine-ark",
+  "baidu",
+  "tencent",
+  "sensenova",
+  "sensenova-intl",
+  "synthetic",
+  "morph",
+  "runcrate",
+  "qwencloud",
+  "tokenharbor",
+  "tokenrouter",
+  "llm7",
+  "dahl",
+  "atria",
+  "bai",
+  "blackbox",
+  "freeapikey",
+  "cheaperinference",
+  "agentrouter",
+];
+
+const removedIds = DELETED_PROVIDER_IDS.filter((id) => id in PROVIDER_REGISTRY);
 
 function createMockEnv(): EnvBindings {
   const kvStore: Record<string, string> = {};
@@ -52,41 +132,6 @@ function createMockEnv(): EnvBindings {
   };
 }
 
-function encodeTestEventFrame(headers: Record<string, string>, payload: unknown): Uint8Array {
-  const enc = new TextEncoder();
-  const headerChunks = Object.entries(headers).map(([name, value]) => {
-    const nb = enc.encode(name);
-    const vb = enc.encode(value);
-    const buf = new Uint8Array(1 + nb.length + 1 + 2 + vb.length);
-    const view = new DataView(buf.buffer);
-    let o = 0;
-    buf[o++] = nb.length;
-    buf.set(nb, o);
-    o += nb.length;
-    buf[o++] = 7;
-    view.setUint16(o, vb.length, false);
-    o += 2;
-    buf.set(vb, o);
-    return buf;
-  });
-  const headersLen = headerChunks.reduce((s, c) => s + c.length, 0);
-  const payloadBytes = payload === null ? new Uint8Array(0) : enc.encode(JSON.stringify(payload));
-  const totalLen = 16 + headersLen + payloadBytes.length;
-  const frame = new Uint8Array(totalLen);
-  const view = new DataView(frame.buffer);
-  view.setUint32(0, totalLen, false);
-  view.setUint32(4, headersLen, false);
-  view.setUint32(8, crc32(frame.subarray(0, 8)), false);
-  let off = 12;
-  for (const c of headerChunks) {
-    frame.set(c, off);
-    off += c.length;
-  }
-  frame.set(payloadBytes, off);
-  view.setUint32(totalLen - 4, crc32(frame.subarray(0, totalLen - 4)), false);
-  return frame;
-}
-
 describe("9router Provider Expansion & Protocol Adapters", () => {
   beforeEach(() => {
     invalidateCache();
@@ -96,34 +141,48 @@ describe("9router Provider Expansion & Protocol Adapters", () => {
     vi.unstubAllGlobals();
   });
 
-  it("registers all CF-Workers-viable 9router providers and normalizes aliases", () => {
-    expect(Object.keys(PROVIDER_REGISTRY).length).toBeGreaterThanOrEqual(90);
-    expect(normalizeProviderId("cc")).toBe("claude");
-    expect(normalizeProviderId("cx")).toBe("codex");
-    expect(normalizeProviderId("gh")).toBe("github");
-    expect(normalizeProviderId("gc")).toBe("gemini-cli");
-    expect(normalizeProviderId("br")).toBe("bedrock");
-    expect(normalizeProviderId("brx")).toBe("bedrock-xai");
-    expect(normalizeProviderId("vx")).toBe("vertex");
-    expect(normalizeProviderId("vxp")).toBe("vertex-partner");
-    expect(normalizeProviderId("ocg")).toBe("opencode-go");
-    expect(normalizeProviderId("ocz")).toBe("opencode-zen");
-    expect(normalizeProviderId("cmc")).toBe("commandcode");
-    expect(normalizeProviderId("tr")).toBe("trae");
-    expect(normalizeProviderId("zd")).toBe("zed");
-    expect(normalizeProviderId("gcli")).toBe("grok-cli");
+  it("registers only the core provider stack and normalizes aliases", () => {
+    const expected = [
+      "antigravity",
+      "github",
+      "glm",
+      "kimi",
+      "cloudflare-ai",
+      "gemini",
+      "nvidia",
+      "openrouter",
+      "groq",
+      "cerebras",
+      "sambanova",
+      "ollama",
+      "deepseek",
+      "alibaba",
+      "mistral",
+      "kilo-gateway",
+      "huggingface",
+      "pollinations",
+    ].sort();
+    expect(Object.keys(PROVIDER_REGISTRY).sort()).toEqual(expected);
+    expect(removedIds).toEqual([]);
 
-    expect(resolveCandidates({ model: "cc/claude-sonnet-5", messages: [] }).candidates[0]).toMatchObject({
-      provider: "claude",
-      model: "claude/claude-sonnet-5",
+    expect(normalizeProviderId("agy")).toBe("antigravity");
+    expect(normalizeProviderId("gh")).toBe("github");
+    expect(normalizeProviderId("kgw")).toBe("kilo-gateway");
+    expect(normalizeProviderId("kmc")).toBe("kimi");
+    expect(normalizeProviderId("cf")).toBe("cloudflare-ai");
+    expect(normalizeProviderId("brand-new-custom-id")).toBe("brand-new-custom-id");
+
+    expect(resolveCandidates({ model: "agy/gemini-3.8-flash", messages: [] }).candidates[0]).toMatchObject({
+      provider: "antigravity",
+      model: "antigravity/gemini-3.8-flash",
     });
     expect(resolveCandidates({ model: "ollama/gpt-oss:120b", messages: [] }).candidates[0]).toMatchObject({
       provider: "ollama",
       model: "ollama/gpt-oss:120b",
     });
-    expect(resolveCandidates({ model: "ocg/grok-4.6", messages: [] }).candidates[0]).toMatchObject({
-      provider: "opencode-go",
-      model: "opencode-go/grok-4.6",
+    expect(resolveCandidates({ model: "kimi/kimi-k3", messages: [] }).candidates[0]).toMatchObject({
+      provider: "kimi",
+      model: "kimi/kimi-k3",
     });
   });
 
@@ -265,7 +324,7 @@ describe("9router Provider Expansion & Protocol Adapters", () => {
     expect(outText).toContain("data: [DONE]");
   });
 
-  it("translates OpenAI <-> Responses API and routes opencode-go multi-lane models", async () => {
+  it("translates OpenAI <-> Responses API and routes modelProtocols to the right upstream endpoint", async () => {
     const respReq = formatOpenAIToResponsesRequest(
       {
         model: "gpt-5.4",
@@ -321,23 +380,37 @@ describe("9router Provider Expansion & Protocol Adapters", () => {
       })
     );
 
+    const multiLane = {
+      id: "multi-lane",
+      name: "Multi Lane",
+      baseUrl: "https://multi.example/v1/chat/completions",
+      responsesUrl: "https://multi.example/v1/responses",
+      messagesUrl: "https://multi.example/v1/messages",
+      protocol: "openai",
+      modelProtocols: {
+        "grok-4.6": "openai-responses",
+        "claude-sonnet-5": "anthropic",
+      },
+    } as any;
+    registerCustomProvider("multi-lane", multiLane);
+
     const r1 = await executeOpenAICompatible(
-      { model: "opencode-go/grok-4.6", messages: [{ role: "user", content: "hi" }] },
-      "opencode-go",
+      { model: "multi-lane/grok-4.6", messages: [{ role: "user", content: "hi" }] },
+      "multi-lane",
       "sk-test",
-      "opencode-go/grok-4.6"
+      "multi-lane/grok-4.6"
     );
     expect(r1.status).toBe(200);
-    expect(seenUrls[0]).toBe("https://opencode.ai/inference/go/openai/v1/responses");
+    expect(seenUrls[0]).toBe("https://multi.example/v1/responses");
 
     const r2 = await executeOpenAICompatible(
-      { model: "opencode-go/claude-haiku-5-5", messages: [{ role: "user", content: "hi" }] },
-      "opencode-go",
+      { model: "multi-lane/claude-sonnet-5", messages: [{ role: "user", content: "hi" }] },
+      "multi-lane",
       "sk-test",
-      "opencode-go/claude-haiku-5-5"
+      "multi-lane/claude-sonnet-5"
     );
     expect(r2.status).toBe(200);
-    expect(seenUrls[1]).toBe("https://opencode.ai/inference/go/anthropic/v1/messages");
+    expect(seenUrls[1]).toBe("https://multi.example/v1/messages");
   });
 
   it("translates Ollama requests, JSON responses, and NDJSON streams", async () => {
@@ -372,37 +445,6 @@ describe("9router Provider Expansion & Protocol Adapters", () => {
     expect(sse).toContain("data: [DONE]");
   });
 
-  it("signs AWS SigV4 requests and decodes AWS EventStream binary frames", () => {
-    const parsed = parseAwsCredential("AKIAIOSFODNN7EXAMPLE:wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY@us-west-2");
-    expect(parsed).toEqual({
-      accessKeyId: "AKIAIOSFODNN7EXAMPLE",
-      secretAccessKey: "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
-      sessionToken: undefined,
-      region: "us-west-2",
-    });
-
-    const signed = signAwsRequest({
-      method: "POST",
-      url: "https://bedrock-runtime.us-east-1.amazonaws.com/model/us.anthropic.claude-sonnet-4-6/invoke",
-      headers: { "Content-Type": "application/json" },
-      body: "{}",
-      region: "us-east-1",
-      service: "bedrock",
-      credentials: parsed!,
-      date: new Date("2026-01-01T00:00:00.000Z"),
-    });
-    expect(signed.Authorization).toContain("AWS4-HMAC-SHA256 Credential=AKIAIOSFODNN7EXAMPLE/20260101/us-east-1/bedrock/aws4_request");
-    expect(signed["x-amz-date"]).toBe("20260101T000000Z");
-
-    const frame = encodeTestEventFrame(
-      { ":message-type": "event", ":event-type": "assistantResponseEvent" },
-      { content: "hello kiro" }
-    );
-    const decoded = parseEventFrame(frame);
-    expect(decoded.headers[":event-type"]).toBe("assistantResponseEvent");
-    expect(decoded.payload).toEqual({ content: "hello kiro" });
-  });
-
   it("supports unified OAuth start endpoints for PKCE, callback, and device_code providers", async () => {
     const env = createMockEnv();
     const authHeaders = { Authorization: "Bearer test-master-token", "Content-Type": "application/json" };
@@ -432,20 +474,16 @@ describe("9router Provider Expansion & Protocol Adapters", () => {
     expect(ghJson.flowType).toBe("device_code");
     expect(ghJson.userCode).toBe("ABCD-1234");
 
-    const claudeRes = await app.request("/api/oauth/claude/start", { method: "POST", headers: authHeaders, body: "{}" }, env);
-    expect(claudeRes.status).toBe(200);
-    const claudeJson = (await claudeRes.json()) as any;
-    expect(claudeJson.flowType).toBe("pkce");
-    expect(claudeJson.authUrl).toContain("claude.ai/oauth/authorize");
+    const antigravityRes = await app.request("/api/oauth/antigravity/start", { method: "POST", headers: authHeaders, body: "{}" }, env);
+    expect(antigravityRes.status).toBe(200);
+    const antigravityJson = (await antigravityRes.json()) as any;
+    expect(antigravityJson.flowType).toBe("callback");
+    expect(antigravityJson.authUrl).toContain("accounts.google.com");
 
-    const zedRes = await app.request("/api/oauth/zed/start", { method: "POST", headers: authHeaders, body: "{}" }, env);
-    expect(zedRes.status).toBe(200);
-    const zedJson = (await zedRes.json()) as any;
-    expect(zedJson.authUrl).toContain("zed.dev/native_app_signin");
-
-    const mimoRes = await app.request("/api/oauth/xiaomi-mimo/start", { method: "POST", headers: authHeaders, body: "{}" }, env);
-    expect(mimoRes.status).toBe(200);
-    const mimoJson = (await mimoRes.json()) as any;
-    expect(mimoJson.authUrl).toContain("platform.xiaomimimo.com/authorize");
+    // Removed providers must no longer start an OAuth flow.
+    for (const removed of ["claude", "zed", "gemini-cli"]) {
+      const res = await app.request(`/api/oauth/${removed}/start`, { method: "POST", headers: authHeaders, body: "{}" }, env);
+      expect(res.status).not.toBe(200);
+    }
   });
 });

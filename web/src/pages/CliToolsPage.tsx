@@ -23,29 +23,6 @@ interface CliToolDef {
 
 const CLI_TOOLS: CliToolDef[] = [
   {
-    id: "claude",
-    iconId: "claude",
-    name: "Claude Code",
-    description: "Anthropic Claude Code CLI via native /v1/messages",
-    protocol: "anthropic",
-    configPath: "~/.claude/settings.json",
-    buildSnippet: ({ rootUrl, apiKey, model }) =>
-      JSON.stringify(
-        {
-          env: {
-            ANTHROPIC_BASE_URL: rootUrl,
-            ANTHROPIC_AUTH_TOKEN: apiKey,
-            ANTHROPIC_MODEL: model,
-            ANTHROPIC_DEFAULT_OPUS_MODEL: model,
-            ANTHROPIC_DEFAULT_SONNET_MODEL: model,
-            ANTHROPIC_DEFAULT_HAIKU_MODEL: model,
-          },
-        },
-        null,
-        2
-      ),
-  },
-  {
     id: "opencode",
     iconId: "opencode",
     name: "OpenCode",
@@ -74,52 +51,6 @@ const CLI_TOOLS: CliToolDef[] = [
         null,
         2
       ),
-  },
-  {
-    id: "codex",
-    iconId: "codex",
-    name: "OpenAI Codex CLI",
-    description: "OpenAI Codex CLI / App via OpenAI-compatible provider",
-    protocol: "openai",
-    configPath: "~/.codex/config.toml",
-    buildSnippet: ({ baseUrl, apiKey, model }) =>
-      `model = "${model}"
-model_provider = "edgerouter"
-
-[model_providers.edgerouter]
-name = "EdgeRouter"
-base_url = "${baseUrl}"
-env_key = "EDGEROUTER_API_KEY"
-wire_api = "responses"
-
-# Export in your shell:
-# export EDGEROUTER_API_KEY="${apiKey}"`,
-  },
-  {
-    id: "cline",
-    iconId: "cline",
-    name: "Cline",
-    description: "VS Code autonomous coding agent",
-    protocol: "openai",
-    configPath: "VS Code → Cline Settings → OpenAI Compatible",
-    buildSnippet: ({ baseUrl, apiKey, model }) =>
-      `API Provider: OpenAI Compatible
-Base URL: ${baseUrl}
-API Key: ${apiKey}
-Model ID: ${model}`,
-  },
-  {
-    id: "kilo",
-    iconId: "kilocode",
-    name: "Kilo Code",
-    description: "Kilo Code VS Code extension",
-    protocol: "openai",
-    configPath: "VS Code → Kilo Code → OpenAI Compatible",
-    buildSnippet: ({ baseUrl, apiKey, model }) =>
-      `API Provider: OpenAI Compatible
-Base URL: ${baseUrl}
-API Key: ${apiKey}
-Model ID: ${model}`,
   },
   {
     id: "roo",
@@ -184,7 +115,7 @@ amp --model "${model}"`,
   },
   {
     id: "qwen",
-    iconId: "qwen",
+    iconId: "alibaba",
     name: "Qwen Code",
     description: "Alibaba Qwen Code CLI",
     protocol: "openai",
@@ -219,17 +150,6 @@ amp --model "${model}"`,
 base_url = "${baseUrl}"
 api_key = "${apiKey}"
 model = "${model}"`,
-  },
-  {
-    id: "copilot",
-    iconId: "copilot",
-    name: "VS Code Token Alias",
-    description: "Token-in-path endpoint for clients without custom headers",
-    protocol: "openai",
-    configPath: "OpenAI-compatible Base URL",
-    buildSnippet: ({ rootUrl, apiKey, model }) =>
-      `Base URL: ${rootUrl}/api/v1/vscode/${apiKey}/v1
-Model: ${model}`,
   },
 ];
 

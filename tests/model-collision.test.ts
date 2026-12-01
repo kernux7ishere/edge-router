@@ -51,9 +51,9 @@ describe("bare model id collision", () => {
   });
 
   it("still resolves unprefixed built-in models when no custom provider matches", () => {
-    const { candidates } = resolveCandidates({ model: "gpt-4o", messages: [] });
+    const { candidates } = resolveCandidates({ model: "deepseek-chat", messages: [] });
     expect(candidates).toHaveLength(1);
-    expect(candidates[0].provider).toBe("openai");
+    expect(candidates[0].provider).toBe("deepseek");
   });
 
   it("returns every colliding candidate without dropping providers", () => {

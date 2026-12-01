@@ -171,9 +171,9 @@ describe("Model Subsystem & Gateway Regression Suite", () => {
 
     const all = listAllAvailableModels();
     expect(all.length).toBeGreaterThan(0);
-    const gpt4o = all.find((m: any) => m.modelId === "gpt-4o" && m.providerId === "openai");
-    expect(gpt4o).toBeDefined();
-    expect(gpt4o?.pricing?.input_per_million).toBe(2.5);
+    const qwenMax = all.find((m: any) => m.modelId === "qwen-max" && m.providerId === "alibaba");
+    expect(qwenMax).toBeDefined();
+    expect(qwenMax?.pricing?.input_per_million).toBe(0.2);
   });
 
   it("classifyError categorizes model test errors accurately", async () => {

@@ -277,66 +277,6 @@ export async function discoverModels(
     };
   }
 
-  if (id === "azure" && (!baseUrl || baseUrl.includes("https://openai.azure.com"))) {
-    return {
-      models: getStaticCatalog("azure"),
-      error: "Azure: Configure your Azure resource URL (e.g. https://your-resource.openai.azure.com) in the Endpoint field.",
-      source: "catalog",
-      discoverySupported: false,
-      attempts: ["Azure has no custom endpoint configured."],
-    };
-  }
-
-  if ((id === "bedrock" || id === "bedrock-xai") && (!baseUrl || baseUrl.includes("amazonaws.com"))) {
-    const { parseAwsCredential, signAwsRequest } = await import("@/adapters/aws");
-    const awsCreds = parseAwsCredential(apiKey);
-    if (awsCreds) {
-      const region = awsCreds.region || "us-east-1";
-      const url = `https://bedrock.${region}.amazonaws.com/foundation-models`;
-      try {
-        const headers = signAwsRequest({
-          method: "GET",
-          url,
-          headers: { Accept: "application/json" },
-          region,
-          service: "bedrock",
-          credentials: awsCreds,
-        });
-        const res = await fetch(url, { headers, signal: AbortSignal.timeout(timeoutMs) });
-        if (res.ok) {
-          const json: any = await res.json().catch(() => ({}));
-          const summaries = Array.isArray(json?.modelSummaries) ? json.modelSummaries : [];
-          const models = summaries
-            .map((m: any) => m?.modelId)
-            .filter((m: unknown): m is string => typeof m === "string" && m.length > 0);
-          if (models.length > 0) {
-            return { models, error: null, source: "upstream", discoverySupported: true };
-          }
-        }
-        return {
-          models: getStaticCatalog(id),
-          error: `AWS Bedrock HTTP ${res.status}`,
-          source: "catalog",
-          discoverySupported: true,
-        };
-      } catch (err: any) {
-        return {
-          models: getStaticCatalog(id),
-          error: err?.message || String(err),
-          source: "catalog",
-          discoverySupported: true,
-        };
-      }
-    }
-    return {
-      models: getStaticCatalog(id),
-      error: apiKey ? null : "AWS Bedrock: Foundation Models catalog available. Configure IAM keys or a proxy endpoint for live discovery.",
-      source: "catalog",
-      discoverySupported: false,
-      attempts: ["AWS Bedrock requires IAM SigV4 keys or a proxy for dynamic discovery."],
-    };
-  }
-
   if (id === "ollama") {
     const tagsUrl = "https://ollama.com/api/tags";
     try {
@@ -383,42 +323,6 @@ export async function discoverModels(
           "editor-plugin-version": "copilot-chat/0.38.0",
           "user-agent": "GitHubCopilotChat/0.38.0",
         },
-        signal: AbortSignal.timeout(timeoutMs),
-      });
-      if (res.ok) {
-        const json: any = await res.json().catch(() => ({}));
-        const models = extractModelIds(json);
-        if (models.length > 0) {
-          return { models, error: null, source: "upstream", discoverySupported: true };
-        }
-      }
-    } catch {}
-  }
-
-  if (id === "zed" && apiKey && credentials.env) {
-    try {
-      const { parseStoredOAuthCredential } = await import("@/oauth/config");
-      const { getZedLlmToken } = await import("@/adapters/specialProviders");
-      const parsed = parseStoredOAuthCredential(apiKey) || {};
-      const llmTok = await getZedLlmToken(credentials.env, parsed);
-      const res = await fetch("https://cloud.zed.dev/models", {
-        headers: { Authorization: `Bearer ${llmTok}`, Accept: "application/json" },
-        signal: AbortSignal.timeout(timeoutMs),
-      });
-      if (res.ok) {
-        const json: any = await res.json().catch(() => ({}));
-        const models = extractModelIds(json);
-        if (models.length > 0) {
-          return { models, error: null, source: "upstream", discoverySupported: true };
-        }
-      }
-    } catch {}
-  }
-
-  if (id === "kimchi") {
-    try {
-      const res = await fetch("https://llm.kimchi.dev/v1/models/metadata?include_in_cli=true", {
-        headers: { Accept: "application/json", ...(apiKey ? { Authorization: `Bearer ${apiKey}` } : {}) },
         signal: AbortSignal.timeout(timeoutMs),
       });
       if (res.ok) {
@@ -710,12 +614,7 @@ export async function discoverModels(
     const headers: Record<string, string> = { Accept: "application/json" };
 
     if (credentials.authType === "anthropic" || credentials.protocol === "anthropic" || provCfg?.protocol === "anthropic") {
-      if (id === "claude" && effectiveToken.includes("sk-ant-oat")) {
-        headers["Authorization"] = `Bearer ${effectiveToken}`;
-        headers["anthropic-beta"] = "oauth-2025-04-20";
-      } else {
-        headers["x-api-key"] = effectiveToken;
-      }
+      headers["x-api-key"] = effectiveToken;
       headers["anthropic-version"] = "2023-06-01";
     } else if (credentials.authType === "apikey-header") {
       headers[credentials.headerName || "api-key"] = effectiveToken;

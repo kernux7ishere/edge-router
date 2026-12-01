@@ -55,25 +55,7 @@ function resolveMultiEndpointProtocol(
   defaultProtocol: string
 ): string {
   const prov = getProviderConfig(providerId);
-  if (prov?.modelProtocols?.[modelName]) {
-    return prov.modelProtocols[modelName];
-  }
-  if (providerId === "opencode-go" || providerId === "opencode-zen") {
-    const lower = modelName.toLowerCase();
-    if (lower.startsWith("claude-")) return "anthropic";
-    if (
-      lower.startsWith("gpt-5") ||
-      lower.startsWith("gpt-6") ||
-      lower.startsWith("grok-") ||
-      lower.startsWith("muse-spark")
-    ) {
-      return "openai-responses";
-    }
-    if (providerId === "opencode-zen" && (lower.startsWith("qwen3.5-plus") || lower.startsWith("qwen3.6-plus") || lower === "union-alpha")) {
-      return "anthropic";
-    }
-  }
-  return defaultProtocol;
+  return prov?.modelProtocols?.[modelName] || defaultProtocol;
 }
 
 export function applyHeaderHooks(
@@ -84,88 +66,25 @@ export function applyHeaderHooks(
 ): void {
   if (!hooks || hooks.length === 0) return;
   for (const hook of hooks) {
-    if (hook === "clineHeaders") {
-      const tok = cred.token;
-      const isJwt = /^eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+/.test(tok);
-      const authTok = tok.toLowerCase().startsWith("workos:") ? tok : isJwt ? `workos:${tok}` : tok;
-      if (authTok) headers["Authorization"] = `Bearer ${authTok}`;
-      headers["HTTP-Referer"] = "https://cline.bot";
-      headers["X-Title"] = "Cline";
-      headers["User-Agent"] = "EdgeRouter/1.0.0";
-      headers["X-CLIENT-TYPE"] = "edgerouter";
-      headers["X-CLIENT-VERSION"] = "1.0.0";
-      headers["X-CORE-VERSION"] = "1.0.0";
-      headers["X-IS-MULTIROOT"] = "false";
-    } else if (hook === "kilocodeOrg") {
-      if (cred.orgId) headers["X-Kilocode-OrganizationID"] = cred.orgId;
-    } else if (hook === "codebuddyHeaders") {
-      const reqId = crypto.randomUUID();
-      headers["X-Request-ID"] = reqId;
-      headers["X-Conversation-ID"] = crypto.randomUUID();
-      headers["X-Conversation-Request-ID"] = reqId;
-      headers["X-Conversation-Message-ID"] = reqId;
-    } else if (hook === "kimiHeaders") {
+    if (hook === "kimiHeaders") {
       headers["X-Msh-Platform"] = "kimi_cli";
       headers["X-Msh-Version"] = "1.12.0";
       headers["X-Msh-Device-Name"] = "edgerouter";
       headers["X-Msh-Device-Model"] = "cloudflare-worker";
       headers["X-Msh-Device-Id"] = cred.deviceId || "edgerouter-worker";
-    } else if (hook === "minimaxHeaders") {
-      headers["x-api-key"] = "sk-xxx";
-      headers["X-Mavis-Timezone-Offset"] = "0";
-      headers["X-Mavis-Session-Id"] = crypto.randomUUID();
-    } else if (hook === "museHeaders") {
-      if (cred.token.startsWith("LLM|")) {
-        headers["x-api-version"] = "1.0.0";
-      }
     }
-  }
-  if (providerId === "codex" && cred.chatgptAccountId) {
-    headers["ChatGPT-Account-ID"] = cred.chatgptAccountId;
-    headers["originator"] = "codex_cli_rs";
-    headers["session_id"] = crypto.randomUUID();
   }
 }
 
 function applyBodyQuirks(
-  providerId: string,
   body: Record<string, unknown>,
-  quirks: NonNullable<ReturnType<typeof getProviderConfig>>["quirks"],
-  headerHooks?: string[]
+  quirks: NonNullable<ReturnType<typeof getProviderConfig>>["quirks"]
 ): Record<string, unknown> {
   // Most providers need no body rewrite at all: avoid the extra object copy.
-  if (!quirks && !headerHooks?.length) return body;
+  if (!quirks) return body;
   const out = { ...body };
   if (quirks?.dropClientMetadata) {
     delete out.client_metadata;
-  }
-  if (headerHooks?.includes("nousAttribution")) {
-    const tags = Array.isArray(out.tags) ? [...out.tags] : [];
-    for (const tag of ["product=edgerouter", "client=edgerouter", "user=edgerouter"]) {
-      const prefix = tag.slice(0, tag.indexOf("=") + 1);
-      if (!tags.some((t) => typeof t === "string" && t.startsWith(prefix))) tags.push(tag);
-    }
-    out.tags = tags;
-  }
-  if (quirks?.mergeSystem && typeof out.system === "string" && Array.isArray(out.messages)) {
-    const sysText = out.system.trim();
-    if (sysText) {
-      out.messages = [{ role: "system", content: sysText }, ...out.messages];
-    }
-    delete out.system;
-  }
-  if (quirks?.stripReasoningContent && Array.isArray(out.messages)) {
-    out.messages = out.messages.map((m: any) => {
-      if (m?.role === "assistant" && typeof m.reasoning_content === "string" && m.reasoning_content.length > 8) {
-        const { reasoning_content: _rc, ...rest } = m;
-        return rest;
-      }
-      return m;
-    });
-  }
-  if (providerId === "codebuddy-cn" || providerId === "codebuddy-intl") {
-    if (out.reasoning_effort === "none") delete out.reasoning_effort;
-    else if (out.reasoning_effort) out.reasoning_summary = "auto";
   }
   return out;
 }
@@ -376,7 +295,7 @@ export async function executeOpenAICompatible(
 
   applyHeaderHooks(provider?.headerHooks, headers, cred, providerId);
 
-  // --- OpenAI Responses API Upstream (codex, grok-cli, perplexity-agent, opencode-go/zen responses models) ---
+  // --- OpenAI Responses API Upstream (providers or models using the responses surface) ---
   if (effectiveProtocol === "openai-responses") {
     const respUrl =
       overrideBaseUrl ||
@@ -390,32 +309,23 @@ export async function executeOpenAICompatible(
       request,
       modelName: targetModel,
       forceStream: provider?.forceStream,
-      includeTemperature: providerId !== "codex",
-      includeMaxOutputTokens: providerId !== "codex",
+      includeTemperature: true,
+      includeMaxOutputTokens: true,
       signal,
       proxyUrl,
       upstreamProxyUrl,
     });
   }
 
-  // --- Anthropic Messages API Upstream (anthropic, claude, glm, kimi, minimax*, alitp-intl, custom anthropic) ---
+  // --- Anthropic Messages API Upstream (glm, kimi, custom Anthropic-compatible providers) ---
   if (effectiveProtocol === "anthropic") {
-    const isClaudeOAuth = providerId === "claude" && token.includes("sk-ant-oat");
-    const isBearerAnthropic =
-      isClaudeOAuth ||
-      providerId === "minimax-code" ||
-      providerId === "minimax-code-global" ||
-      providerId === "alitp-intl" ||
-      providerId === "opencode-go" ||
-      providerId === "opencode-zen" ||
-      providerId === "opendesign-go" ||
-      providerId === "deeprelay";
-
-    if (isBearerAnthropic) {
+    // /v1/messages upstreams can be keyed either way. Anthropic-native
+    // providers (glm, kimi, custom) use `x-api-key`; anything authenticated
+    // with a Bearer token uses the Authorization header.
+    const hasOAuthCredential = Boolean(cred.accessToken);
+    if (provider?.authType === "bearer" || hasOAuthCredential) {
       if (token) headers["Authorization"] = `Bearer ${token}`;
-      if (providerId !== "minimax-code" && providerId !== "minimax-code-global") {
-        delete headers["x-api-key"];
-      }
+      delete headers["x-api-key"];
     } else {
       headers["x-api-key"] = token;
       delete headers["Authorization"];
@@ -429,10 +339,7 @@ export async function executeOpenAICompatible(
       endpoint += provider.urlSuffix;
     }
 
-    const anthropicBody = formatOpenAIToAnthropicRequest(request, targetModel, {
-      includeClaudeCodePrompt: isClaudeOAuth,
-      dropOutputConfig: providerId === "minimax" || providerId === "minimax-cn",
-    });
+    const anthropicBody = formatOpenAIToAnthropicRequest(request, targetModel);
 
     const upstreamRes = await proxiedFetch(endpoint, {
       method: "POST",
@@ -475,20 +382,12 @@ export async function executeOpenAICompatible(
 
   // --- Standard OpenAI-Compatible Upstream ---
   let rawBase = (overrideBaseUrl || provider?.baseUrl || "").replace(/\/+$/, "");
-  if (providerId === "xiaomi-tokenplan" && cred.region && !overrideBaseUrl) {
-    rawBase = `https://token-plan-${cred.region}.xiaomimimo.com/v1/chat/completions`;
-  }
   if (!rawBase) {
     throw new Error(`Provider ${providerId} has no baseUrl configured`);
   }
 
   let endpoint = `${rawBase}/chat/completions`;
-  if (providerId === "azure") {
-    const apiVersion = "2024-02-15-preview";
-    endpoint = `${rawBase}/openai/deployments/${targetModel}/chat/completions?api-version=${apiVersion}`;
-    headers["api-key"] = token;
-    delete headers["Authorization"];
-  } else if (rawBase.endsWith("/chat/completions")) {
+  if (rawBase.endsWith("/chat/completions")) {
     endpoint = rawBase;
   }
 
@@ -520,7 +419,7 @@ export async function executeOpenAICompatible(
       fallbacks: undefined,
       compression: undefined,
     };
-    serializedBody = JSON.stringify(applyBodyQuirks(providerId, rawPayload, provider?.quirks, provider?.headerHooks));
+    serializedBody = JSON.stringify(applyBodyQuirks(rawPayload, provider?.quirks));
   }
 
   const upstreamResponse = await proxiedFetch(endpoint, {

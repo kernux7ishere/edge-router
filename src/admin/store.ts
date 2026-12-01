@@ -242,8 +242,8 @@ const PROVIDER_PRIORITY_FREE = [
 const PROVIDER_PRIORITY_TOOLS = [
   "gemini",
   "antigravity",
-  "openai",
   "alibaba",
+  "deepseek",
   "groq",
   "cerebras",
   "cloudflare-ai",
@@ -257,7 +257,7 @@ const PROVIDER_PRIORITY_TOOLS_INDEX = new Map(PROVIDER_PRIORITY_TOOLS.map((id, i
 /**
  * Signature of every AdminConfig field that affects the derived model list /
  * default combos. Used to memoize `listAllAvailableModels` and
- * `buildDefaultCombos`, which otherwise rebuild the whole 90+ provider /
+ * `buildDefaultCombos`, which otherwise rebuilds the whole provider /
  * 500+ model catalog on every config cache miss (and every request after the
  * 5s TTL, plus every admin write).
  */

@@ -2,22 +2,14 @@ import { getProviderConfig } from "@/config/providers";
 import { normalizeProviderId } from "@/config/providerAliases";
 import { selectAntigravityProxy, type AntigravityEgress } from "@/config/antigravityEgress";
 import { getValidAntigravityAccessToken } from "@/oauth/antigravity";
-import { getValidProviderAccessToken, parseStoredOAuthCredential } from "@/oauth/config";
+import { getValidProviderAccessToken } from "@/oauth/config";
 import type { ChatCompletionRequest } from "@/types/openai";
 import type { EnvBindings } from "@/types/provider";
 import { executeAntigravityRequest } from "./antigravity";
-import { executeBedrockRequest, executeKiroRequest } from "./aws";
 import { executeCloudflareAI } from "./cloudflare-ai";
 import { executeOllamaRequest } from "./ollama";
 import { executeOpenAICompatible } from "./openai-compatible";
-import {
-  executeCommandCodeRequest,
-  executeGeminiCliRequest,
-  executeGithubCopilotRequest,
-  executeTraeRequest,
-  executeZedRequest,
-} from "./specialProviders";
-import { executeVertexRequest } from "./vertex";
+import { executeGithubCopilotRequest } from "./specialProviders";
 
 export async function executeProviderRequest(opts: {
   request: ChatCompletionRequest;
@@ -89,33 +81,6 @@ export async function executeProviderRequest(opts: {
 
   const protocol = customProtocol || provCfg?.protocol;
 
-  if (providerId === "kiro" || protocol === "kiro") {
-    return executeKiroRequest(request, env, effectiveKey, modelName, customBaseUrl, signal);
-  }
-
-  if (providerId === "bedrock" || providerId === "bedrock-xai" || protocol === "bedrock" || protocol === "bedrock-xai") {
-    return executeBedrockRequest(
-      request,
-      providerId === "bedrock-xai" ? "bedrock-xai" : "bedrock",
-      effectiveKey,
-      modelName,
-      customBaseUrl,
-      signal
-    );
-  }
-
-  if (providerId === "vertex" || providerId === "vertex-partner" || protocol === "vertex" || protocol === "vertex-partner") {
-    return executeVertexRequest(
-      request,
-      providerId === "vertex-partner" ? "vertex-partner" : "vertex",
-      env,
-      effectiveKey,
-      modelName,
-      customBaseUrl,
-      signal
-    );
-  }
-
   if (providerId === "ollama" || protocol === "ollama") {
     return executeOllamaRequest(
       request,
@@ -126,27 +91,8 @@ export async function executeProviderRequest(opts: {
     );
   }
 
-  if (providerId === "gemini-cli" || protocol === "gemini-cli") {
-    const parsed = parseStoredOAuthCredential(effectiveKey);
-    const accessToken = parsed?.accessToken || parsed?.access_token || effectiveKey;
-    const projectId = parsed?.projectId || parsed?.project_id || "";
-    return executeGeminiCliRequest(request, accessToken, projectId, modelName, customBaseUrl, signal);
-  }
-
   if (providerId === "github") {
     return executeGithubCopilotRequest(request, env, effectiveKey, modelName, customBaseUrl, signal);
-  }
-
-  if (providerId === "commandcode" || protocol === "commandcode") {
-    return executeCommandCodeRequest(request, effectiveKey, modelName, customBaseUrl, signal);
-  }
-
-  if (providerId === "trae" || protocol === "trae") {
-    return executeTraeRequest(request, effectiveKey, modelName, customBaseUrl, signal);
-  }
-
-  if (providerId === "zed" || protocol === "zed") {
-    return executeZedRequest(request, env, effectiveKey, modelName, customBaseUrl, signal);
   }
 
   return executeOpenAICompatible(

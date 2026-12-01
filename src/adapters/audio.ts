@@ -28,23 +28,10 @@ export async function handleAudioSpeech(c: Context<{ Bindings: EnvBindings }>) {
       } catch {}
     }
 
-    const openaiKey = c.env.OPENAI_API_KEYS?.split(",")?.[0]?.trim();
-    if (openaiKey) {
-      const res = await fetch("https://api.openai.com/v1/audio/speech", {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          Authorization: `Bearer ${openaiKey}`,
-        },
-        body: JSON.stringify(body),
-      });
-      return new Response(res.body, { status: res.status, headers: res.headers });
-    }
-
     return c.json(
       {
         error: {
-          message: "TTS requires the Workers AI binding or OPENAI_API_KEYS configured on the gateway.",
+          message: "TTS requires the Workers AI binding (env.AI) on the gateway.",
           type: "service_unavailable",
         },
       },
@@ -79,25 +66,14 @@ export async function handleAudioTranscriptions(c: Context<{ Bindings: EnvBindin
         });
         return c.json(whisperRes);
       } catch (err: any) {
-        console.warn("[EdgeRouter Audio] Workers AI Whisper failed, trying OpenAI upstream...", err?.message);
+        console.warn("[EdgeRouter Audio] Workers AI Whisper failed:", err?.message);
       }
-    }
-
-    const openaiKey = c.env.OPENAI_API_KEYS?.split(",")?.[0]?.trim();
-    if (openaiKey) {
-      const res = await fetch("https://api.openai.com/v1/audio/transcriptions", {
-        method: "POST",
-        headers: { Authorization: `Bearer ${openaiKey}` },
-        body: formData,
-      });
-      const data = await res.json();
-      return c.json(data, res.status as any);
     }
 
     return c.json(
       {
         error: {
-          message: "Transcription requires the Workers AI binding or OPENAI_API_KEYS configured.",
+          message: "Transcription requires the Workers AI binding (env.AI).",
           type: "service_unavailable",
         },
       },

@@ -16,7 +16,7 @@ export async function applyModalityBridge(
   const isVisionCapable =
     model.includes("gemini") ||
     model.includes("claude") ||
-    model.includes("gpt-4o") ||
+    model.includes("gpt") ||
     model.includes("antigravity");
 
   if (isVisionCapable) return request;

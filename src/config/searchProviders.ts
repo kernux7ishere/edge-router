@@ -6,7 +6,7 @@
  * intentionally kept out of PROVIDER_REGISTRY so they never appear in the
  * model catalog or the chat cascade.
  *
- * IDs match the legacy `searchConfig` engine names (`serper`, `brave`, …) so
+ * IDs match the legacy `searchConfig` engine names (`serper`, `tavily`, …) so
  * existing keys and `/v1/search` requests keep working without translation.
  */
 
@@ -22,7 +22,7 @@ export interface SearchProviderDefinition {
   requiresKey: boolean;
   /** Provider accepts an API key (even when it also works keyless). */
   supportsApiKey: boolean;
-  /** Provider needs a URL (e.g. a self-hosted SearXNG instance). */
+  /** Provider needs a URL (e.g. a self-hosted instance). */
   requiresUrl?: boolean;
   /** Endpoint shown as the provider default. */
   defaultBaseUrl?: string;
@@ -35,48 +35,6 @@ export interface SearchProviderDefinition {
 }
 
 export const SEARCH_PROVIDERS: Record<string, SearchProviderDefinition> = {
-  searxng: {
-    id: "searxng",
-    name: "SearXNG",
-    category: "search",
-    description: "Self-hosted meta-search engine. Point it at your own instance URL.",
-    authType: "native-binding",
-    requiresKey: false,
-    supportsApiKey: false,
-    requiresUrl: true,
-    defaultBaseUrl: "",
-    website: "https://docs.searxng.org",
-    signupUrl: "https://docs.searxng.org/admin/installation.html",
-    notice: "Set the instance URL, e.g. https://searx.example.com",
-  },
-  serper: {
-    id: "serper",
-    name: "Google Serper",
-    category: "search",
-    description: "Google Search results via the Serper API.",
-    authType: "apikey",
-    requiresKey: true,
-    supportsApiKey: true,
-    defaultBaseUrl: "https://google.serper.dev",
-    website: "https://serper.dev",
-    apiKeyUrl: "https://serper.dev/api-key",
-    signupUrl: "https://serper.dev",
-    envKeys: ["SERPER_API_KEYS", "SERPER_API_KEY"],
-  },
-  brave: {
-    id: "brave",
-    name: "Brave Search",
-    category: "search",
-    description: "Independent Brave Search web index.",
-    authType: "apikey",
-    requiresKey: true,
-    supportsApiKey: true,
-    defaultBaseUrl: "https://api.search.brave.com/res/v1",
-    website: "https://brave.com/search/api/",
-    apiKeyUrl: "https://api.search.brave.com/app/keys",
-    signupUrl: "https://brave.com/search/api/",
-    envKeys: ["BRAVE_SEARCH_API_KEY", "BRAVE_API_KEY"],
-  },
   tavily: {
     id: "tavily",
     name: "Tavily",
@@ -90,20 +48,6 @@ export const SEARCH_PROVIDERS: Record<string, SearchProviderDefinition> = {
     apiKeyUrl: "https://app.tavily.com/home",
     signupUrl: "https://tavily.com",
     envKeys: ["TAVILY_API_KEYS", "TAVILY_API_KEY"],
-  },
-  firecrawl: {
-    id: "firecrawl",
-    name: "Firecrawl",
-    category: "search",
-    description: "Web search and crawling powered by Firecrawl.",
-    authType: "apikey",
-    requiresKey: true,
-    supportsApiKey: true,
-    defaultBaseUrl: "https://api.firecrawl.dev",
-    website: "https://firecrawl.dev",
-    apiKeyUrl: "https://www.firecrawl.dev/app/api-keys",
-    signupUrl: "https://firecrawl.dev",
-    envKeys: ["FIRECRAWL_API_KEYS", "FIRECRAWL_API_KEY"],
   },
   exa: {
     id: "exa",
@@ -119,73 +63,33 @@ export const SEARCH_PROVIDERS: Record<string, SearchProviderDefinition> = {
     signupUrl: "https://exa.ai",
     envKeys: ["EXA_API_KEY"],
   },
-  context7: {
-    id: "context7",
-    name: "Context7",
+  firecrawl: {
+    id: "firecrawl",
+    name: "Firecrawl",
     category: "search",
-    description: "Documentation and code-context search.",
+    description: "Web search and crawling powered by Firecrawl.",
     authType: "apikey",
     requiresKey: true,
     supportsApiKey: true,
-    defaultBaseUrl: "https://context7.ai",
-    website: "https://context7.com",
-    apiKeyUrl: "https://context7.com/dashboard",
-    signupUrl: "https://context7.com",
-    envKeys: ["CONTEXT7_API_KEY"],
+    defaultBaseUrl: "https://api.firecrawl.dev",
+    website: "https://firecrawl.dev",
+    apiKeyUrl: "https://www.firecrawl.dev/app/api-keys",
+    signupUrl: "https://firecrawl.dev",
+    envKeys: ["FIRECRAWL_API_KEYS", "FIRECRAWL_API_KEY"],
   },
-  linkup: {
-    id: "linkup",
-    name: "Linkup",
+  serper: {
+    id: "serper",
+    name: "Google Serper",
     category: "search",
-    description: "Web search API with clean, source-backed results.",
+    description: "Google Search results via the Serper API.",
     authType: "apikey",
     requiresKey: true,
     supportsApiKey: true,
-    defaultBaseUrl: "https://api.linkup.so",
-    website: "https://linkup.so",
-    apiKeyUrl: "https://app.linkup.so/api-keys",
-    signupUrl: "https://linkup.so",
-    envKeys: ["LINKUP_API_KEY"],
-  },
-  searchapi: {
-    id: "searchapi",
-    name: "SearchAPI",
-    category: "search",
-    description: "Google SERP results through SearchAPI.io.",
-    authType: "apikey",
-    requiresKey: true,
-    supportsApiKey: true,
-    defaultBaseUrl: "https://www.searchapi.io",
-    website: "https://www.searchapi.io",
-    apiKeyUrl: "https://www.searchapi.io/dashboard",
-    signupUrl: "https://www.searchapi.io",
-    envKeys: ["SEARCHAPI_API_KEY"],
-  },
-  ydc: {
-    id: "ydc",
-    name: "You.com (YDC)",
-    category: "search",
-    description: "You.com search index.",
-    authType: "apikey",
-    requiresKey: true,
-    supportsApiKey: true,
-    defaultBaseUrl: "https://api.ydc-index.io",
-    website: "https://you.com",
-    apiKeyUrl: "https://api.you.com",
-    signupUrl: "https://you.com",
-    envKeys: ["YDC_API_KEY"],
-  },
-  duckduckgo: {
-    id: "duckduckgo",
-    name: "DuckDuckGo",
-    category: "search",
-    description: "Keyless universal fallback used when no other engine is configured.",
-    authType: "native-binding",
-    requiresKey: false,
-    supportsApiKey: false,
-    defaultBaseUrl: "https://html.duckduckgo.com",
-    website: "https://duckduckgo.com",
-    notice: "Keyless. Works as the final fallback for /v1/search.",
+    defaultBaseUrl: "https://google.serper.dev",
+    website: "https://serper.dev",
+    apiKeyUrl: "https://serper.dev/api-key",
+    signupUrl: "https://serper.dev",
+    envKeys: ["SERPER_API_KEYS", "SERPER_API_KEY"],
   },
   "jina-reader": {
     id: "jina-reader",
@@ -204,20 +108,8 @@ export const SEARCH_PROVIDERS: Record<string, SearchProviderDefinition> = {
   },
 };
 
-/** Cascade order used when `provider` is `auto`. Cheap/keyless engines last. */
-export const SEARCH_PROVIDER_ORDER = [
-  "searxng",
-  "serper",
-  "brave",
-  "tavily",
-  "firecrawl",
-  "exa",
-  "context7",
-  "linkup",
-  "searchapi",
-  "ydc",
-  "duckduckgo",
-];
+/** Cascade order used when `provider` is `auto`. */
+export const SEARCH_PROVIDER_ORDER = ["tavily", "exa", "firecrawl", "serper"];
 
 export const FETCH_PROVIDER_ORDER = ["jina-reader"];
 

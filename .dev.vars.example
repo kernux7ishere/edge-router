@@ -1,10 +1,37 @@
-# EdgeRouter — local development secret template
-# Configure AUTH_TOKEN before running `npm run dev:worker`.
-# Generate a strong token, for example: openssl rand -hex 32
-AUTH_TOKEN=
+# Local development overrides (copy to `.dev.vars`, never commit it).
 
-# Optional: large-body streaming fast path (payloads > 256 KiB).
-# LARGE_BODY_THRESHOLD_BYTES=262144
-# CF_AIG_COMPAT_URL=https://gateway.ai.cloudflare.com/v1/<ACCOUNT>/<GATEWAY>/compat/chat/completions
-# CF_AIG_TOKEN=
+# Admin dashboard / Admin API password. Without it all protected routes return 401.
+AUTH_TOKEN=change-me
+
+# Runtime knobs (defaults match wrangler.toml [vars]).
+DEFAULT_ROUTING_STRATEGY=priority
+DEFAULT_OUTPUT_STYLE=none
+ENABLE_MODALITY_BRIDGE=true
+ENABLE_CONTEXT_COMPRESSION=true
+ENABLE_JINA_READER=true
+ENABLE_MCP_SERVER=false
+ENABLE_QUOTA_SHARING=false
+MAX_RETRIES=3
+RETRY_DELAY_MS=1000
+CASCADE_TIMEOUT_MS=45000
+CACHE_TTL_SECONDS=3600
+
+# Large bodies: forwarded verbatim for Anthropic-compatible providers.
 # HEAVY_FALLBACK_URL=
+# LARGE_BODY_THRESHOLD_BYTES=262144
+
+# Provider API keys (comma separated; the dashboard credential store wins).
+# GEMINI_API_KEYS=
+# NVIDIA_API_KEYS=
+# OPENROUTER_API_KEYS=
+# GROQ_API_KEYS=
+# CEREBRAS_API_KEYS=
+# SAMBANOVA_API_KEYS=
+# DEEPSEEK_API_KEYS=
+# ALIBABA_API_KEYS=
+# MISTRAL_API_KEYS=
+# POLLINATIONS_API_KEYS=
+
+# Antigravity: one sticky residential proxy per account (socks5h:// or http://).
+# AGY_PROXY_URLS=socks5h://user:pass@203.0.113.10:1080
+# AGY_REQUIRE_PROXY=true

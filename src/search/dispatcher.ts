@@ -1,16 +1,6 @@
-import { searchWithDuckDuckGo } from "./duckduckgo";
-import { searchWithSearXNG } from "./searxng";
 import { searchWithTavily } from "./tavily";
 import { searchWithSerper } from "./serper";
-import { searchWithBrave } from "./brave";
-import {
-  searchWithContext7,
-  searchWithExa,
-  searchWithFirecrawl,
-  searchWithLinkup,
-  searchWithSearchAPI,
-  searchWithYDC,
-} from "./extras";
+import { searchWithExa, searchWithFirecrawl } from "./extras";
 import { getAdminConfigShared } from "@/admin/store";
 import {
   SEARCH_PROVIDER_ORDER,
@@ -34,18 +24,10 @@ type SearchDriver = (
 ) => Promise<SearchResultItem[]>;
 
 const SEARCH_DRIVERS: Record<string, SearchDriver> = {
-  searxng: (req, _key, env, cfg) =>
-    searchWithSearXNG(req, getSearchProviderBaseUrl(env, cfg, "searxng")),
-  serper: (req, key) => searchWithSerper(req, key),
-  brave: (req, key) => searchWithBrave(req, key),
   tavily: (req, key) => searchWithTavily(req, key),
-  firecrawl: (req, key) => searchWithFirecrawl(req, key),
   exa: (req, key) => searchWithExa(req, key),
-  context7: (req, key) => searchWithContext7(req, key),
-  linkup: (req, key) => searchWithLinkup(req, key),
-  searchapi: (req, key) => searchWithSearchAPI(req, key),
-  ydc: (req, key) => searchWithYDC(req, key),
-  duckduckgo: (req) => searchWithDuckDuckGo(req),
+  firecrawl: (req, key) => searchWithFirecrawl(req, key),
+  serper: (req, key) => searchWithSerper(req, key),
 };
 
 function normalizeProviderOrder(requested: string | undefined): string[] {
@@ -58,8 +40,8 @@ function normalizeProviderOrder(requested: string | undefined): string[] {
     return SEARCH_PROVIDER_ORDER;
   }
 
-  // Explicit provider first, then the keyless fallback (legacy behaviour).
-  return [requestedId, ...(requestedId === "duckduckgo" ? [] : ["duckduckgo"])];
+  // Explicit provider first, then the remaining cascade as a fallback.
+  return [requestedId, ...SEARCH_PROVIDER_ORDER.filter((id) => id !== requestedId)];
 }
 
 async function runProvider(
@@ -75,12 +57,6 @@ async function runProvider(
 
   const definition = getSearchProviderDefinition(providerId);
   if (!definition) return null;
-
-  if (providerId === "searxng") {
-    const baseUrl = getSearchProviderBaseUrl(env, cfg, "searxng");
-    if (!baseUrl) return null;
-    return driver(req, "", env, cfg);
-  }
 
   if (!definition.requiresKey) {
     return driver(req, "", env, cfg);

@@ -11,11 +11,7 @@ function environmentCredentials(env: EnvBindings, providerId: string): ProviderC
   const normId = normalizeProviderId(providerId);
   const e = env as any;
   const envKeyMap: Record<string, string | undefined> = {
-    openai: env.OPENAI_API_KEYS || e.OPENAI_API_KEY,
-    azure: env.AZURE_OPENAI_API_KEYS || e.AZURE_OPENAI_API_KEY,
-    bedrock: env.BEDROCK_API_KEYS || e.BEDROCK_API_KEY || e.AWS_BEARER_TOKEN,
     alibaba: env.ALIBABA_API_KEYS || e.ALIBABA_API_KEY || e.DASHSCOPE_API_KEY,
-    freeapikey: env.FREEAPIKEY_KEYS || e.FREEAPIKEY_KEY,
     gemini: env.GEMINI_API_KEYS || e.GEMINI_API_KEY,
     groq: env.GROQ_API_KEYS || e.GROQ_API_KEY,
     cerebras: env.CEREBRAS_API_KEYS || e.CEREBRAS_API_KEY,
@@ -27,12 +23,7 @@ function environmentCredentials(env: EnvBindings, providerId: string): ProviderC
     tavily: env.TAVILY_API_KEYS || e.TAVILY_API_KEY,
     serper: env.SERPER_API_KEYS || e.SERPER_API_KEY,
     firecrawl: env.FIRECRAWL_API_KEYS || env.FIRECRAWL_API_KEY,
-    brave: e.BRAVE_SEARCH_API_KEY || e.BRAVE_API_KEY,
     exa: e.EXA_API_KEY,
-    context7: e.CONTEXT7_API_KEY,
-    linkup: e.LINKUP_API_KEY,
-    searchapi: e.SEARCHAPI_API_KEY,
-    ydc: e.YDC_API_KEY,
     "jina-reader": e.JINA_API_KEY || e.JINA_READER_API_KEY,
     nvidia: e.NVIDIA_API_KEYS || e.NVIDIA_API_KEY,
   };

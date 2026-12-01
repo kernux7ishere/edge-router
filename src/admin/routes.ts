@@ -85,9 +85,6 @@ async function validateSearchProviderKey(
     if (id === "serper") {
       const { searchWithSerper } = await import("@/search/serper");
       await searchWithSerper(req, apiKey);
-    } else if (id === "brave") {
-      const { searchWithBrave } = await import("@/search/brave");
-      await searchWithBrave(req, apiKey);
     } else if (id === "tavily") {
       const { searchWithTavily } = await import("@/search/tavily");
       await searchWithTavily(req, apiKey);
@@ -97,19 +94,7 @@ async function validateSearchProviderKey(
     } else {
       const extras = await import("@/search/extras");
       const driver =
-        id === "firecrawl"
-          ? extras.searchWithFirecrawl
-          : id === "exa"
-            ? extras.searchWithExa
-            : id === "context7"
-              ? extras.searchWithContext7
-              : id === "linkup"
-                ? extras.searchWithLinkup
-                : id === "searchapi"
-                  ? extras.searchWithSearchAPI
-                  : id === "ydc"
-                    ? extras.searchWithYDC
-                    : null;
+        id === "firecrawl" ? extras.searchWithFirecrawl : id === "exa" ? extras.searchWithExa : null;
       if (!driver) return { valid: true };
       await driver(req, apiKey);
     }
@@ -201,7 +186,7 @@ adminRouter.get("/config", async (c) => {
     const effectiveCreds = await getProviderCredentials(c.env, id);
     const keys = storedCreds.map((item) => item.apiKey);
     const customBaseUrl =
-      cfg.providerBaseUrls?.[id] || (id === "azure" ? c.env.AZURE_OPENAI_ENDPOINT : undefined);
+      cfg.providerBaseUrls?.[id] || undefined;
     const effectiveBaseUrl = customBaseUrl || staticCfg.baseUrl || "";
     return {
       id,
@@ -376,7 +361,6 @@ adminRouter.post("/providers/:id/endpoint", async (c) => {
   const staticCfg = PROVIDER_REGISTRY[id];
   const effectiveBaseUrl =
     cfg.providerBaseUrls?.[id] ||
-    (id === "azure" ? c.env.AZURE_OPENAI_ENDPOINT : undefined) ||
     staticCfg?.baseUrl ||
     SEARCH_PROVIDERS[id]?.defaultBaseUrl ||
     "";
@@ -922,7 +906,7 @@ adminRouter.post("/providers/:id/validate", async (c) => {
     const result = await validateSearchProviderKey(id, apiKey, c.env);
     return c.json({ ok: true, ...result });
   }
-  if (!apiKey && id !== "cloudflare-ai" && id !== "pollinations" && id !== "freeapikey") {
+  if (!apiKey && id !== "cloudflare-ai" && id !== "pollinations") {
     return c.json({ ok: true, valid: false, error: "API key is required" });
   }
 
@@ -931,7 +915,6 @@ adminRouter.post("/providers/:id/validate", async (c) => {
   const baseUrl =
     body.baseUrl?.trim() ||
     cfg.providerBaseUrls?.[id] ||
-    (id === "azure" ? c.env.AZURE_OPENAI_ENDPOINT : undefined) ||
     prov?.baseUrl ||
     "";
   const proxyFromPool = resolveRequestProxy(cfg, id, { proxyPoolId: body.proxyPoolId });
@@ -970,13 +953,6 @@ adminRouter.post("/providers/:id/validate", async (c) => {
 
   // Providers with dedicated authenticated validation endpoints (where /models may be public)
   const dedicatedValidateMap: Record<string, string> = {
-    runcrate: "https://www.runcrate.ai/api/v1/billing/balance",
-    synthetic: "https://api.synthetic.new/v2/quotas",
-    "vercel-ai-gateway": "https://ai-gateway.vercel.sh/v1/credits",
-    commandcode: "https://api.commandcode.ai/alpha/whoami",
-    deeprelay: "https://api.deeprelay.ai/v1/billing/balance",
-    "opencode-go": "https://opencode.ai/inference/go/v1/usage",
-    "opencode-zen": "https://opencode.ai/zen/v1/usage",
     ollama: "https://ollama.com/api/usage",
   };
   if (dedicatedValidateMap[id]) {
@@ -999,84 +975,8 @@ adminRouter.post("/providers/:id/validate", async (c) => {
     }
   }
 
-  // Vertex AI / Vertex Partner: validate SA JSON / ADC token minting or API key
-  if (id === "vertex" || id === "vertex-partner") {
-    try {
-      const { resolveVertexAuth } = await import("@/adapters/vertex");
-      const auth = await resolveVertexAuth(apiKey, c.env);
-      if (auth.accessToken) {
-        return c.json({ ok: true, valid: true });
-      }
-    } catch (err: unknown) {
-      return c.json({
-        ok: true,
-        valid: false,
-        error: err instanceof Error ? err.message : String(err),
-      });
-    }
-  }
-
-  // AWS Bedrock / Bedrock xAI: SigV4 ListFoundationModels or Bearer /converse
-  if ((id === "bedrock" || id === "bedrock-xai") && (!baseUrl || baseUrl.includes("amazonaws.com"))) {
-    const { parseAwsCredential, signAwsRequest } = await import("@/adapters/aws");
-    const awsCreds = parseAwsCredential(apiKey);
-    if (awsCreds) {
-      const region = awsCreds.region || "us-east-1";
-      const url = `https://bedrock.${region}.amazonaws.com/foundation-models`;
-      try {
-        const headers = signAwsRequest({
-          method: "GET",
-          url,
-          headers: { Accept: "application/json" },
-          region,
-          service: "bedrock",
-          credentials: awsCreds,
-        });
-        const res = await fetch(url, { headers, signal: AbortSignal.timeout(8000) });
-        return c.json({
-          ok: true,
-          valid: res.ok,
-          error: res.ok ? null : `Bedrock rejected IAM credentials (HTTP ${res.status})`,
-        });
-      } catch (err: unknown) {
-        return c.json({
-          ok: true,
-          valid: false,
-          error: err instanceof Error ? err.message : String(err),
-        });
-      }
-    }
-    const cleanBase = (baseUrl || "https://bedrock-runtime.us-east-1.amazonaws.com").replace(/\/+$/, "");
-    const modelId = body.model?.trim() || prov?.models?.[0] || "anthropic.claude-3-5-sonnet-20241022-v2:0";
-    try {
-      const res = await fetch(`${cleanBase}/model/${encodeURIComponent(modelId)}/converse`, {
-        method: "POST",
-        headers: {
-          Authorization: `Bearer ${apiKey}`,
-          "Content-Type": "application/json",
-        },
-        body: JSON.stringify({
-          messages: [{ role: "user", content: [{ text: "hi" }] }],
-          inferenceConfig: { maxTokens: 1 },
-        }),
-        signal: AbortSignal.timeout(10000),
-      });
-      return c.json({
-        ok: true,
-        valid: res.ok,
-        error: res.ok ? null : `Bedrock rejected credentials (HTTP ${res.status})`,
-      });
-    } catch (err: unknown) {
-      return c.json({
-        ok: true,
-        valid: false,
-        error: err instanceof Error ? err.message : String(err),
-      });
-    }
-  }
-
-  // Pollinations /models and Nous /models are public; validate via direct inference.
-  if (id !== "pollinations" && id !== "nous") {
+  // Pollinations /models is public; validate it via direct inference instead.
+  if (id !== "pollinations") {
     const discovery = await discoverModels(id, {
       apiKey,
       baseUrl,
@@ -1097,13 +997,11 @@ adminRouter.post("/providers/:id/validate", async (c) => {
   }
 
   const fallbackModel =
-    id === "nous"
-      ? "poolside/laguna-xs-2.1:free"
-      : body.model?.trim() ||
-        prov?.models?.[0] ||
-        getStaticCatalog(id)?.[0] ||
-        cfg.customModels?.[id]?.[0] ||
-        "gpt-4o-mini";
+    body.model?.trim() ||
+    prov?.models?.[0] ||
+    getStaticCatalog(id)?.[0] ||
+    cfg.customModels?.[id]?.[0] ||
+    "gpt-4o-mini";
   const testRes = await executeDirectProviderTest(
     c.env,
     id,
@@ -1208,7 +1106,7 @@ adminRouter.post("/providers/:id/fetch-models", async (c) => {
   const customBaseUrl =
     body.baseUrl?.trim() ||
     cfg.providerBaseUrls?.[id] ||
-    (id === "azure" ? c.env.AZURE_OPENAI_ENDPOINT : undefined);
+    undefined;
   const baseUrl = customBaseUrl || prov?.baseUrl || "";
   const authType: string =
     (prov && "authType" in prov && typeof (prov as any).authType === "string"
@@ -1352,18 +1250,17 @@ adminRouter.post("/providers/:id/test-models", async (c) => {
     ? [{ apiKey: explicitKey }]
     : await getProviderCredentials(c.env, id);
   const apiKey = providerCredentials[0]?.apiKey || "";
-  if (!apiKey && id !== "cloudflare-ai" && id !== "antigravity" && id !== "pollinations" && id !== "freeapikey") {
+  if (!apiKey && id !== "cloudflare-ai" && id !== "antigravity" && id !== "pollinations") {
     return c.json({ error: { message: "No API key configured to test this provider", type: "auth" } }, 401);
   }
 
   const effectiveBaseUrl =
     body.baseUrl?.trim() ||
     cfg.providerBaseUrls?.[id] ||
-    (id === "azure" ? c.env.AZURE_OPENAI_ENDPOINT : undefined) ||
     prov?.baseUrl;
 
   const providerTestTimeoutMs =
-    id === "antigravity" || id === "gemini" || id === "nvidia" || id === "cheaperinference"
+    id === "antigravity" || id === "gemini" || id === "nvidia" || id === "huggingface"
       ? 30000
       : 12000;
   const results: Awaited<ReturnType<typeof executeDirectProviderTest>>[] = [];
@@ -1546,8 +1443,7 @@ async function serializeSearchConfig(
   const out: Record<string, string> = {
     engine: cfg.searchConfig.activeProvider || "auto",
     activeProvider: cfg.searchConfig.activeProvider || "auto",
-    searxngUrl:
-      cfg.providerBaseUrls?.searxng || cfg.searchConfig.searxngUrl || env.SEARXNG_URL || "",
+    searxngUrl: cfg.providerBaseUrls?.searxng || cfg.searchConfig.searxngUrl || "",
   };
 
   for (const { id, field } of SEARCH_KEY_ROUTES) {
@@ -1564,7 +1460,6 @@ adminRouter.get("/search", async (c) => {
   return c.json({
     ok: true,
     searchConfig: await serializeSearchConfig(c.env, cfg),
-    envSearx: c.env.SEARXNG_URL || "",
     hasTavilyEnv: Boolean(c.env.TAVILY_API_KEYS),
   });
 });
@@ -1868,16 +1763,13 @@ adminRouter.post("/combos/test", async (c) => {
 
     const credential = await selectActiveCredential(c.env, target.provider);
     const apiKey = credential.apiKey;
-    const customBaseUrl =
-      cfg.providerBaseUrls?.[target.provider] ||
-      (target.provider === "azure" ? c.env.AZURE_OPENAI_ENDPOINT : undefined) ||
-      provCfg.baseUrl;
+    const customBaseUrl = cfg.providerBaseUrls?.[target.provider] || provCfg.baseUrl;
 
     const targetTimeoutMs =
       target.provider === "antigravity" ||
       target.provider === "gemini" ||
       target.provider === "nvidia" ||
-      target.provider === "cheaperinference" ||
+      target.provider === "huggingface" ||
       target.model.includes("3.8") ||
       target.model.includes("r1") ||
       target.model.includes("o1") ||

@@ -17,14 +17,9 @@ import {
 /** Legacy `searchConfig` fields, kept as a fallback for un-migrated configs. */
 const LEGACY_KEY_FIELD: Record<string, keyof AdminSearchConfig> = {
   serper: "serperApiKey",
-  brave: "braveApiKey",
   tavily: "tavilyApiKey",
   firecrawl: "firecrawlApiKey",
   exa: "exaApiKey",
-  context7: "context7ApiKey",
-  linkup: "linkupApiKey",
-  searchapi: "searchapiApiKey",
-  ydc: "ydcApiKey",
 };
 
 export function isProviderEnabled(cfg: AdminConfig, providerId: string): boolean {
@@ -39,13 +34,6 @@ export function getSearchProviderBaseUrl(
   const definition = SEARCH_PROVIDERS[providerId];
   const custom = cfg.providerBaseUrls?.[providerId]?.trim();
   if (custom) return custom.replace(/\/+$/, "");
-
-  if (providerId === "searxng") {
-    const legacy = cfg.searchConfig?.searxngUrl?.trim();
-    if (legacy) return legacy.replace(/\/+$/, "");
-    const fromEnv = (env.SEARXNG_URL || "").trim();
-    if (fromEnv && fromEnv.toLowerCase() !== "opcional") return fromEnv.replace(/\/+$/, "");
-  }
 
   return (definition?.defaultBaseUrl || "").replace(/\/+$/, "");
 }

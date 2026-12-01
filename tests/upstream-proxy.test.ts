@@ -237,9 +237,9 @@ describe("admin proxy settings", () => {
     expect(gemini?.hasProxy).toBe(true);
 
     // Other providers stay direct.
-    const openai = cfg.providers.find((p) => p.id === "openai");
-    expect(openai?.proxyUrl).toBe("");
-    expect(openai?.hasProxy).toBe(false);
+    const deepseek = cfg.providers.find((p) => p.id === "deepseek");
+    expect(deepseek?.proxyUrl).toBe("");
+    expect(deepseek?.hasProxy).toBe(false);
 
     const clear = await app.request(
       "/api/admin/providers/gemini/proxy",

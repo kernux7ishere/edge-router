@@ -322,9 +322,9 @@ describe("Admin API & SPA Assets Routing", () => {
     expect(tavily?.keyCount).toBe(1);
     expect(tavily?.keys[0]).toBe("tvly****cret");
 
-    const searxng = body.providers.find((p) => p.id === "searxng");
-    expect(searxng?.category).toBe("search");
-    expect(searxng?.requiresKey).toBe(false);
+    const exa = body.providers.find((p) => p.id === "exa");
+    expect(exa?.category).toBe("search");
+    expect(exa?.requiresKey).toBe(true);
 
     const jina = body.providers.find((p) => p.id === "jina-reader");
     expect(jina?.category).toBe("fetch");

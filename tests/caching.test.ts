@@ -47,13 +47,13 @@ describe("model catalog memoization", () => {
   it("reflects newly enabled/disabled providers", () => {
     const base = { providerStates: {}, customModels: {}, modelStates: {}, removedModels: {}, customProviders: {} } as unknown as AdminConfig;
     const before = listAllAvailableModels(base);
-    expect(before.some((m) => m.providerId === "openai")).toBe(true);
+    expect(before.some((m) => m.providerId === "deepseek")).toBe(true);
 
-    const disabled = { ...base, providerStates: { openai: { enabled: false } } } as unknown as AdminConfig;
+    const disabled = { ...base, providerStates: { deepseek: { enabled: false } } } as unknown as AdminConfig;
     const after = listAllAvailableModels(disabled);
-    expect(after.some((m) => m.providerId === "openai")).toBe(false);
+    expect(after.some((m) => m.providerId === "deepseek")).toBe(false);
     // Original config still intact.
-    expect(listAllAvailableModels(base).some((m) => m.providerId === "openai")).toBe(true);
+    expect(listAllAvailableModels(base).some((m) => m.providerId === "deepseek")).toBe(true);
   });
 
   it("reflects removed models and custom models", () => {

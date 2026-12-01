@@ -42,22 +42,6 @@ export const ANTIGRAVITY_PUBLIC_CONFIG = {
   pluginType: 2,
 };
 
-// Claude Code CLI OAuth
-export const CLAUDE_PUBLIC_CONFIG = {
-  clientId: "9d1c250a-e61b-44d9-88ed-5944d1962f5e",
-  authorizeUrl: "https://claude.ai/oauth/authorize",
-  tokenUrl: "https://api.anthropic.com/v1/oauth/token",
-  scopes: ["org:create_api_key", "user:profile", "user:inference", "user:sessions:claude_code"],
-};
-
-// OpenAI Codex CLI OAuth
-export const CODEX_PUBLIC_CONFIG = {
-  clientId: "app_EMoamEEZ73f0CkXaXp7hrann",
-  authorizeUrl: "https://auth.openai.com/oauth/authorize",
-  tokenUrl: "https://auth.openai.com/oauth/token",
-  scopes: "openid profile email offline_access",
-};
-
 /**
  * @deprecated Legacy static catalog — not imported by any active route.
  * The source of truth for GET /v1/models is `listAllAvailableModels()` in

@@ -150,8 +150,7 @@ function computeCandidates(model: string, adminCfg?: AdminConfig): CandidateEntr
   // 4. Search providers that serve this model id.
   //
   // For a bare id the same name can exist on several providers (e.g. a custom
-  // provider that proxies "gpt-6-astra" while the built-in `codex` also lists
-  // it). Picking the first built-in silently sent the request to the wrong
+  // provider that proxies "gpt-oss-120b" while `groq` also lists it). Picking the first built-in silently sent the request to the wrong
   // provider. Rank all matches: custom providers first (adding a custom
   // provider with that id is an explicit admin choice), then built-ins in
   // registry order. Namespaced ids (e.g. "openai/gpt-oss-120b") keep the
@@ -395,8 +394,7 @@ export async function dispatchWithCascade(
       try {
         const customBaseUrl =
           adminCfg.providerBaseUrls?.[candidate.provider] ||
-          adminCfg.customProviders?.[candidate.provider]?.baseUrl ||
-          (candidate.provider === "azure" ? env.AZURE_OPENAI_ENDPOINT : undefined);
+          adminCfg.customProviders?.[candidate.provider]?.baseUrl;
         const { relayUrl: proxyUrl, upstreamProxyUrl } = resolveRequestProxy(
           adminCfg,
           candidate.provider,

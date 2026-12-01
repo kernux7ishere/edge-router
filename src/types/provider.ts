@@ -3,99 +3,24 @@
  */
 
 export type ProviderId =
-  | "openai"
-  | "anthropic"
-  | "azure"
-  | "bedrock"
-  | "bedrock-xai"
-  | "vertex"
-  | "vertex-partner"
-  | "alibaba"
-  | "alicode"
-  | "alicode-intl"
-  | "alims-intl"
-  | "alitp-intl"
-  | "gemini"
-  | "gemini-cli"
-  | "groq"
-  | "kiro"
-  | "cerebras"
-  | "cloudflare-ai"
   | "antigravity"
-  | "claude"
-  | "codex"
   | "github"
-  | "cline"
-  | "clinepass"
-  | "kilocode"
-  | "kilo-gateway"
   | "glm"
-  | "glm-cn"
   | "kimi"
-  | "grok-cli"
-  | "xai"
-  | "codebuddy-cn"
-  | "codebuddy-intl"
-  | "muse"
-  | "nous"
-  | "minimax"
-  | "minimax-cn"
-  | "minimax-code"
-  | "minimax-code-global"
-  | "kimchi"
-  | "xiaomi-mimo"
-  | "xiaomi-tokenplan"
-  | "trae"
-  | "zed"
-  | "ollama"
-  | "commandcode"
-  | "perplexity"
-  | "perplexity-agent"
-  | "opencode-go"
-  | "opencode-zen"
-  | "opendesign-go"
-  | "deeprelay"
-  | "freeapikey"
-  | "openrouter"
-  | "sambanova"
-  | "mistral"
-  | "deepseek"
-  | "pollinations"
-  | "cheaperinference"
-  | "agentrouter"
-  | "bazaarlink"
-  | "huggingface"
+  | "gemini"
   | "nvidia"
-  | "agnes"
-  | "api-airforce"
-  | "atria"
-  | "bai"
-  | "baidu"
-  | "blackbox"
-  | "byteplus"
-  | "chutes"
-  | "cohere"
-  | "dahl"
-  | "featherless"
-  | "fireworks"
-  | "hyperbolic"
-  | "llm7"
-  | "morph"
-  | "nebius"
-  | "poolside"
-  | "qwencloud"
-  | "runcrate"
-  | "sensenova"
-  | "sensenova-intl"
-  | "siliconflow"
-  | "synthetic"
-  | "tencent"
-  | "together"
-  | "tokenharbor"
-  | "tokenrouter"
-  | "venice"
-  | "vercel-ai-gateway"
-  | "volcengine-ark"
+  | "openrouter"
+  | "groq"
+  | "cerebras"
+  | "sambanova"
+  | "cloudflare-ai"
+  | "ollama"
+  | "deepseek"
+  | "alibaba"
+  | "mistral"
+  | "kilo-gateway"
+  | "huggingface"
+  | "pollinations"
   | "custom"
   | (string & {});
 
@@ -138,17 +63,8 @@ export type ProviderProtocol =
   | "anthropic"
   | "openai-responses"
   | "gemini"
-  | "gemini-cli"
   | "antigravity"
-  | "ollama"
-  | "kiro"
-  | "bedrock"
-  | "bedrock-xai"
-  | "vertex"
-  | "vertex-partner"
-  | "commandcode"
-  | "trae"
-  | "zed";
+  | "ollama";
 
 export interface ProviderConfig {
   id: ProviderId;
@@ -191,8 +107,6 @@ export interface ProviderConfig {
   apiKeyUrl?: string;
   signupUrl?: string;
   notice?: string;
-  regions?: Array<{ id: string; label: string }>;
-  defaultRegion?: string;
 }
 
 export interface ComboRule {
@@ -229,7 +143,6 @@ export interface EnvBindings {
   AUTH_TOKEN?: string;
   DEFAULT_ROUTING_STRATEGY?: string;
   DEFAULT_OUTPUT_STYLE?: string;
-  SEARXNG_URL?: string;
   ENABLE_MODALITY_BRIDGE?: string;
   ENABLE_CONTEXT_COMPRESSION?: string;
   ENABLE_JINA_READER?: string;
@@ -250,13 +163,8 @@ export interface EnvBindings {
   /** Optional out-of-Worker endpoint for large bodies the fast path cannot handle. */
   HEAVY_FALLBACK_URL?: string;
 
-  // Enterprise & popular provider keys
-  OPENAI_API_KEYS?: string;
-  AZURE_OPENAI_API_KEYS?: string;
-  AZURE_OPENAI_ENDPOINT?: string;
-  BEDROCK_API_KEYS?: string;
+  // Provider keys (comma-separated) read when the credential store is empty
   ALIBABA_API_KEYS?: string;
-  FREEAPIKEY_KEYS?: string;
 
   // High-capacity free-tier & aggregator keys
   GEMINI_API_KEYS?: string;
@@ -270,11 +178,6 @@ export interface EnvBindings {
   TAVILY_API_KEYS?: string;
   FIRECRAWL_API_KEY?: string;
   EXA_API_KEY?: string;
-  CONTEXT7_API_KEY?: string;
-  LINKUP_API_KEY?: string;
-  SEARCHAPI_API_KEY?: string;
-  YDC_API_KEY?: string;
-  BRAVE_SEARCH_API_KEY?: string;
   SERPER_API_KEYS?: string;
   FIRECRAWL_API_KEYS?: string;
   JINA_API_KEY?: string;

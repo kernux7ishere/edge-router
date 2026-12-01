@@ -451,13 +451,13 @@ describe("Auth Precedence & Fail-Closed Security (KV vs Worker env.AUTH_TOKEN)",
       expect(calledUrls[0]).toContain("generativelanguage.googleapis.com");
     });
 
-    it("filters /v1/models by provider wildcard and prevents namespace leakage (openai/* vs groq)", async () => {
+    it("filters /v1/models by provider wildcard and prevents namespace leakage (deepseek/* vs groq)", async () => {
       const openaiWildcardKey: VirtualApiKey = {
-        id: "sk-vr-openaiwildcard00000002",
+        id: "sk-vr-deepseekwildcard00000002",
         name: "OpenAI Wildcard",
         createdAt: "2026-11-28T00:00:00.000Z",
         restricted: true,
-        allowedModels: ["openai/*"],
+        allowedModels: ["deepseek/*"],
         totalRequests: 0,
         enabled: true,
       };
@@ -479,7 +479,7 @@ describe("Auth Precedence & Fail-Closed Security (KV vs Worker env.AUTH_TOKEN)",
         data: Array<{ id: string; owned_by: string }>;
       };
       expect(modelsJson.data.length).toBeGreaterThan(0);
-      expect(modelsJson.data.every((m) => m.owned_by === "OpenAI")).toBe(true);
+      expect(modelsJson.data.every((m) => m.owned_by === "DeepSeek API")).toBe(true);
       expect(modelsJson.data.some((m) => m.id === "openai/gpt-oss-120b")).toBe(false);
 
       const groqNamespaceBlocked = await app.request(
