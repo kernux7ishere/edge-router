@@ -52,12 +52,6 @@ binding = "OMNI_KEYS"
 [[kv_namespaces]]
 binding = "OMNI_CACHE"
 
-# Dedicated US-egress Worker for Gemini (see workers/gemini-egress).
-# Deploy that Worker first; this binding is optional in local development.
-[[services]]
-binding = "GEMINI_EGRESS"
-service = "gemini-egress"
-
 # Serverless Antigravity egress (see workers/agy-egress). The Worker dials the
 # sticky proxy itself, so no VPS relay is needed. Deploy it before edge-router.
 [[services]]

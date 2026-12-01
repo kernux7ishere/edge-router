@@ -124,8 +124,6 @@ export interface ComboRule {
 export interface EnvBindings {
   // Cloudflare bindings
   ASSETS?: Fetcher;
-  /** Optional dedicated Worker that egresses Gemini traffic from a US region. */
-  GEMINI_EGRESS?: Fetcher;
   /** Optional serverless egress Worker that tunnels Antigravity through a proxy. */
   AGY_EGRESS?: Fetcher;
   /** Sticky HTTP/SOCKS5 proxies for Antigravity, comma or newline separated. */

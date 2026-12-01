@@ -174,10 +174,6 @@ export async function executeOpenAICompatible(
         ),
         signal,
       };
-      // No manual relay/proxy -> use the dedicated US-egress Worker when bound.
-      if (!proxyUrl && !upstreamProxyUrl && env?.GEMINI_EGRESS) {
-        return env.GEMINI_EGRESS.fetch(url, init);
-      }
       return proxiedFetch(url, init, proxyUrl, upstreamProxyUrl);
     })();
 
