@@ -117,8 +117,19 @@ function AppShell() {
     setSelectedProviderId(providerId);
     const targetPath = `/providers/${encodeURIComponent(providerId)}`;
     if (window.location.pathname !== targetPath) {
-      window.history.pushState({}, "", targetPath);
+      window.history.pushState({ fromProvidersList: true }, "", targetPath);
     }
+  };
+
+  const backToProviders = () => {
+    // The detail page is only reachable from the providers list, so rewind the
+    // history instead of pushing an extra /providers entry. Pushing makes the
+    // browser Back button re-open the detail page right after leaving it.
+    if (window.history.state?.fromProvidersList) {
+      window.history.back();
+      return;
+    }
+    navigate("providers");
   };
 
   if (authState === "checking") {
@@ -146,7 +157,7 @@ function AppShell() {
         (selectedProviderId ? (
           <ProviderDetailPage
             providerId={selectedProviderId}
-            onBack={() => navigate("providers")}
+            onBack={backToProviders}
             onConfigLoaded={(cfg) => {
               setHasKV(Boolean(cfg.hasKV));
               setHasAI(Boolean(cfg.hasAI));

@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
   apiFetch,
   type AdminConfigResponse,
@@ -15,9 +15,26 @@ import Toggle from "@web/components/ui/Toggle";
 import SegmentedControl from "@web/components/ui/SegmentedControl";
 import ProviderIcon from "@web/components/ui/ProviderIcon";
 import AddCompatibleModal from "@web/components/providers/AddCompatibleModal";
+import {
+  DEFAULT_PROVIDERS_LIST_STATE,
+  readProvidersListState,
+  readProvidersScrollTop,
+  writeProvidersListState,
+  writeProvidersScrollTop,
+  type ProvidersCategoryFilter,
+  type ProvidersStatusFilter,
+} from "@web/lib/providersListState";
 
-type CategoryFilter = "all" | "oauth" | "apikey" | "search" | "custom";
-type StatusFilter = "all" | "configured" | "disabled";
+type CategoryFilter = ProvidersCategoryFilter;
+type StatusFilter = ProvidersStatusFilter;
+
+function getSessionStorage(): Storage | null {
+  try {
+    return typeof window === "undefined" ? null : window.sessionStorage;
+  } catch {
+    return null;
+  }
+}
 
 function isProviderKeyless(p: ProviderItem): boolean {
   if (typeof p.requiresKey === "boolean") return !p.requiresKey;
@@ -49,10 +66,53 @@ export default function ProvidersPage({
   const [agyStatus, setAgyStatus] = useState<AntigravityStatusResponse | null>(null);
   const [loading, setLoading] = useState(true);
 
-  const [search, setSearch] = useState("");
-  const [statusFilter, setStatusFilter] = useState<StatusFilter>("all");
-  const [categoryFilter, setCategoryFilter] = useState<CategoryFilter>("all");
+  // Restore the list UI state that was saved before opening a provider detail.
+  const [initialListState] = useState(() => {
+    const storage = getSessionStorage();
+    return storage ? readProvidersListState(storage) : { ...DEFAULT_PROVIDERS_LIST_STATE };
+  });
+  const [search, setSearch] = useState(initialListState.search);
+  const [statusFilter, setStatusFilter] = useState<StatusFilter>(initialListState.statusFilter);
+  const [categoryFilter, setCategoryFilter] = useState<CategoryFilter>(
+    initialListState.categoryFilter
+  );
   const [compatibleVariant, setCompatibleVariant] = useState<"openai" | "anthropic" | null>(null);
+
+  const pageRef = useRef<HTMLDivElement | null>(null);
+  const scrollRestoredRef = useRef(false);
+
+  const getScrollRoot = () =>
+    pageRef.current?.closest<HTMLElement>("[data-scroll-root]") ?? null;
+
+  // Keep the filters in sync with sessionStorage so a remount (back from a
+  // provider detail) can restore them.
+  useEffect(() => {
+    const storage = getSessionStorage();
+    if (!storage) return;
+    writeProvidersListState(storage, { search, categoryFilter, statusFilter });
+  }, [search, categoryFilter, statusFilter]);
+
+  // Restore the scroll offset once the provider list has rendered, then track
+  // it. The listener is only attached after the restore so the programmatic
+  // scrollTop assignment cannot overwrite the saved value. A layout effect
+  // avoids a visible jump from the top of the list.
+  useLayoutEffect(() => {
+    if (loading) return;
+    const root = getScrollRoot();
+    if (!root) return;
+    if (!scrollRestoredRef.current) {
+      scrollRestoredRef.current = true;
+      const storage = getSessionStorage();
+      const savedTop = storage ? readProvidersScrollTop(storage) : 0;
+      if (savedTop > 0) root.scrollTop = savedTop;
+    }
+    const onScroll = () => {
+      const storage = getSessionStorage();
+      if (storage) writeProvidersScrollTop(storage, root.scrollTop);
+    };
+    root.addEventListener("scroll", onScroll, { passive: true });
+    return () => root.removeEventListener("scroll", onScroll);
+  }, [loading]);
 
   const loadAll = async () => {
     try {
@@ -274,7 +334,7 @@ export default function ProvidersPage({
   };
 
   return (
-    <div className="flex flex-col gap-6">
+    <div ref={pageRef} className="flex flex-col gap-6">
       {/* Toolbar */}
       <div className="flex flex-col gap-3">
         <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">

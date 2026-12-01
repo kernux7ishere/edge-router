@@ -120,7 +120,10 @@ export default function DashboardLayout({
           onMenuClick={() => setSidebarOpen(true)}
           onLock={onLock}
         />
-        <div className="flex-1 overflow-y-auto custom-scrollbar p-5 sm:p-6 lg:p-10">
+        <div
+          data-scroll-root
+          className="flex-1 overflow-y-auto custom-scrollbar p-5 sm:p-6 lg:p-10"
+        >
           <div className="max-w-7xl mx-auto">{children}</div>
         </div>
       </main>
