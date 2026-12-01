@@ -7,7 +7,7 @@
 
 import { PROVIDER_REGISTRY } from "./providers";
 import { normalizeProviderId } from "./providerAliases";
-import type { AdminConfig } from "@/admin/store";
+import type { AdminConfig, AdminConfigView } from "@/admin/store";
 
 export interface ModelCapabilities {
   streaming?: boolean;
@@ -335,7 +335,7 @@ export function enrichModelMetadata(
   };
 }
 
-function buildAvailableModels(adminCfg?: AdminConfig): ModelEntry[] {
+function buildAvailableModels(adminCfg?: AdminConfigView): ModelEntry[] {
   const entries: ModelEntry[] = [];
   const seen = new Set<string>();
 
@@ -362,8 +362,10 @@ function buildAvailableModels(adminCfg?: AdminConfig): ModelEntry[] {
     return true;
   };
 
-  // 1. Built-in providers
+  // 1. Built-in providers (own entries only: object literals inherit
+  //    `constructor`, `toString`, … which are not providers)
   for (const [pId, prov] of Object.entries(PROVIDER_REGISTRY)) {
+    if (!Object.prototype.hasOwnProperty.call(PROVIDER_REGISTRY, pId)) continue;
     if (!isProviderEnabled(pId)) continue;
 
     const baseModels = prov.models?.length > 0 ? prov.models : getStaticCatalog(pId);
@@ -382,19 +384,28 @@ function buildAvailableModels(adminCfg?: AdminConfig): ModelEntry[] {
   // 2. Custom providers
   if (adminCfg?.customProviders) {
     for (const [cpId, cp] of Object.entries(adminCfg.customProviders)) {
+      if (!Object.prototype.hasOwnProperty.call(adminCfg.customProviders, cpId)) continue;
+      if (!cp || typeof cp !== "object") continue;
       if (!isProviderEnabled(cpId)) continue;
       const customList = adminCfg.customModels?.[cpId] || [];
       const allModels = Array.from(new Set([...(cp.models || []), ...customList]));
 
-      for (const mId of allModels) {
+      for (const rawModelId of allModels) {
+        // Store the canonical `provider/model` id: that is the id
+        // /v1/chat/completions and resolveCandidates accept, so a client can
+        // send back anything /v1/models returned. Model names may themselves
+        // contain slashes, so only strip our own prefix.
+        const prefix = `${cpId}/`;
+        const mId = rawModelId.startsWith(prefix) ? rawModelId.slice(prefix.length) : rawModelId;
         if (!isModelEnabled(cpId, mId)) continue;
+        const canonicalId = `${cpId}/${mId}`;
         const dedupeKey = `${cpId}:${mId}`;
         if (seen.has(dedupeKey)) continue;
         seen.add(dedupeKey);
 
         entries.push({
           providerId: cpId,
-          modelId: mId,
+          modelId: canonicalId,
           source: "custom",
           pricing: {
             input_per_million: cp.costPerMillionInput ?? 0,
@@ -426,7 +437,7 @@ let availableModelsCache: { key: string; models: ModelEntry[] } | null = null;
 // whole 5s cache window, so identity is enough to skip the signature build.
 const availableModelsByConfig = new WeakMap<object, ModelEntry[]>();
 
-export function listAllAvailableModels(adminCfg?: AdminConfig): ModelEntry[] {
+export function listAllAvailableModels(adminCfg?: AdminConfigView): ModelEntry[] {
   if (!adminCfg) {
   if (!availableModelsCache || availableModelsCache.key !== "") {
   availableModelsCache = { key: "", models: buildAvailableModels(undefined) };

@@ -12,6 +12,7 @@ export default function KeyAccessControls({
   allowedModels,
   providers,
   combos,
+  unknownModels = [],
   onChange,
 }: {
   keyName: string;
@@ -19,6 +20,8 @@ export default function KeyAccessControls({
   allowedModels: string[];
   providers: ProviderItem[];
   combos: ComboConfig[];
+  /** Allowlist entries that match no known model (flagged, never dropped). */
+  unknownModels?: string[];
   onChange: (next: { restricted: boolean; allowedModels: string[] }) => void;
 }) {
   const { t } = useI18n();
@@ -38,6 +41,11 @@ export default function KeyAccessControls({
     if (allow.some((e) => e.toLowerCase() === val.toLowerCase())) return;
     setAllow([...allow, val]);
   };
+
+  // Entries that match no known model/combo are flagged, never dropped: the
+  // admin may be allow-listing a model that is not registered yet. The parent
+  // computes the list so every place that shows a key agrees on it.
+  const unknownSet = new Set((unknownModels || []).map((e) => e.toLowerCase()));
 
   const removeValue = (val: string) => {
     setAllow(allow.filter((e) => e.toLowerCase() !== val.toLowerCase()));
@@ -85,6 +93,11 @@ export default function KeyAccessControls({
         <p className="text-xs text-text-muted">{t("endpoint.unrestrictedHint")}</p>
       ) : (
         <div className="p-3 rounded-xl bg-surface-2/60 border border-border-subtle flex flex-wrap items-center gap-1.5">
+          {unknownModels && unknownModels.length > 0 && (
+            <span className="text-xs text-amber-600 dark:text-amber-400 w-full mb-1">
+              {unknownModels.length} {t("endpoint.unknownAllowedModel")}: {unknownModels.join(", ")}
+            </span>
+          )}
           {allow.length === 0 && (
             <span className="text-xs text-amber-600 dark:text-amber-400 w-full mb-1">
               {t("endpoint.noAllowedModels")}
@@ -92,12 +105,23 @@ export default function KeyAccessControls({
           )}
           {allow.map((entry) => {
           const { providerId, model, isWildcard, isCombo } = splitModelValue(entry, providers, combos);
-          const label = isWildcard ? `${providerId || model}/*` : model;
+          // Chips show the full canonical id (`provider/model`), the id the
+          // client must send, not the prefix-stripped model name.
+          const label = isWildcard
+            ? `${providerId || model}/*`
+            : providerId
+              ? `${providerId}/${model}`
+              : model;
+          const isUnknown = unknownSet.has(entry.toLowerCase());
           return (
             <span
               key={entry}
-              className="inline-flex min-w-0 items-center gap-1 rounded-full border border-border-subtle bg-surface px-2 py-0.5 text-xs text-text-main"
-              title={entry}
+              className={`inline-flex min-w-0 items-center gap-1 rounded-full border px-2 py-0.5 text-xs ${
+                isUnknown
+                  ? "border-amber-500/50 bg-amber-500/10 text-amber-700 dark:text-amber-300"
+                  : "border-border-subtle bg-surface text-text-main"
+              }`}
+              title={isUnknown ? `${entry} — ${t("endpoint.unknownAllowedModel")}` : entry}
             >
               <ProviderIcon
                 providerId={isCombo ? "combo" : providerId || model}
@@ -105,6 +129,9 @@ export default function KeyAccessControls({
                 className="shrink-0"
               />
               <span className="min-w-0 truncate font-mono">{label}</span>
+              {isUnknown && (
+                <span className="material-symbols-outlined text-[12px] shrink-0">help</span>
+              )}
               <button
                 type="button"
                 onClick={() => removeValue(entry)}

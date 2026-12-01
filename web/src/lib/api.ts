@@ -63,6 +63,10 @@ export interface ProviderCredentialItem {
   priority: number;
   enabled: boolean;
   createdAt?: string;
+  /** Why the credential was switched off (null when enabled). */
+  disabledReason?: string;
+  /** ISO timestamp of when it was switched off. */
+  disabledAt?: string;
   proxyPoolId?: string;
 }
 
@@ -142,6 +146,8 @@ export interface AdminConfigResponse {
 }
 
 export interface ApiKeyItem {
+  /** Allowlist entries that match no known model or combo (flagged by the API). */
+  unknownAllowedModels?: string[];
   id: string;
   name: string;
   key?: string;

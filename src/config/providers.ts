@@ -357,6 +357,15 @@ export function registerCustomProvider(id: string, cfg: Partial<ProviderConfig> 
   } as ProviderConfig;
 }
 
+/** Own-property lookup: a key like "constructor" must not hit Object.prototype. */
+function ownEntry<T>(table: Record<string, T>, id: string): T | undefined {
+  return Object.prototype.hasOwnProperty.call(table, id) ? table[id] : undefined;
+}
+
+export function isBuiltInProvider(id: string): boolean {
+  return ownEntry(PROVIDER_REGISTRY, id) !== undefined;
+}
+
 export function getProviderConfig(id: string): ProviderConfig | undefined {
-  return PROVIDER_REGISTRY[id] || CUSTOM_PROVIDER_REGISTRY[id];
+  return ownEntry(PROVIDER_REGISTRY, id) ?? ownEntry(CUSTOM_PROVIDER_REGISTRY, id);
 }

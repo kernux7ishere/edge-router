@@ -1,10 +1,12 @@
 import { enrichModelMetadata, getStaticCatalog, getProviderModelSet } from "@/config/modelRegistry";
+import { usableProviderIds } from "@/routing/credentialHealth";
+import { ownEntries } from "@/adapters/openai-compatible";
 import { executeProviderRequest } from "@/adapters/dispatch";
 import { markKeyModelUnavailable, markKeyRateLimited, selectCredentialForAttempt } from "./keyPool";
 import { resolveRequestProxy } from "./proxyResolver";
 import { classifyUpstreamFailure } from "./errorScope";
 import { getAdminConfigShared } from "@/admin/store";
-import { getProviderConfig, registerCustomProvider, PROVIDER_REGISTRY } from "@/config/providers";
+import { getProviderConfig, isBuiltInProvider, registerCustomProvider, PROVIDER_REGISTRY } from "@/config/providers";
 import { normalizeProviderId } from "@/config/providerAliases";
 import { applyRoutingStrategy, recordCandidateSuccess, type TargetCandidate } from "./strategies";
 import { injectToolCallingPrompt, postProcessEmulatedResponse, completionToSSE } from "@/adapters/toolEmulation";
@@ -15,7 +17,7 @@ import { recordUsage, checkBudget } from "./costTracker";
 import { isProviderAvailable, recordProviderFailure, recordProviderSuccess } from "./circuitBreaker";
 import type { ChatCompletionRequest } from "@/types/openai";
 import type { EnvBindings } from "@/types/provider";
-import type { AdminConfig } from "@/admin/store";
+import type { AdminConfig, AdminConfigView } from "@/admin/store";
 import {
   forbidden,
   isModelAllowed,
@@ -23,7 +25,7 @@ import {
   type AuthPrincipal,
 } from "@/admin/auth";
 
-function isCandidateAllowed(provider: string, modelName: string, adminCfg?: AdminConfig): boolean {
+function isCandidateAllowed(provider: string, modelName: string, adminCfg?: AdminConfigView): boolean {
   if (!adminCfg) return true;
   if (adminCfg.providerStates?.[provider]?.enabled === false) return false;
   if (adminCfg.modelStates?.[`${provider}/${modelName}`]?.enabled === false) return false;
@@ -46,7 +48,7 @@ interface CandidateEntry {
  */
 const candidateCache = new WeakMap<object, Map<string, CandidateEntry>>();
 
-function computeCandidates(model: string, adminCfg?: AdminConfig): CandidateEntry {
+function computeCandidates(model: string, adminCfg?: AdminConfigView): CandidateEntry {
   // 1. Smart combos
   if (adminCfg?.combos?.[model]?.enabled) {
     const combo = adminCfg.combos[model];
@@ -100,18 +102,20 @@ function computeCandidates(model: string, adminCfg?: AdminConfig): CandidateEntr
     const providerId = normalizeProviderId(rawPrefix);
 
     const isKnownProvider =
-      Boolean(PROVIDER_REGISTRY[providerId]) ||
+      isBuiltInProvider(providerId) ||
       Boolean(adminCfg?.customProviders?.[providerId]) ||
       Boolean(getProviderConfig(providerId));
 
     if (isKnownProvider) {
       const subModel = model.slice(slashIdx + 1);
 
-      const isCustomGenericProvider =
-        Boolean(adminCfg?.customProviders?.[providerId]) && !PROVIDER_REGISTRY[providerId];
-
       // Memoized built-in catalog Set + tiny custom arrays: avoids rebuilding a
       // fresh spread array and doing two O(n) `includes` scans per resolution.
+      //
+      // Custom providers are validated exactly like built-ins. Skipping the
+      // membership check for them let any sub-model through, so typos burned a
+      // cascade attempt (and a retry) per request and ended in 502 instead of
+      // 400 model_not_found.
       const registrySet = getProviderModelSet(providerId);
       const extraCustom = [
         ...(adminCfg?.customModels?.[providerId] || []),
@@ -119,8 +123,7 @@ function computeCandidates(model: string, adminCfg?: AdminConfig): CandidateEntr
       ];
       const hasModel = (id: string) => registrySet.has(id) || extraCustom.includes(id);
 
-      const subModelInCatalog =
-        isCustomGenericProvider || hasModel(subModel) || hasModel(model);
+      const subModelInCatalog = hasModel(subModel) || hasModel(model);
 
       if (subModelInCatalog) {
         const normalizedModel = providerId === rawPrefix ? model : `${providerId}/${subModel}`;
@@ -159,7 +162,8 @@ function computeCandidates(model: string, adminCfg?: AdminConfig): CandidateEntr
   const matches: Array<{ provider: string; model: string; cost: number }> = [];
 
   if (!namespaced && adminCfg?.customProviders) {
-    for (const [cpId, cp] of Object.entries(adminCfg.customProviders)) {
+    for (const [cpId, cp] of ownEntries(adminCfg.customProviders)) {
+      if (!cp || typeof cp !== "object") continue;
       if (!isCandidateAllowed(cpId, model, adminCfg)) continue;
       const allModels = [...(cp.models || []), ...(adminCfg.customModels?.[cpId] || [])];
       if (allModels.includes(model)) {
@@ -171,6 +175,7 @@ function computeCandidates(model: string, adminCfg?: AdminConfig): CandidateEntr
   // Reuse a Set of provider ids that serve built-in catalogs so the per-provider
   // lookup is O(1) instead of rebuilding arrays and scanning with `includes`.
   for (const pId of Object.keys(PROVIDER_REGISTRY)) {
+    if (!isBuiltInProvider(pId)) continue;
     if (!isCandidateAllowed(pId, model, adminCfg)) continue;
 
     const registrySet = getProviderModelSet(pId);
@@ -287,8 +292,8 @@ export async function dispatchWithCascade(
   const adminCfg = preloadedConfig ?? (await getAdminConfigShared(env));
 
   if (adminCfg.customProviders) {
-    for (const cp of Object.values(adminCfg.customProviders)) {
-      registerCustomProvider(cp.id, cp as any);
+    for (const [, cp] of ownEntries(adminCfg.customProviders)) {
+      if (cp && typeof cp === "object") registerCustomProvider(cp.id, cp as any);
     }
   }
 
@@ -342,6 +347,30 @@ export async function dispatchWithCascade(
     "priority";
   const ordered = applyRoutingStrategy(candidates, strategyName, request.model);
 
+  // Combo (and single) steps whose provider has no usable credential cannot
+  // serve anything: drop them up front so a dead first step does not burn an
+  // attempt (and its retries) before failing over. Ordering of the remaining
+  // steps is untouched. Providers not stored in providerStates but present in
+  // the config are checked too.
+  const providerIdsToPrune = Array.from(new Set(ordered.map((candidate) => candidate.provider)));
+  const pruned = await usableProviderIds(env, adminCfg, providerIdsToPrune);
+  const live = ordered.filter((candidate) => pruned.has(candidate.provider));
+  if (live.length === 0) {
+    // Nothing can serve the request: report it as a request error rather than
+    // a cascade of dead providers.
+    return Response.json(
+      {
+        error: {
+          message: `Model '${request.model}' has no provider with a usable credential. Enable a connection on one of its providers or add a key.`,
+          type: "invalid_request_error",
+          code: "no_usable_credential",
+          attempts: [] as Array<{ provider: string; model: string; status: number }>,
+        },
+      },
+      { status: 503 }
+    );
+  }
+
   const maxRetries = boundedInt(env.MAX_RETRIES, 3, 1, 10);
   const candidateTimeout = boundedInt(env.CASCADE_TIMEOUT_MS, 45000, 5000, 120000);
   const cbGlobalEnabled = adminCfg.gatewaySettings?.enableCircuitBreaker !== false;
@@ -350,8 +379,19 @@ export async function dispatchWithCascade(
   const hasTools = !!request.tools?.length;
   const wantedStream = request.stream ?? false;
   const attempts: Array<{ provider: string; model: string; status: number; message: string }> = [];
-
+  // Record the skipped steps once so clients still see what was tried.
   for (const candidate of ordered) {
+    if (!pruned.has(candidate.provider)) {
+      attempts.push({
+        provider: candidate.provider,
+        model: candidate.model,
+        status: 0,
+        message: "Skipped: no usable credential",
+      });
+    }
+  }
+
+  for (const candidate of live) {
     const cbEnabled = cbGlobalEnabled && !cbDisabledSet.has(candidate.provider);
     const available = cbEnabled ? await isProviderAvailable(env, candidate.provider) : true;
     if (!available) {
@@ -415,7 +455,7 @@ export async function dispatchWithCascade(
             // single-candidate, plain-OpenAI request; otherwise undefined and
             // the adapter re-serializes normally.
             const reuseRaw =
-              rawBody && ordered.length === 1 && attempt === 0 && !needsToolEmulation
+              rawBody && live.length === 1 && attempt === 0 && !needsToolEmulation
                 ? rawBody
                 : undefined;
             return executeProviderRequest({
@@ -491,6 +531,22 @@ export async function dispatchWithCascade(
             ctx.waitUntil(cacheResponse(request, response.clone(), env, rawBody));
           }
 
+          // Surface what was skipped so the client can explain a slow answer
+          // caused by dead combo steps.
+          const skipped = attempts.filter((a) => a.message === "Skipped: no usable credential");
+          if (skipped.length > 0) {
+            const headers = new Headers(response.headers);
+            headers.set(
+              "x-edgerouter-skipped-providers",
+              Array.from(new Set(skipped.map((a) => a.provider))).join(","),
+            );
+            return new Response(response.body, {
+              status: response.status,
+              statusText: response.statusText,
+              headers,
+            });
+          }
+
           return response;
         }
 
@@ -514,6 +570,9 @@ export async function dispatchWithCascade(
           const p = markKeyModelUnavailable(env, apiKey, candidate.model, failure.cooldownSec ?? 3600);
           if (ctx) ctx.waitUntil(p);
           else await p;
+          // A 404 means the model does not exist upstream: another key cannot
+          // make it appear, so do not retry this candidate.
+          if (response.status === 404) break;
           continue;
         }
         if (failure.scope === "transient") {

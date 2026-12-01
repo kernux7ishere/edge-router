@@ -26,13 +26,14 @@ import {
   type GatewaySettings,
   type ProxyStrategy,
   type AdminSearchConfig,
+  type AdminConfig,
 } from "./store";
 import { extractBearer, resolvePrincipal, unauthorized, maskSecret } from "./auth";
 import { getProviderCredentials, markKeyRateLimited, selectActiveCredential } from "@/routing/keyPool";
 import type { EnvBindings } from "@/types/provider";
 import { getUsageSummary } from "@/routing/costTracker";
 import { getCircuitStatus, resetCircuit } from "@/routing/circuitBreaker";
-import { getStaticCatalog } from "@/config/modelRegistry";
+import { getStaticCatalog, listAllAvailableModels } from "@/config/modelRegistry";
 import { normalizeProviderId } from "@/config/providerAliases";
 import { SEARCH_PROVIDERS, isSearchProviderId } from "@/config/searchProviders";
 import {
@@ -160,6 +161,8 @@ async function buildSearchProviderItems(
           priority: item.priority ?? idx + 1,
           enabled: item.enabled !== false,
           createdAt: item.createdAt,
+          ...(item.disabledReason ? { disabledReason: item.disabledReason } : {}),
+          ...(item.disabledAt ? { disabledAt: item.disabledAt } : {}),
           ...(item.proxyPoolId ? { proxyPoolId: item.proxyPoolId } : {}),
         })),
       };
@@ -174,6 +177,7 @@ adminRouter.get("/config", async (c) => {
   const cfg = await getAdminConfig(c.env);
 
   const builtInPromises = Object.entries(PROVIDER_REGISTRY).map(async ([id, staticCfg]) => {
+    if (!Object.prototype.hasOwnProperty.call(PROVIDER_REGISTRY, id)) return null;
     const state = cfg.providerStates[id]?.enabled ?? true;
     const removed = new Set(cfg.removedModels?.[id] || []);
     const customModels = (cfg.customModels[id] || []).filter((m) => !removed.has(m));
@@ -237,6 +241,8 @@ adminRouter.get("/config", async (c) => {
           priority: item.priority ?? idx + 1,
           enabled: item.enabled !== false,
           createdAt: item.createdAt,
+          ...(item.disabledReason ? { disabledReason: item.disabledReason } : {}),
+          ...(item.disabledAt ? { disabledAt: item.disabledAt } : {}),
           ...(item.proxyPoolId ? { proxyPoolId: item.proxyPoolId } : {}),
         };
       }),
@@ -244,6 +250,7 @@ adminRouter.get("/config", async (c) => {
   });
 
   const customPromises = Object.entries(cfg.customProviders).map(async ([id, cp]) => {
+    if (!Object.prototype.hasOwnProperty.call(cfg.customProviders, id)) return null;
     const storedCreds = await getStoredProviderCredentials(c.env, id);
     const effectiveCreds = await getProviderCredentials(c.env, id);
     const keys = storedCreds.map((item) => item.apiKey);
@@ -284,6 +291,8 @@ adminRouter.get("/config", async (c) => {
         priority: item.priority ?? idx + 1,
         enabled: item.enabled !== false,
         createdAt: item.createdAt,
+        ...(item.disabledReason ? { disabledReason: item.disabledReason } : {}),
+        ...(item.disabledAt ? { disabledAt: item.disabledAt } : {}),
         ...(item.proxyPoolId ? { proxyPoolId: item.proxyPoolId } : {}),
       })),
     };
@@ -296,7 +305,11 @@ adminRouter.get("/config", async (c) => {
   ]);
 
   return c.json({
-    providers: [...builtInProviders, ...customProvidersList, ...searchProvidersList],
+    providers: [
+      ...builtInProviders.filter(Boolean),
+      ...customProvidersList.filter(Boolean),
+      ...searchProvidersList,
+    ],
     hasKV: Boolean(c.env.OMNI_KEYS),
     hasAI: Boolean(c.env.AI),
     providerStates: cfg.providerStates,
@@ -850,6 +863,7 @@ adminRouter.patch("/providers/:id/keys", async (c) => {
     enabled?: boolean;
     apiKey?: string;
     proxyPoolId?: string;
+    disabledReason?: string;
     reorder?: Array<{ id?: string; index?: number; priority: number }>;
   };
 
@@ -867,6 +881,7 @@ adminRouter.patch("/providers/:id/keys", async (c) => {
         enabled: body.enabled,
         apiKey: body.apiKey,
         proxyPoolId: body.proxyPoolId,
+        disabledReason: body.disabledReason,
       }
     );
   }
@@ -887,6 +902,8 @@ adminRouter.patch("/providers/:id/keys", async (c) => {
       priority: item.priority ?? idx + 1,
       enabled: item.enabled !== false,
       createdAt: item.createdAt,
+      ...(item.disabledReason ? { disabledReason: item.disabledReason } : {}),
+      ...(item.disabledAt ? { disabledAt: item.disabledAt } : {}),
       ...(item.proxyPoolId ? { proxyPoolId: item.proxyPoolId } : {}),
     })),
   });
@@ -1517,6 +1534,51 @@ function isVirtualKeyRestricted(vk: { restricted?: boolean; allowedModels?: stri
   return list.length > 0 && !list.includes("*");
 }
 
+/**
+ * Allowlist entries that match no known model / combo id.
+ *
+ * Entries are never dropped: the admin may allow-list a model that is not
+ * registered yet. They are flagged in the API so a stale id (e.g. a model that
+ * was removed upstream) is visible instead of silently useless.
+ */
+function unknownAllowedModels(
+  vk: { allowedModels?: string[] },
+  cfg: AdminConfig
+): string[] {
+  const list = (vk.allowedModels || []).filter((m) => m && m !== "*");
+  if (list.length === 0) return [];
+  const known = new Set<string>();
+  for (const m of listAllAvailableModels(cfg)) {
+    known.add(m.modelId.toLowerCase());
+    // Custom entries are canonical `provider/model`; also accept the bare id
+    // and the combined form the client sends.
+    const prefix = `${m.providerId}/`;
+    if (m.modelId.startsWith(prefix)) {
+      const bare = m.modelId.slice(prefix.length);
+      known.add(bare.toLowerCase());
+      known.add(`${m.providerId}/${bare}`.toLowerCase());
+    } else {
+      known.add(`${m.providerId}/${m.modelId}`.toLowerCase());
+    }
+  }
+  // Combo ids are stored model ids too (they are callable as `model`).
+  for (const comboId of Object.keys(cfg.combos || {})) known.add(comboId.toLowerCase());
+
+  return list.filter((entry) => {
+    const raw = entry.trim().toLowerCase();
+    if (raw.endsWith("/*")) {
+      // Provider wildcard: valid when the provider exists (built-in or custom).
+      const providerId = normalizeProviderId(raw.slice(0, -2));
+      return !(
+        PROVIDER_REGISTRY[providerId] ||
+        cfg.customProviders?.[providerId] ||
+        getProviderConfig(providerId)
+      );
+    }
+    return !known.has(raw);
+  });
+}
+
 adminRouter.get("/virtual-keys", async (c) => {
   const cfg = await getAdminConfig(c.env);
   return c.json({
@@ -1530,6 +1592,7 @@ adminRouter.get("/virtual-keys", async (c) => {
       lastUsedAt: vk.lastUsedAt,
       restricted: isVirtualKeyRestricted(vk),
       allowedModels: vk.allowedModels || [],
+      unknownAllowedModels: unknownAllowedModels(vk, cfg),
       rpmLimit: vk.rpmLimit,
       dailyBudgetUsd: vk.dailyBudgetUsd,
       monthlyBudgetUsd: vk.monthlyBudgetUsd,
@@ -1537,7 +1600,6 @@ adminRouter.get("/virtual-keys", async (c) => {
     })),
   });
 });
-
 adminRouter.post("/virtual-keys", async (c) => {
   const body = (await c.req.json()) as {
     name?: string;

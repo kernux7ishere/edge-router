@@ -15,6 +15,7 @@ import Toggle from "@web/components/ui/Toggle";
 import SegmentedControl from "@web/components/ui/SegmentedControl";
 import ProviderIcon from "@web/components/ui/ProviderIcon";
 import AddCompatibleModal from "@web/components/providers/AddCompatibleModal";
+import { isProviderDead } from "@web/lib/credentialHealth";
 import {
   DEFAULT_PROVIDERS_LIST_STATE,
   readProvidersListState,
@@ -223,6 +224,9 @@ export default function ProvidersPage({
     const isKeyless = isProviderKeyless(p);
     const isConnected = isProviderConnected(p);
     const cat = getProviderCategory(p);
+    // Enabled, has connections, but every one of them is switched off: the
+    // provider cannot serve anything even though it looks configured.
+    const isDead = isProviderDead(p) && !isKeyless;
 
     return (
       <Card
@@ -230,7 +234,7 @@ export default function ProvidersPage({
         hover
         padding="sm"
         onClick={() => onSelectProvider(p.id)}
-        className={`flex flex-col justify-between gap-4 ${isConnected && !p.enabled ? "opacity-65" : ""}`}
+        className={`flex flex-col justify-between gap-4 ${isConnected && !p.enabled ? "opacity-65" : ""} ${isDead ? "ring-1 ring-amber-500/40" : ""}`}
       >
         <div className="flex items-start justify-between gap-3">
           <div className="flex items-center gap-3 min-w-0">
@@ -269,6 +273,12 @@ export default function ProvidersPage({
           ) : (
             <Badge variant="default" size="sm">
               {t("providers.noConnections")}
+            </Badge>
+          )}
+
+          {isDead && (
+            <Badge variant="warning" size="sm" dot>
+              {t("providers.noUsableCredentialShort")}
             </Badge>
           )}
 

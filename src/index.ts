@@ -15,7 +15,10 @@ import { applyContextCompression } from "./compression/pipeline";
 import { applyModalityBridge } from "./modality/bridge";
 import { dispatchWithCascade, isRequestModelAllowed } from "./routing/cascade";
 import { getProviderCredentials } from "./routing/keyPool";
+import { envHasUsableCredential, KEYLESS_PROVIDERS as KEYLESS_PROVIDER_IDS } from "./routing/credentialHealth";
+
 import { registerCustomProvider } from "./config/providers";
+import { ownEntries } from "./adapters/openai-compatible";
 import { augmentRequestWithWebSearch, dispatchSearch } from "./search/dispatcher";
 import { fetchWithJinaReader } from "./search/jina";
 import { getSearchProviderBaseUrl, getSearchProviderKey } from "./search/providers";
@@ -42,7 +45,12 @@ import {
   isModelAllowed,
   isPrincipalRestricted,
 } from "./admin/auth";
-import { getAdminConfig, getAdminConfigShared, getAntigravityOAuthCredentials } from "./admin/store";
+import {
+  getAdminConfig,
+  getAdminConfigShared,
+  getAntigravityOAuthCredentials,
+  getStoredProviderCredentials,
+} from "./admin/store";
 import { hasGatewayFields, rawBodyMayNeedLiteCompression } from "./routing/rawBody";
 import { prepareChatRequestBody } from "./routing/largeBody";
 import { tryLargeBodyFastPath } from "./routing/largeFastPath";
@@ -57,7 +65,7 @@ type Variables = {
 };
 const app = new Hono<{ Bindings: EnvBindings; Variables: Variables }>();
 
-const KEYLESS_PROVIDERS = new Set(["cloudflare-ai", "pollinations"]);
+const KEYLESS_PROVIDERS = KEYLESS_PROVIDER_IDS;
 
 function safeExecutionCtx(c: any): ExecutionContext | undefined {
   try {
@@ -180,52 +188,70 @@ app.get("/v1/models", async (c) => {
       description: cb.description,
     }));
 
-  const activeModels = listAllAvailableModels(adminCfg)
-    .filter((m) => !principal || isModelAllowed(principal, m.modelId, m.providerId));
-
   // Unrestricted clients should only see models they can actually call.
   // Providers without a stored or environment credential are not configured,
-  // so their catalog entries must not leak into the global model list.
-  let visibleModels = activeModels;
-  if (!principal || !isPrincipalRestricted(principal)) {
-    const providerIds = Array.from(new Set(activeModels.map((m) => m.providerId)));
-    const configured = new Set<string>();
-    await Promise.all(
-      providerIds.map(async (providerId) => {
-        if (KEYLESS_PROVIDERS.has(providerId)) {
-          configured.add(providerId);
-          return;
-        }
-        const credentials = await getProviderCredentials(c.env, providerId).catch(() => []);
-        if (credentials.length > 0) configured.add(providerId);
-      })
-    );
-    visibleModels = activeModels.filter((m) => configured.has(m.providerId));
-  }
+  // so their catalog entries must not leak into the global model list. A
+  // provider whose credentials are all disabled is just as unusable and is
+  // excluded too (it is restored as soon as one credential is re-enabled).
+  //
+  // The check runs before the per-key filter: a restricted key should still see
+  // the models it is allowed to use, and only the routability is global.
+  const providerIds = Array.from(new Set(listAllAvailableModels(adminCfg).map((m) => m.providerId)));
+  const usable = new Set<string>();
+  await Promise.all(
+    providerIds.map(async (providerId) => {
+      if (adminCfg.providerStates?.[providerId]?.enabled === false) return;
+      if (KEYLESS_PROVIDERS.has(providerId)) {
+        usable.add(providerId);
+        return;
+      }
+      const [credentials, stored] = await Promise.all([
+        getProviderCredentials(c.env, providerId).catch(() => []),
+        getStoredProviderCredentials(c.env, providerId).catch(() => []),
+      ]);
+      // getProviderCredentials also includes environment keys, so an env key
+      // counts as usable even when every stored credential is disabled.
+      if (credentials.length > 0) usable.add(providerId);
+      else if (envHasUsableCredential(providerId, stored, false)) usable.add(providerId);
+    })
+  );
+  const visibleModels = listAllAvailableModels(adminCfg)
+    .filter((m) => !principal || isModelAllowed(principal, m.modelId, m.providerId))
+    .filter((m) => usable.has(m.providerId));
+
+  // Built-in entries carry the bare model id; custom providers carry the
+  // canonical `provider/model` id, so their prefix is never dropped.
+  const isCanonical = (providerId: string, modelId: string): boolean =>
+    modelId.startsWith(`${providerId}/`);
+  const modelIdWithoutProvider = (providerId: string, modelId: string): string =>
+    isCanonical(providerId, modelId) ? modelId.slice(providerId.length + 1) : modelId;
 
   // A bare model id served by several providers is ambiguous: a client cannot
   // know which provider it will reach. Expose those as `provider/model` so the
   // id round-trips unambiguously (resolveCandidates honours the prefix).
   const idCounts = new Map<string, number>();
   for (const m of visibleModels) {
-  idCounts.set(m.modelId, (idCounts.get(m.modelId) || 0) + 1);
+    const key = modelIdWithoutProvider(m.providerId, m.modelId).toLowerCase();
+    idCounts.set(key, (idCounts.get(key) || 0) + 1);
   }
 
   const modelData = visibleModels.map((m) => {
-  const ambiguous = (idCounts.get(m.modelId) || 0) > 1;
-  const publicId = ambiguous ? `${m.providerId}/${m.modelId}` : m.modelId;
-  return {
-  id: publicId,
-  object: "model",
-  created: 1710000000,
-  owned_by: m.owned_by || m.providerId,
-  permission: [],
-  root: publicId,
-  parent: null,
-  pricing: m.pricing,
-  context_length: m.context_length,
-  capabilities: m.capabilities,
-  };
+    const bare = modelIdWithoutProvider(m.providerId, m.modelId);
+    const ambiguous = (idCounts.get(bare.toLowerCase()) || 0) > 1;
+    const publicId =
+      isCanonical(m.providerId, m.modelId) || ambiguous ? `${m.providerId}/${bare}` : bare;
+    return {
+      id: publicId,
+      object: "model",
+      created: 1710000000,
+      owned_by: m.owned_by || m.providerId,
+      permission: [],
+      root: publicId,
+      parent: null,
+      pricing: m.pricing,
+      context_length: m.context_length,
+      capabilities: m.capabilities,
+    };
   });
 
   return c.json({ object: "list", data: [...comboModels, ...modelData] });
@@ -237,8 +263,8 @@ app.post("/v1/chat/completions", async (c) => {
     const principal = c.get("principal") as import("./admin/auth").AuthPrincipal | null | undefined;
     const adminCfg = c.get("adminConfig") ?? (await getAdminConfigShared(c.env));
     if (adminCfg.customProviders) {
-      for (const cp of Object.values(adminCfg.customProviders)) {
-        registerCustomProvider(cp.id, cp as any);
+      for (const [, cp] of ownEntries(adminCfg.customProviders)) {
+        if (cp && typeof cp === "object") registerCustomProvider(cp.id, cp as any);
       }
     }
 
@@ -327,8 +353,8 @@ app.post("/v1/messages", async (c) => {
     const principal = c.get("principal") as import("./admin/auth").AuthPrincipal | null | undefined;
     const adminCfg = c.get("adminConfig") ?? (await getAdminConfigShared(c.env));
     if (adminCfg.customProviders) {
-      for (const cp of Object.values(adminCfg.customProviders)) {
-        registerCustomProvider(cp.id, cp as any);
+      for (const [, cp] of ownEntries(adminCfg.customProviders)) {
+        if (cp && typeof cp === "object") registerCustomProvider(cp.id, cp as any);
       }
     }
     if (principal && body.model && !isRequestModelAllowed(body.model, adminCfg, principal)) {
@@ -373,8 +399,8 @@ app.post("/v1/responses", async (c) => {
   const model = body.model as string;
   const adminCfg = c.get("adminConfig") ?? (await getAdminConfigShared(c.env));
   if (adminCfg.customProviders) {
-    for (const cp of Object.values(adminCfg.customProviders)) {
-      registerCustomProvider(cp.id, cp as any);
+    for (const [, cp] of ownEntries(adminCfg.customProviders)) {
+      if (cp && typeof cp === "object") registerCustomProvider(cp.id, cp as any);
     }
   }
   if (principal && model && !isRequestModelAllowed(model, adminCfg, principal)) {

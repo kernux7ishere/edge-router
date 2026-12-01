@@ -9,6 +9,7 @@ import {
 import { useI18n } from "@web/i18n";
 import { useToast } from "@web/lib/toast";
 import { splitModelValue } from "@web/lib/modelValue";
+import { buildKnownModelIndex, unknownModelValues } from "@web/lib/modelValidation";
 import Card from "@web/components/ui/Card";
 import Button from "@web/components/ui/Button";
 import Input from "@web/components/ui/Input";
@@ -254,6 +255,13 @@ export default function EndpointPage() {
     setModalOpen(true);
   };
 
+  const knownModelIndex = buildKnownModelIndex(providers, combos);
+  // Entries the server flagged when listing the keys (stale ids from removed
+  // models). Shown as "unknown" markers, never dropped.
+  const serverUnknownByKey = new Map(
+    keys.map((k) => [k.id, new Set((k.unknownAllowedModels || []).map((m) => m.toLowerCase()))])
+  );
+
   const handleSaveKey = async () => {
     const rpmLimit = formRpm.trim() ? Number(formRpm) : undefined;
     const dailyBudgetUsd = formDailyBudget.trim() ? Number(formDailyBudget) : undefined;
@@ -261,6 +269,16 @@ export default function EndpointPage() {
     const allowedModels = formRestricted
       ? formAllowedModels.filter((m) => m && m !== "*")
       : ["*"];
+
+    // Warn (never silently drop) about allowlist entries that match no known
+    // model or combo: they would never authorize anything.
+    const unknownAllowed = formRestricted ? unknownModelValues(allowedModels, knownModelIndex) : [];
+    if (unknownAllowed.length > 0) {
+      notify(
+        "warning",
+        `${unknownAllowed.length} ${t("endpoint.unknownAllowedModel")}: ${unknownAllowed.join(", ")}`
+      );
+    }
 
     setSaving(true);
     try {
@@ -616,21 +634,42 @@ export default function EndpointPage() {
                               providers,
                               combos
                             );
-                            const label = isWildcard ? `${providerId || modelName}/*` : modelName;
+                            // Full canonical id, the one clients must send.
+                            const label = isWildcard
+                              ? `${providerId || modelName}/*`
+                              : providerId
+                                ? `${providerId}/${modelName}`
+                                : modelName;
+                            const isUnknown =
+                              Boolean(serverUnknownByKey.get(vk.id)?.has(model.toLowerCase())) ||
+                              unknownModelValues([model], knownModelIndex).length > 0;
                             return (
                               <span
                                 key={model}
-                                className="inline-flex min-w-0 items-center gap-1 rounded-md border border-border-subtle bg-surface-2 px-1.5 py-1 text-[11px]"
-                                title={model}
+                                className={`inline-flex min-w-0 items-center gap-1 rounded-md border px-1.5 py-1 text-[11px] ${
+                                  isUnknown
+                                    ? "border-amber-500/50 bg-amber-500/10"
+                                    : "border-border-subtle bg-surface-2"
+                                }`}
+                                title={isUnknown ? `${model} — ${t("endpoint.unknownAllowedModel")}` : model}
                               >
                                 <ProviderIcon
                                   providerId={isCombo ? "combo" : providerId || modelName}
                                   size={13}
                                   className="shrink-0"
                                 />
-                                <span className="min-w-0 truncate font-mono font-medium text-text-main">
+                                <span
+                                  className={`min-w-0 truncate font-mono font-medium ${
+                                    isUnknown ? "text-amber-700 dark:text-amber-300" : "text-text-main"
+                                  }`}
+                                >
                                   {label}
                                 </span>
+                                {isUnknown && (
+                                  <span className="material-symbols-outlined text-[11px] text-amber-500 shrink-0">
+                                    help
+                                  </span>
+                                )}
                               </span>
                             );
                           })}
@@ -711,6 +750,11 @@ export default function EndpointPage() {
             keyName={formName || editingKey?.name || "API Key"}
             restricted={formRestricted}
             allowedModels={formAllowedModels}
+            unknownModels={
+              formRestricted
+                ? unknownModelValues(formAllowedModels, knownModelIndex)
+                : []
+            }
             providers={providers}
             combos={combos}
             onChange={(next) => {

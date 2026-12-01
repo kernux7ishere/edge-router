@@ -9,6 +9,7 @@ import {
 import { useI18n } from "@web/i18n";
 import { useToast } from "@web/lib/toast";
 import { isProviderConfigured } from "@web/lib/availableModels";
+import { deadProviderIds } from "@web/lib/credentialHealth";
 import Card from "@web/components/ui/Card";
 import Button from "@web/components/ui/Button";
 import Input from "@web/components/ui/Input";
@@ -32,6 +33,7 @@ export default function CombosPage() {
 
   const [combos, setCombos] = useState<ComboConfig[]>([]);
   const [providers, setProviders] = useState<AdminConfigResponse["providers"]>([]);
+  const [allProviders, setAllProviders] = useState<AdminConfigResponse["providers"]>([]);
   const [loading, setLoading] = useState(true);
 
   // Create / Edit modal
@@ -63,6 +65,7 @@ export default function CombosPage() {
       setCombos(combosRes.combos || []);
       const connectedProviders = (cfgRes.providers || []).filter(isProviderConfigured);
       setProviders(connectedProviders);
+      setAllProviders(cfgRes.providers || []);
       if (!addProvider && connectedProviders.length) {
         setAddProvider(connectedProviders[0].id);
         setAddModel(connectedProviders[0].models?.[0] || "");
@@ -77,6 +80,22 @@ export default function CombosPage() {
   useEffect(() => {
     loadData();
   }, []);
+
+  /** Providers that cannot serve anything (no enabled credential). */
+  const deadProviders = useMemo(() => deadProviderIds(allProviders), [allProviders]);
+
+  /** Steps that will fail: dead provider, or a model missing from its list. */
+  const targetIssues = useMemo(() => {
+    const byId = new Map(allProviders.map((p) => [p.id, p]));
+    return (targets: ComboTarget[]) =>
+      targets.map((target) => {
+        const provider = byId.get(target.provider);
+        const dead = !provider || deadProviders.has(target.provider);
+        const models = [...(provider?.models || []), ...(provider?.allModels || [])];
+        const unknownModel = Boolean(provider) && models.length > 0 && !models.includes(target.model);
+        return { dead, unknownModel };
+      });
+  }, [allProviders, deadProviders]);
 
   const selectedProviderModels = useMemo(() => {
     const p = providers.find((item) => item.id === addProvider);
@@ -132,6 +151,22 @@ export default function CombosPage() {
 
   const handleSaveCombo = async () => {
     if (!formName.trim()) return;
+    // Warn (do not block) about steps that cannot work, so a dead provider or a
+    // typo in a model id is visible before the combo ships.
+    const issues = formTargets
+      .map((target, idx) => ({ target, issue: targetIssues(formTargets)[idx] }))
+      .filter(({ issue }) => issue?.dead || issue?.unknownModel);
+    if (issues.length > 0) {
+      const summary = issues
+        .map(
+          ({ target, issue }) =>
+            `#${target.priority ?? 0} ${target.provider}/${target.model} — ${
+              issue?.dead ? t("combos.deadStep") : t("combos.unknownModelStep")
+            }`
+        )
+        .join("\n");
+      notify("warning", `${t("combos.saveWarningTitle")}:\n${summary}`);
+    }
     setSaving(true);
     try {
       await apiFetch("/api/admin/combos", {
@@ -253,6 +288,12 @@ export default function CombosPage() {
                       const tr = results?.find(
                         (r) => r.provider === target.provider && r.model === target.model
                       );
+                      const issue = targetIssues(combo.targets)[idx];
+                      const issueText = issue?.dead
+                        ? t("combos.deadStep")
+                        : issue?.unknownModel
+                          ? t("combos.unknownModelStep")
+                          : "";
                       return (
                         <div
                           key={`${target.provider}-${target.model}-${idx}`}
@@ -266,6 +307,14 @@ export default function CombosPage() {
                             <span className="text-xs font-mono text-text-main truncate">
                               {target.provider}/{target.model}
                             </span>
+                            {issueText && (
+                              <span
+                                title={issueText}
+                                className="material-symbols-outlined text-[14px] text-amber-500 shrink-0"
+                              >
+                                warning
+                              </span>
+                            )}
                           </div>
                           {tr && (
                             <Badge variant={tr.success ? "success" : "error"} size="sm">
@@ -277,6 +326,27 @@ export default function CombosPage() {
                     })
                   )}
                 </div>
+
+                {combo.enabled !== false &&
+                  (() => {
+                    const issues = targetIssues(combo.targets);
+                    const deadCount = issues.filter((i) => i.dead).length;
+                    const unknownCount = issues.filter((i) => i.unknownModel).length;
+                    if (deadCount === 0 && unknownCount === 0) return null;
+                    return (
+                      <div className="flex items-start gap-1.5 rounded-lg border border-amber-500/40 bg-amber-500/10 px-2.5 py-1.5 text-[11px] text-amber-600 dark:text-amber-400">
+                        <span className="material-symbols-outlined text-[14px] shrink-0">warning</span>
+                        <span>
+                          {[
+                            deadCount > 0 ? `${deadCount} × ${t("combos.deadStep")}` : "",
+                            unknownCount > 0 ? `${unknownCount} × ${t("combos.unknownModelStep")}` : "",
+                          ]
+                            .filter(Boolean)
+                            .join(" · ")}
+                        </span>
+                      </div>
+                    );
+                  })()}
 
                 <div className="flex items-center justify-between pt-2 border-t border-border-subtle">
                   <Button
@@ -357,10 +427,17 @@ export default function CombosPage() {
 
             {formTargets.length > 0 && (
               <div className="flex flex-col gap-1.5 max-h-52 overflow-y-auto custom-scrollbar">
-                {formTargets.map((target, idx) => (
+                {formTargets.map((target, idx) => {
+                  const issue = targetIssues(formTargets)[idx];
+                  const issueText = issue?.dead
+                    ? t("combos.deadStep")
+                    : issue?.unknownModel
+                      ? t("combos.unknownModelStep")
+                      : "";
+                  return (
                   <div
                     key={`${target.provider}-${target.model}-${idx}`}
-                    className="flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg bg-surface-2"
+                    className={`flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg bg-surface-2 ${issueText ? "ring-1 ring-amber-500/40" : ""}`}
                   >
                     <div className="flex items-center gap-2 min-w-0">
                       <span className="text-xs font-mono text-text-muted w-4">{idx + 1}</span>
@@ -368,6 +445,11 @@ export default function CombosPage() {
                       <span className="text-xs font-mono text-text-main truncate">
                         {target.provider}/{target.model}
                       </span>
+                      {issueText && (
+                        <span className="text-[10px] text-amber-600 dark:text-amber-400 truncate" title={issueText}>
+                          {issueText}
+                        </span>
+                      )}
                     </div>
                     <div className="flex items-center gap-1 shrink-0">
                       <button
@@ -395,7 +477,8 @@ export default function CombosPage() {
                       </button>
                     </div>
                   </div>
-                ))}
+                  );
+                })}
               </div>
             )}
 

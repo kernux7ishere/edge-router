@@ -596,6 +596,20 @@ export default function ProviderDetailPage({
   const nextPriority =
     sortedCredentials.reduce((max, c) => Math.max(max, c.priority ?? 1), 0) + 1;
 
+  // Enabled and "connected", but every connection is switched off: the provider
+  // cannot serve anything. Shown as a banner so the dead state is obvious
+  // without having to scroll through the connection list.
+  const usableConnections = sortedCredentials.filter((c) => c.enabled !== false).length;
+  const envUsable = Boolean(provider.hasEnvKey);
+  const noUsableCredential =
+    !isSearchProvider &&
+    provider.enabled &&
+    !isKeyless &&
+    !envUsable &&
+    (sortedCredentials.length > 0
+      ? usableConnections === 0
+      : !provider.isBuiltIn && (provider.allModels?.length ?? 0) > 0);
+
   return (
     <div className="flex flex-col gap-6">
       {/* Header */}
@@ -678,6 +692,19 @@ export default function ProviderDetailPage({
           )}
         </div>
       </div>
+
+      {noUsableCredential && (
+        <div
+          role="alert"
+          className="flex items-start gap-2.5 rounded-xl border border-amber-500/40 bg-amber-500/10 px-3.5 py-3 text-amber-700 dark:text-amber-300"
+        >
+          <span className="material-symbols-outlined text-[20px] shrink-0">warning</span>
+          <div className="min-w-0">
+            <p className="text-sm font-semibold">{t("providers.noUsableCredentialBanner")}</p>
+            <p className="text-xs mt-0.5 opacity-90">{t("providers.noUsableCredentialHint")}</p>
+          </div>
+        </div>
+      )}
 
       {/* Connections Card */}
       <Card
@@ -923,6 +950,18 @@ export default function ProviderDetailPage({
                             #{cred.priority}
                           </span>
                         </div>
+                        {!cred.enabled && (
+                          <p className="text-xs text-amber-600 dark:text-amber-400 mt-0.5">
+                            {cred.disabledReason
+                              ? t("providers.credentialDisableReason", {
+                                  when: cred.disabledAt
+                                    ? new Date(cred.disabledAt).toLocaleString()
+                                    : "—",
+                                  reason: cred.disabledReason,
+                                })
+                              : t("providers.credentialDisabledHint")}
+                          </p>
+                        )}
                         <code className="text-xs font-mono text-text-muted">
                           {cred.email ? `${cred.email} · ` : ""}
                           {cred.maskedKey}

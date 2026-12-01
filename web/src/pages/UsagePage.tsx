@@ -127,7 +127,10 @@ export default function UsagePage() {
     { requests: 0, prompt: 0, completion: 0, cost: 0 }
   );
 
-  const healthyCount = circuits.filter((c) => c.state === "closed").length;
+  // Only claim a healthy circuit count when breakers are actually running;
+  // with the master switch off every breaker reads "disabled".
+  const activeCircuits = circuits.filter((c) => c.enabled !== false);
+  const healthyCount = activeCircuits.filter((c) => c.state === "closed").length;
 
   return (
     <div className="flex flex-col gap-6">
@@ -165,10 +168,16 @@ export default function UsagePage() {
           <span className="text-xl font-bold text-amber-600 dark:text-amber-400">{fmtCost(totals.cost)}</span>
         </Card>
         <Card className="flex flex-col items-center text-center gap-1 px-4 py-4">
-          <span className="text-text-muted text-xs uppercase font-semibold">{t("usage.healthyCircuits")}</span>
-          <span className="text-xl font-bold text-text-main">
-            {healthyCount} / {circuits.length}
+          <span className="text-text-muted text-xs uppercase font-semibold">
+            {circuitsGlobalEnabled ? t("usage.healthyCircuits") : t("usage.circuitsTitle")}
           </span>
+          {circuitsGlobalEnabled ? (
+            <span className="text-xl font-bold text-text-main">
+              {healthyCount} / {activeCircuits.length}
+            </span>
+          ) : (
+            <span className="text-xl font-bold text-text-muted">{t("common.disabled")}</span>
+          )}
         </Card>
       </div>
 

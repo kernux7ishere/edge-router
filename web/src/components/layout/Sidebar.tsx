@@ -1,7 +1,8 @@
 import { cn } from "@web/components/ui/cn";
 import { useI18n, type TranslationKey } from "@web/i18n";
 
-export type PageId = "endpoint" | "providers" | "proxy-pools" | "combos" | "usage" | "quota" | "cli-tools" | "settings";
+export type { PageId } from "@web/lib/appRoutes";
+import type { PageId } from "@web/lib/appRoutes";
 
 interface NavItem {
   id: PageId;

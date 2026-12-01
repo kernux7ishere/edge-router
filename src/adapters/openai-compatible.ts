@@ -14,6 +14,12 @@ import { aggregateOpenAISseToJson } from "./sseAggregate";
 import type { ChatCompletionRequest } from "@/types/openai";
 import type { EnvBindings } from "@/types/provider";
 
+/** `Object.entries`-like iteration that skips inherited members (e.g. `toString`). */
+export function ownEntries<T>(table: Record<string, T> | undefined): Array<[string, T]> {
+  if (!table) return [];
+  return Object.entries(table).filter(([key]) => Object.prototype.hasOwnProperty.call(table, key));
+}
+
 export function parseCredentialPayload(raw: string): {
   token: string;
   apiKey?: string;

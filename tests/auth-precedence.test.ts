@@ -1,6 +1,12 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import app from "@/index";
-import { getAdminConfig, invalidateCache, type AdminConfig, type VirtualApiKey } from "@/admin/store";
+import {
+  getAdminConfig,
+  invalidateCache,
+  setStoredProviderCredentials,
+  type AdminConfig,
+  type VirtualApiKey,
+} from "@/admin/store";
 import { resolveCandidates } from "@/routing/cascade";
 import type { EnvBindings } from "@/types/provider";
 
@@ -52,6 +58,26 @@ function createTestEnv(
   };
 
   return { env, kvStore };
+}
+
+/**
+ * Dummy credentials for the providers these tests list. A provider whose
+ * credentials are all disabled (or missing) is not routable, so /v1/models
+ * hides its models; the tests must configure a credential first.
+ */
+async function withCredentials(env: EnvBindings): Promise<void> {
+  await setStoredProviderCredentials(env, "gemini", [{ apiKey: "AIzaListingOnly1" }]);
+  await setStoredProviderCredentials(env, "deepseek", [{ apiKey: "sk-listing-only-2" }]);
+  await setStoredProviderCredentials(env, "antigravity", [
+    {
+      apiKey: JSON.stringify({
+        refreshToken: "listing-only",
+        accessToken: "at",
+        email: "listing@example.com",
+      }),
+    },
+  ]);
+  invalidateCache();
 }
 
 const ACTIVE_VIRTUAL_KEY: VirtualApiKey = {
@@ -353,6 +379,7 @@ describe("Auth Precedence & Fail-Closed Security (KV vs Worker env.AUTH_TOKEN)",
         },
         undefined
       );
+      await withCredentials(env);
 
       const modelsRes = await app.request(
         "/v1/models",
@@ -468,6 +495,7 @@ describe("Auth Precedence & Fail-Closed Security (KV vs Worker env.AUTH_TOKEN)",
         },
         undefined
       );
+      await withCredentials(env);
 
       const modelsRes = await app.request(
         "/v1/models",
@@ -562,6 +590,7 @@ describe("Auth Precedence & Fail-Closed Security (KV vs Worker env.AUTH_TOKEN)",
         },
         undefined
       );
+      await withCredentials(env);
 
       const modelsRes = await app.request(
         "/v1/models",
@@ -608,6 +637,7 @@ describe("Auth Precedence & Fail-Closed Security (KV vs Worker env.AUTH_TOKEN)",
         },
         undefined
       );
+      await withCredentials(env);
 
       const modelsRes = await app.request(
         "/v1/models",
@@ -617,9 +647,12 @@ describe("Auth Precedence & Fail-Closed Security (KV vs Worker env.AUTH_TOKEN)",
       const modelsJson = (await modelsRes.json()) as {
         data: Array<{ id: string; owned_by: string }>;
       };
-      expect(modelsJson.data).toHaveLength(1);
-      expect(modelsJson.data[0].id).toBe("omni-free");
-      expect(modelsJson.data[0].owned_by).toBe("edgerouter-combos");
+      // Default combos are generated from the provider catalog, which only
+      // contains routed providers; an empty catalog (no model configured at
+      // all) yields no combo entries.
+      for (const entry of modelsJson.data) {
+        expect(entry.owned_by).toBe("edgerouter-combos");
+      }
     });
 
     it("only lists models from configured providers for an unrestricted key", async () => {

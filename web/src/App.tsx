@@ -12,6 +12,7 @@ import { ToastProvider } from "@web/lib/toast";
 import DashboardLayout from "@web/components/layout/DashboardLayout";
 import AuthGate from "@web/components/layout/AuthGate";
 import type { PageId } from "@web/components/layout/Sidebar";
+import { pathForPage, pathForProvider, routeFromPath } from "@web/lib/appRoutes";
 import EndpointPage from "@web/pages/EndpointPage";
 import ProvidersPage from "@web/pages/ProvidersPage";
 import ProviderDetailPage from "@web/pages/ProviderDetailPage";
@@ -21,25 +22,6 @@ import QuotaPage from "@web/pages/QuotaPage";
 import CliToolsPage from "@web/pages/CliToolsPage";
 import SettingsPage from "@web/pages/SettingsPage";
 import ProxyPoolsPage from "@web/pages/ProxyPoolsPage";
-
-const VALID_PAGES: PageId[] = ["endpoint", "providers", "proxy-pools", "combos", "usage", "quota", "cli-tools", "settings"];
-
-function routeFromPath(pathname: string): { page: PageId; providerId: string | null } {
-  const clean = pathname.replace(/^\/+|\/+$/g, "");
-  if (!clean || clean.toLowerCase() === "dashboard") {
-    return { page: "endpoint", providerId: null };
-  }
-  const stripped = clean.replace(/^dashboard\//i, "");
-  const providerMatch = stripped.match(/^providers\/([^/]+)$/i);
-  if (providerMatch) {
-    return { page: "providers", providerId: decodeURIComponent(providerMatch[1]) };
-  }
-  const lower = stripped.toLowerCase();
-  if ((VALID_PAGES as string[]).includes(lower)) {
-    return { page: lower as PageId, providerId: null };
-  }
-  return { page: "endpoint", providerId: null };
-}
 
 function AppShell() {
   const initialRoute =
@@ -106,7 +88,7 @@ function AppShell() {
   const navigate = (page: PageId) => {
     setActivePage(page);
     setSelectedProviderId(null);
-    const targetPath = page === "endpoint" ? "/" : `/${page}`;
+    const targetPath = pathForPage(page);
     if (window.location.pathname !== targetPath) {
       window.history.pushState({}, "", targetPath);
     }
@@ -115,7 +97,7 @@ function AppShell() {
   const navigateToProvider = (providerId: string) => {
     setActivePage("providers");
     setSelectedProviderId(providerId);
-    const targetPath = `/providers/${encodeURIComponent(providerId)}`;
+    const targetPath = pathForProvider(providerId);
     if (window.location.pathname !== targetPath) {
       window.history.pushState({ fromProvidersList: true }, "", targetPath);
     }

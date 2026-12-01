@@ -11,6 +11,10 @@ export interface ProviderCredential {
   priority?: number;
   enabled?: boolean;
   createdAt?: string;
+  /** Why the credential is disabled (set whenever it is switched off). */
+  disabledReason?: string;
+  /** ISO timestamp of when it was disabled. */
+  disabledAt?: string;
   /**
    * Per-connection proxy pool override.
    *   - undefined → inherit the provider assignment
@@ -165,12 +169,33 @@ export interface ProviderSettings {
   stickySessionMinutes?: number;
 }
 
+/**
+ * Structural view of the stored config. The admin mutators need the full type;
+ * the request hot path (registered provider clone, candidate resolution) only
+ * reads a subset, so narrowing here is safe and keeps those caches honest.
+ */
+export type AdminConfigView = Pick<
+  AdminConfig,
+  | "providerStates"
+  | "modelStates"
+  | "customModels"
+  | "removedModels"
+  | "customProviders"
+  | "combos"
+>;
+
 export interface AdminConfig {
   version: number;
   /** Monotonic counter incremented on every save — used for optimistic-concurrency retry. */
   _seq: number;
   /** IDs of built-in default combos deliberately deleted by the admin — prevents resurrection on merge. */
   _deletedDefaultCombos: string[];
+  /**
+   * Set when the admin's default combos were generated with keyless-only steps.
+   * Those values are stored as real combos, so they are refreshed once on the
+   * next config read to the keyless-aware definition (see mergeCombos).
+   */
+  _keylessCombosMigrated?: boolean;
   providerStates: Record<string, { enabled: boolean }>;
   /** Per-provider runtime settings (e.g. key rotation strategy). */
   providerSettings?: Record<string, ProviderSettings>;
@@ -201,6 +226,10 @@ export interface AdminConfig {
 // Built-in default combos
 // ---------------------------------------------------------------------------
 
+/**
+ * Default combos offered in "unrestricted" mode (all steps routable). Editable
+ * combos stored in the config are never rewritten; these are only defaults.
+ */
 const STATIC_COMBO_DEFINITIONS: Record<string, ComboConfig> = {
   "omni-code": {
     id: "omni-code",
@@ -227,6 +256,46 @@ const STATIC_COMBO_DEFINITIONS: Record<string, ComboConfig> = {
     enabled: true,
   },
 };
+
+/**
+ * Same combos restricted to steps that need no API key (Workers AI binding,
+ * OpenRouter/Pollinations free tiers, etc.). Used for the generic model
+ * catalog, which is built without the admin config and cannot know which
+ * providers actually have credentials; such steps must not be dead ends.
+ */
+const KEYLESS_COMBO_DEFINITIONS: Record<string, ComboConfig> = {
+  "omni-code": {
+    id: "omni-code",
+    name: "Omni Code Specialist",
+    description: "Smart routing for coding and software engineering tasks",
+    strategy: "priority",
+    targets: [
+      { provider: "cloudflare-ai", model: "@cf/qwen/qwen2.5-coder-32b-instruct", priority: 1 },
+      { provider: "openrouter", model: "deepseek/deepseek-r1:free", priority: 2 },
+      { provider: "pollinations", model: "openai/gpt-oss-20b", priority: 3 },
+    ],
+    enabled: true,
+  },
+  "omni-fast": {
+    id: "omni-fast",
+    name: "Omni Ultra Fast",
+    description: "Minimum latency routing with fast lightweight models",
+    strategy: "priority",
+    targets: [
+      { provider: "cloudflare-ai", model: "@cf/meta/llama-3.1-8b-instruct", priority: 1 },
+      { provider: "pollinations", model: "openai", priority: 2 },
+      { provider: "openrouter", model: "meta-llama/llama-3.3-70b-instruct:free", priority: 3 },
+    ],
+    enabled: true,
+  },
+};
+
+/** Providers that need no API key; their steps always have a usable credential. */
+export const KEYLESS_COMBO_PROVIDERS = new Set([
+  "cloudflare-ai",
+  "pollinations",
+  "openrouter",
+]);
 
 const PROVIDER_PRIORITY_FREE = [
   "antigravity",
@@ -292,6 +361,13 @@ export function buildDefaultCombos(adminCfg?: Partial<AdminConfig>): Record<stri
   }
 
   const allModels = listAllAvailableModels(adminCfg as AdminConfig | undefined);
+  // Custom providers are listed with their canonical `provider/model` id, and
+  // combo targets are stored as the bare model ("provider" is a separate
+  // field), so strip the provider prefix back off here.
+  const bareModel = (providerId: string, modelId: string): string => {
+    const prefix = `${providerId}/`;
+    return modelId.startsWith(prefix) ? modelId.slice(prefix.length) : modelId;
+  };
 
   const sortedFree = allModels
     .filter((m) => m.pricing?.free_tier === true)
@@ -314,7 +390,11 @@ export function buildDefaultCombos(adminCfg?: Partial<AdminConfig>): Record<stri
 
   const freeTargets: ComboTarget[] =
     freeModels.length > 0
-      ? freeModels.map((m, i) => ({ provider: m.providerId, model: m.modelId, priority: i + 1 }))
+      ? freeModels.map((m, i) => ({
+          provider: m.providerId,
+          model: bareModel(m.providerId, m.modelId),
+          priority: i + 1,
+        }))
       : [
           { provider: "gemini", model: "gemini-3.8-flash", priority: 1 },
           { provider: "cloudflare-ai", model: "@cf/meta/llama-3.3-70b-instruct-fp8-fast", priority: 2 },
@@ -346,7 +426,11 @@ export function buildDefaultCombos(adminCfg?: Partial<AdminConfig>): Record<stri
 
   const toolsTargets: ComboTarget[] =
     toolsModels.length > 0
-      ? toolsModels.map((m, i) => ({ provider: m.providerId, model: m.modelId, priority: i + 1 }))
+      ? toolsModels.map((m, i) => ({
+          provider: m.providerId,
+          model: bareModel(m.providerId, m.modelId),
+          priority: i + 1,
+        }))
       : [
           { provider: "gemini", model: "gemini-2.5-flash", priority: 1 },
           { provider: "groq", model: "llama-3.3-70b-versatile", priority: 2 },
@@ -369,7 +453,7 @@ export function buildDefaultCombos(adminCfg?: Partial<AdminConfig>): Record<stri
       targets: toolsTargets,
       enabled: true,
     },
-    ...STATIC_COMBO_DEFINITIONS,
+    ...(adminCfg ? STATIC_COMBO_DEFINITIONS : KEYLESS_COMBO_DEFINITIONS),
   };
 
   defaultCombosCache.set(cacheKey, result);
@@ -384,6 +468,7 @@ const DEFAULT_ADMIN_CONFIG: AdminConfig = {
   version: 4,
   _seq: 0,
   _deletedDefaultCombos: [],
+  _keylessCombosMigrated: false,
   providerStates: {},
   providerSettings: {},
   customProviders: {},
@@ -463,6 +548,7 @@ function cloneConfigShallow(cfg: AdminConfig): AdminConfig {
   return {
     ...cfg,
     _deletedDefaultCombos: [...(cfg._deletedDefaultCombos ?? [])],
+    _keylessCombosMigrated: cfg._keylessCombosMigrated === true,
     providerStates: { ...(cfg.providerStates ?? {}) },
     providerSettings: { ...(cfg.providerSettings ?? {}) },
     customProviders: deep(cfg.customProviders ?? {}),
@@ -480,6 +566,30 @@ function cloneConfigShallow(cfg: AdminConfig): AdminConfig {
   };
 }
 
+function sameComboTargets(a: ComboTarget[], b: ComboTarget[]): boolean {
+  if (a.length !== b.length) return false;
+  const norm = (list: ComboTarget[]) =>
+    list.map((t) => `${t.provider}/${t.model}`).sort().join("|");
+  return norm(a) === norm(b);
+}
+
+/**
+ * Default combos are regenerated from defaults on every read; those saved by
+ * an older build can point at providers that need a credential the admin never
+ * configured (e.g. groq/gemini in the keyless-only catalog). Such a combo is
+ * refreshed to the new default only when the admin never customized it.
+ */
+function shouldRefreshDefaultCombo(
+  id: string,
+  next: ComboConfig | undefined,
+  current: ComboConfig | undefined
+): boolean {
+  if (!next || !current) return false;
+  if (current.enabled !== next.enabled) return false;
+  if ((current.name || "") !== (next.name || "")) return false;
+  return sameComboTargets(current.targets || [], next.targets || []);
+}
+
 function mergeCombos(p: Partial<AdminConfig>): Record<string, ComboConfig> {
   const deleted = new Set<string>(p._deletedDefaultCombos ?? []);
   const dynamicDefaults = buildDefaultCombos(p);
@@ -487,7 +597,18 @@ function mergeCombos(p: Partial<AdminConfig>): Record<string, ComboConfig> {
   for (const [id, cfg] of Object.entries(dynamicDefaults)) {
     if (!deleted.has(id)) base[id] = cfg;
   }
-  return { ...base, ...(p.combos ?? {}) };
+  const stored: Record<string, ComboConfig> = { ...(p.combos ?? {}) };
+  // Defaults generated from the config-less (keyless-only) catalog were saved
+  // as real combos; when the config is available, swap untouched ones back to
+  // the keyless-aware definition so they never lead with a dead step.
+  if (p._keylessCombosMigrated) {
+    for (const [id, def] of Object.entries(KEYLESS_COMBO_DEFINITIONS)) {
+      if (shouldRefreshDefaultCombo(id, base[id], stored[id])) {
+        stored[id] = { ...base[id] };
+      }
+    }
+  }
+  return { ...base, ...stored };
 }
 
 /**
@@ -842,6 +963,7 @@ async function loadAdminConfig(env: EnvBindings): Promise<AdminConfig> {
         ...p,
         _seq: p._seq ?? 0,
         _deletedDefaultCombos: p._deletedDefaultCombos ?? [],
+        _keylessCombosMigrated: p._keylessCombosMigrated === true,
         searchConfig: { ...DEFAULT_ADMIN_CONFIG.searchConfig, ...(p.searchConfig ?? {}) },
         virtualKeys: { ...(p.virtualKeys ?? {}) },
         providerStates: { ...(p.providerStates ?? {}) },
@@ -859,14 +981,46 @@ async function loadAdminConfig(env: EnvBindings): Promise<AdminConfig> {
         gatewaySettings: { ...(p.gatewaySettings ?? {}) },
       };
 
+      let needsPersist = false;
       if (!p.version || p.version < 4) {
         try {
           const migrated = await migrateAdminConfigToV2(env, merged);
-          if (migrated && kv) {
-            await kv.put(KV_ADMIN_KEY, JSON.stringify(merged));
-          }
+          if (migrated) needsPersist = true;
         } catch (mErr) {
           console.error("[EdgeRouter Store] Error during migrateAdminConfigToV2:", mErr);
+        }
+      }
+
+      // One-time refresh of default combos that were generated from the
+      // keyless-only catalog and saved before the keyless-aware defaults
+      // existed. Only untouched combos are replaced (see mergeCombos).
+      if (!merged._keylessCombosMigrated) {
+        const keylessDefaults = Object.keys(KEYLESS_COMBO_DEFINITIONS);
+        const changed = keylessDefaults.some(
+          (id) =>
+            merged.combos?.[id] &&
+            !p._deletedDefaultCombos?.includes(id) &&
+            shouldRefreshDefaultCombo(id, buildDefaultCombos(merged)[id], merged.combos[id])
+        );
+        if (changed && kv) {
+          const stored = { ...(p.combos ?? {}) };
+          const defaults = buildDefaultCombos(merged);
+          for (const id of keylessDefaults) {
+            if (stored[id] && shouldRefreshDefaultCombo(id, defaults[id], stored[id])) {
+              stored[id] = { ...defaults[id] };
+            }
+          }
+          merged.combos = stored;
+        }
+        merged._keylessCombosMigrated = true;
+        needsPersist = true;
+      }
+
+      if (needsPersist && kv) {
+        try {
+          await kv.put(KV_ADMIN_KEY, JSON.stringify(merged));
+        } catch (putErr) {
+          console.error("[EdgeRouter Store] Error persisting migrated config:", putErr);
         }
       }
 
@@ -1220,6 +1374,7 @@ export async function updateProviderCredential(
     enabled?: boolean;
     apiKey?: string;
     proxyPoolId?: string;
+    disabledReason?: string;
   }
 ): Promise<ProviderCredential[] | null> {
   providerId = normalizeProviderId(providerId);
@@ -1239,6 +1394,17 @@ export async function updateProviderCredential(
   }
   const updated = existing.map((item, idx) => {
     if (idx !== targetIdx) return item;
+    // Record why/when a connection was switched off so the UI can explain a
+    // disabled credential instead of showing a bare "Disabled" switch.
+    const disabledFields =
+      typeof patch.enabled === "boolean"
+        ? patch.enabled
+          ? { disabledReason: undefined, disabledAt: undefined }
+          : {
+              disabledReason: patch.disabledReason?.trim() || "Disabled manually",
+              disabledAt: new Date().toISOString(),
+            }
+        : {};
     return {
       ...item,
       apiKey: nextApiKey,
@@ -1247,6 +1413,7 @@ export async function updateProviderCredential(
         ? { priority: Math.max(1, Math.floor(patch.priority)) }
         : {}),
       ...(typeof patch.enabled === "boolean" ? { enabled: patch.enabled } : {}),
+      ...disabledFields,
       ...(patch.proxyPoolId !== undefined
         ? patch.proxyPoolId.trim()
           ? { proxyPoolId: patch.proxyPoolId.trim() }

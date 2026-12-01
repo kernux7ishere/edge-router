@@ -119,14 +119,20 @@ describe("dispatchWithCascade — error scope", () => {
     expect(calls[0]).toMatch(/gemini-2\.5-flash@AIzaKEY1$/);
   });
 
-  it("404 model error blocks only (key 1, model) and key 2 serves the request", async () => {
-    const calls = mockGemini(async (key) =>
-      key === "AIzaKEY1" ? err(404, '{"error":{"message":"no longer available to new users"}}') : ok()
+  it("404 is terminal for the candidate: it is not retried with another key", async () => {
+    const calls = mockGemini(async () =>
+      err(404, '{"error":{"message":"no longer available to new users"}}')
     );
-    expect((await dispatchWithCascade(req(), env())).status).toBe(200);
-    expect(calls).toEqual(["AIzaKEY1", "AIzaKEY2"]);
+    const first = await dispatchWithCascade(req(), env());
+    // A 404 means the model does not exist upstream; retrying cannot help, so
+    // the request fails fast instead of burning attempts on every key.
+    expect(first.status).toBe(502);
+    expect(calls).toEqual(["AIzaKEY1"]);
+
+    // Only the key that got the 404 is penalised; the next request starts on
+    // the next key instead of retrying the dead pair.
     calls.length = 0;
-    expect((await dispatchWithCascade(req(), env())).status).toBe(200);
+    expect((await dispatchWithCascade(req(), env())).status).toBe(502);
     expect(calls).toEqual(["AIzaKEY2"]);
   });
 
