@@ -92,7 +92,6 @@ export default function DashboardLayout({
           onNavigate={onNavigate}
           hasKV={hasKV}
           hasAI={hasAI}
-          onLock={onLock}
         />
       </div>
 
@@ -108,7 +107,6 @@ export default function DashboardLayout({
           onClose={() => setSidebarOpen(false)}
           hasKV={hasKV}
           hasAI={hasAI}
-          onLock={onLock}
         />
       </div>
 

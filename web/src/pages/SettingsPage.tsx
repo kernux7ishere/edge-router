@@ -26,27 +26,14 @@ const ROUTING_STRATEGIES = [
   { value: "random", label: "Random" },
 ];
 
-const OUTPUT_STYLES = [
-  { value: "none", label: "None (Default)" },
-  { value: "concise", label: "Concise Prose" },
-  { value: "yagni", label: "YAGNI (Minimal Code)" },
-  { value: "ponytail", label: "Senior Pragmatic" },
-  { value: "action-first", label: "Action First" },
-];
-
+// Mirrors SEARCH_PROVIDER_ORDER in src/config/searchProviders.ts: only engines
+// the gateway actually ships are offered here.
 const SEARCH_ENGINES = [
-  { value: "auto", label: "Auto Cascade (Configured -> DuckDuckGo)" },
-  { value: "searxng", label: "SearXNG (Self-Hosted)" },
-  { value: "serper", label: "Google Serper" },
-  { value: "brave", label: "Brave Search" },
-  { value: "tavily", label: "Tavily AI Search" },
-  { value: "firecrawl", label: "Firecrawl" },
+  { value: "auto", label: "Auto (Tavily → Exa → Firecrawl → Serper)" },
+  { value: "tavily", label: "Tavily" },
   { value: "exa", label: "Exa" },
-  { value: "context7", label: "Context7" },
-  { value: "linkup", label: "Linkup" },
-  { value: "searchapi", label: "SearchAPI" },
-  { value: "ydc", label: "You.com (YDC)" },
-  { value: "duckduckgo", label: "DuckDuckGo (Keyless)" },
+  { value: "firecrawl", label: "Firecrawl" },
+  { value: "serper", label: "Google Serper" },
 ];
 
 export default function SettingsPage() {
@@ -59,17 +46,9 @@ export default function SettingsPage() {
   const [newToken, setNewToken] = useState("");
   const [savingToken, setSavingToken] = useState(false);
 
-  // Gateway settings state
-  const [settings, setSettings] = useState<GatewaySettings>({
-    defaultRoutingStrategy: "priority",
-    defaultOutputStyle: "none",
-    enableModalityBridge: true,
-    enableContextCompression: true,
-    enableJinaReader: true,
-    enableMcpServer: false,
-    enableQuotaSharing: false,
-    enableCircuitBreaker: true,
-  });
+  // Gateway settings state. Nothing is rendered until the stored values arrive,
+  // so a switch can never flash ON before its real (OFF) value loads.
+  const [settings, setSettings] = useState<GatewaySettings | null>(null);
   const [savingSettings, setSavingSettings] = useState(false);
 
   // Search config state
@@ -104,8 +83,11 @@ export default function SettingsPage() {
       ]);
       setHasCustomToken(tokRes.hasCustomToken);
       setTokenPreview(tokRes.preview);
-      if (setRes.settings) setSettings(setRes.settings);
+      setSettings(setRes.settings ?? null);
       if (searchRes.searchConfig) setSearchCfg(searchRes.searchConfig);
+      // The test query/results are session state: start clean on every load.
+      setTestQuery("");
+      setSearchResults(null);
     } catch (err: any) {
       notify("error", err.message || "Failed to load settings");
     }
@@ -154,7 +136,7 @@ export default function SettingsPage() {
   };
 
   const updateGatewaySettings = async (patch: Partial<GatewaySettings>) => {
-    const next = { ...settings, ...patch };
+    const next = { ...(settings ?? ({} as GatewaySettings)), ...patch };
     setSettings(next);
     setSavingSettings(true);
     try {
@@ -260,55 +242,41 @@ export default function SettingsPage() {
         icon="tune"
         action={savingSettings ? <Badge variant="info">Saving...</Badge> : undefined}
       >
-        <div className="flex flex-col gap-5">
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-            <Select
-              label={t("settings.defaultStrategy")}
-              options={ROUTING_STRATEGIES}
-              value={settings.defaultRoutingStrategy}
-              onChange={(e) => updateGatewaySettings({ defaultRoutingStrategy: e.target.value })}
-            />
-            <Select
-              label={t("settings.defaultStyle")}
-              options={OUTPUT_STYLES}
-              value={settings.defaultOutputStyle}
-              onChange={(e) => updateGatewaySettings({ defaultOutputStyle: e.target.value })}
-            />
-          </div>
+        {settings ? (
+          <div className="flex flex-col gap-5">
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+              <Select
+                label={t("settings.defaultStrategy")}
+                options={ROUTING_STRATEGIES}
+                value={settings.defaultRoutingStrategy}
+                onChange={(e) => updateGatewaySettings({ defaultRoutingStrategy: e.target.value })}
+              />
+            </div>
 
-          <div className="grid grid-cols-1 md:grid-cols-2 gap-3 pt-2 border-t border-border-subtle">
-            <Toggle
-              checked={settings.enableModalityBridge}
-              onChange={(v) => updateGatewaySettings({ enableModalityBridge: v })}
-              label={t("settings.modalityBridge")}
-            />
-            <Toggle
-              checked={settings.enableContextCompression}
-              onChange={(v) => updateGatewaySettings({ enableContextCompression: v })}
-              label={t("settings.contextCompression")}
-            />
-            <Toggle
-              checked={settings.enableJinaReader}
-              onChange={(v) => updateGatewaySettings({ enableJinaReader: v })}
-              label={t("settings.jinaReader")}
-            />
-            <Toggle
-              checked={settings.enableMcpServer}
-              onChange={(v) => updateGatewaySettings({ enableMcpServer: v })}
-              label={t("settings.mcpServer")}
-            />
-            <Toggle
-              checked={settings.enableQuotaSharing}
-              onChange={(v) => updateGatewaySettings({ enableQuotaSharing: v })}
-              label={t("settings.quotaSharing")}
-            />
-            <Toggle
-              checked={settings.enableCircuitBreaker !== false}
-              onChange={(v) => updateGatewaySettings({ enableCircuitBreaker: v })}
-              label={t("settings.circuitBreaker")}
-            />
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-3 pt-2 border-t border-border-subtle">
+              <Toggle
+                checked={settings.enableModalityBridge}
+                onChange={(v) => updateGatewaySettings({ enableModalityBridge: v })}
+                label={t("settings.modalityBridge")}
+              />
+              <Toggle
+                checked={settings.enableContextCompression}
+                onChange={(v) => updateGatewaySettings({ enableContextCompression: v })}
+                label={t("settings.contextCompression")}
+              />
+            </div>
+            <p className="text-xs text-text-muted">
+              Provider circuit breakers are managed in Usage &amp; Circuits; image/audio endpoints are
+              documented in the API reference (Endpoint &amp; Key page).
+            </p>
           </div>
-        </div>
+        ) : (
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-3" aria-busy="true">
+            {[0, 1, 2].map((i) => (
+              <div key={i} className="h-10 rounded-lg bg-surface-2 animate-pulse" />
+            ))}
+          </div>
+        )}
       </Card>
 
       {/* Web Search & RAG */}
@@ -318,7 +286,7 @@ export default function SettingsPage() {
         icon="travel_explore"
         action={
           <Button size="sm" onClick={handleSaveSearch} loading={savingSearch}>
-            {t("common.save")}
+            {t("settings.saveSearchConfig")}
           </Button>
         }
       >
@@ -372,6 +340,19 @@ export default function SettingsPage() {
 
             {searchResults && (
               <div className="p-3 rounded-xl bg-bg border border-border-subtle flex flex-col gap-2">
+                <div className="flex justify-end">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setSearchResults(null);
+                      setTestQuery("");
+                    }}
+                    className="inline-flex items-center gap-1 text-[11px] text-text-muted hover:text-text-main cursor-pointer"
+                  >
+                    <span className="material-symbols-outlined text-[13px]">close</span>
+                    {t("settings.clearTestResults")}
+                  </button>
+                </div>
                 <div className="flex items-center gap-2 text-xs text-text-muted">
                   <Badge variant="primary" size="sm">
                     {searchResults.engine}
@@ -392,33 +373,6 @@ export default function SettingsPage() {
         </div>
       </Card>
 
-      {/* Media & Workers AI Endpoints */}
-      <Card title={t("settings.mediaTitle")} subtitle={t("settings.mediaDesc")} icon="perm_media">
-        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
-          <div className="p-3 rounded-xl bg-bg border border-border-subtle">
-            <div className="font-mono font-semibold text-text-main">POST /v1/images/generations</div>
-            <p className="text-text-muted mt-1">
-              Cloudflare Workers AI (<code>@cf/black-forest-labs/flux-1-schnell</code>) with Pollinations fallback.
-            </p>
-          </div>
-          <div className="p-3 rounded-xl bg-bg border border-border-subtle">
-            <div className="font-mono font-semibold text-text-main">POST /v1/images/edits</div>
-            <p className="text-text-muted mt-1">OpenAI-compatible image variation & prompt editing endpoint.</p>
-          </div>
-          <div className="p-3 rounded-xl bg-bg border border-border-subtle">
-            <div className="font-mono font-semibold text-text-main">POST /v1/audio/speech</div>
-            <p className="text-text-muted mt-1">
-              Text-to-Speech via Workers AI (<code>@cf/myshell/melotts</code>) or OpenAI fallback.
-            </p>
-          </div>
-          <div className="p-3 rounded-xl bg-bg border border-border-subtle">
-            <div className="font-mono font-semibold text-text-main">POST /v1/audio/transcriptions</div>
-            <p className="text-text-muted mt-1">
-              Speech-to-Text via Workers AI (<code>@cf/openai/whisper</code>) or OpenAI fallback.
-            </p>
-          </div>
-        </div>
-      </Card>
     </div>
   );
 }

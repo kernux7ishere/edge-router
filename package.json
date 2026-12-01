@@ -7,11 +7,11 @@
   "scripts": {
     "dev": "vite",
     "dev:worker": "wrangler dev",
-    "build": "vite build && npm run typecheck",
+    "build": "node scripts/generate-build-info.mjs && vite build && npm run typecheck",
     "build:web": "vite build",
     "typecheck": "tsc --noEmit && tsc -p tsconfig.web.json --noEmit",
     "test": "vitest run",
-    "deploy": "npm run build:web && wrangler deploy"
+    "deploy": "npm run build:web && node scripts/generate-build-info.mjs && wrangler deploy"
   },
   "keywords": [
     "edge-router",

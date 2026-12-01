@@ -33,14 +33,12 @@ export default function Sidebar({
   onClose,
   hasKV,
   hasAI,
-  onLock,
 }: {
   activePage: PageId;
   onNavigate: (page: PageId) => void;
   onClose?: () => void;
   hasKV: boolean;
   hasAI: boolean;
-  onLock: () => void;
 }) {
   const { t } = useI18n();
 
@@ -144,14 +142,7 @@ export default function Sidebar({
             </span>
           )}
         </div>
-        <button
-          type="button"
-          onClick={onLock}
-          className="w-full flex items-center gap-2 px-3 py-1.5 rounded-lg text-xs font-medium text-text-muted hover:text-text-main hover:bg-surface-2 transition-colors"
-        >
-          <span className="material-symbols-outlined text-[16px]">lock</span>
-          <span>{t("auth.lock")}</span>
-        </button>
+        {/* Lock lives in the header (one control); the sidebar only shows status. */}
       </div>
     </aside>
   );

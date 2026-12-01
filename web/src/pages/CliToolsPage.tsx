@@ -1,8 +1,15 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { apiFetch, type AdminConfigResponse, type ComboConfig, type ApiKeyItem } from "@web/lib/api";
 import { useI18n } from "@web/i18n";
 import { useToast } from "@web/lib/toast";
-import { isProviderConfigured } from "@web/lib/availableModels";
+import {
+  filterCliModels,
+  isKeyRestricted,
+  listCliModelOptions,
+  pickValidModel,
+  restrictedModelOptions,
+  type CliModelOption,
+} from "@web/lib/cliModels";
 import Card from "@web/components/ui/Card";
 import Button from "@web/components/ui/Button";
 import Select from "@web/components/ui/Select";
@@ -20,6 +27,10 @@ interface CliToolDef {
   configPath: string;
   buildSnippet: (opts: { baseUrl: string; rootUrl: string; apiKey: string; model: string }) => string;
 }
+
+/** Sentinel for the "type any token yourself" choice in the key picker. */
+const CUSTOM_KEY = "__custom__";
+const CUSTOM_KEY_VALUE = "<YOUR_AUTH_TOKEN_OR_VIRTUAL_KEY>";
 
 const CLI_TOOLS: CliToolDef[] = [
   {
@@ -53,85 +64,22 @@ const CLI_TOOLS: CliToolDef[] = [
       ),
   },
   {
-    id: "roo",
-    iconId: "roo",
-    name: "Roo Code",
-    description: "Roo Code AI assistant",
-    protocol: "openai",
-    configPath: "VS Code → Roo Code → OpenAI Compatible",
-    buildSnippet: ({ baseUrl, apiKey, model }) =>
-      `API Provider: OpenAI Compatible
-Base URL: ${baseUrl}
-API Key: ${apiKey}
-Model ID: ${model}`,
-  },
-  {
-    id: "continue",
-    iconId: "continue",
-    name: "Continue",
-    description: "Continue IDE extension",
-    protocol: "openai",
-    configPath: "~/.continue/config.json",
-    buildSnippet: ({ baseUrl, apiKey, model }) =>
+    id: "claude",
+    iconId: "claude",
+    name: "Claude Code",
+    description: "Anthropic Claude Code CLI via native /v1/messages",
+    protocol: "anthropic",
+    configPath: "~/.claude/settings.json",
+    buildSnippet: ({ rootUrl, apiKey, model }) =>
       JSON.stringify(
         {
-          models: [
-            {
-              title: `EdgeRouter (${model})`,
-              provider: "openai",
-              model,
-              apiBase: baseUrl,
-              apiKey,
-            },
-          ],
-        },
-        null,
-        2
-      ),
-  },
-  {
-    id: "cursor",
-    iconId: "cursor",
-    name: "Cursor",
-    description: "Cursor AI Code Editor (Override OpenAI Base URL)",
-    protocol: "openai",
-    configPath: "Cursor Settings → Models → OpenAI API Key",
-    buildSnippet: ({ baseUrl, apiKey, model }) =>
-      `Override OpenAI Base URL: ${baseUrl}
-OpenAI API Key: ${apiKey}
-Custom Model Name: ${model}`,
-  },
-  {
-    id: "amp",
-    iconId: "amp",
-    name: "Amp CLI",
-    description: "Sourcegraph Amp coding assistant CLI",
-    protocol: "openai",
-    configPath: "Shell environment",
-    buildSnippet: ({ baseUrl, apiKey, model }) =>
-      `export OPENAI_API_KEY="${apiKey}"
-export OPENAI_BASE_URL="${baseUrl}"
-amp --model "${model}"`,
-  },
-  {
-    id: "qwen",
-    iconId: "alibaba",
-    name: "Qwen Code",
-    description: "Alibaba Qwen Code CLI",
-    protocol: "openai",
-    configPath: "~/.qwen/settings.json",
-    buildSnippet: ({ baseUrl, apiKey, model }) =>
-      JSON.stringify(
-        {
-          security: {
-            auth: {
-              selectedType: "openai",
-              apiKey,
-              baseUrl,
-            },
-          },
-          model: {
-            name: model,
+          env: {
+            ANTHROPIC_BASE_URL: rootUrl,
+            ANTHROPIC_AUTH_TOKEN: apiKey,
+            ANTHROPIC_MODEL: model,
+            ANTHROPIC_DEFAULT_OPUS_MODEL: model,
+            ANTHROPIC_DEFAULT_SONNET_MODEL: model,
+            ANTHROPIC_DEFAULT_HAIKU_MODEL: model,
           },
         },
         null,
@@ -140,9 +88,9 @@ amp --model "${model}"`,
   },
   {
     id: "deepseek-tui",
-    iconId: "deepseek-tui",
+    iconId: "deepseek",
     name: "DeepSeek TUI",
-    description: "DeepSeek Terminal Coding Agent",
+    description: "DeepSeek terminal coding agent (OpenAI-compatible)",
     protocol: "openai",
     configPath: "~/.deepseek/config.toml",
     buildSnippet: ({ baseUrl, apiKey, model }) =>
@@ -151,7 +99,133 @@ base_url = "${baseUrl}"
 api_key = "${apiKey}"
 model = "${model}"`,
   },
+  {
+    id: "codex",
+    iconId: "codex",
+    name: "OpenAI Codex CLI",
+    description: "OpenAI Codex CLI / App via the OpenAI-compatible provider",
+    protocol: "openai",
+    configPath: "~/.codex/config.toml",
+    buildSnippet: ({ baseUrl, apiKey, model }) =>
+      `model = "${model}"
+model_provider = "edgerouter"
+
+[model_providers.edgerouter]
+name = "EdgeRouter"
+base_url = "${baseUrl}"
+env_key = "EDGEROUTER_API_KEY"
+wire_api = "responses"
+
+# Export in your shell:
+# export EDGEROUTER_API_KEY="${apiKey}"`,
+  },
 ];
+
+/**
+ * Searchable model picker: a text box that filters the full catalogue (hundreds
+ * of models) instead of a silently truncated <select>.
+ */
+function ModelCombobox({
+  label,
+  options,
+  value,
+  onChange,
+  emptyHint,
+}: {
+  label: string;
+  options: CliModelOption[];
+  value: string;
+  onChange: (value: string) => void;
+  emptyHint?: string;
+}) {
+  const [open, setOpen] = useState(false);
+  const [query, setQuery] = useState("");
+  const rootRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    if (!open) return;
+    const onDown = (event: PointerEvent) => {
+      if (!rootRef.current?.contains(event.target as Node)) setOpen(false);
+    };
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key === "Escape") setOpen(false);
+    };
+    document.addEventListener("pointerdown", onDown);
+    document.addEventListener("keydown", onKey);
+    return () => {
+      document.removeEventListener("pointerdown", onDown);
+      document.removeEventListener("keydown", onKey);
+    };
+  }, [open]);
+
+  const filtered = useMemo(() => filterCliModels(options, query).slice(0, 200), [options, query]);
+
+  return (
+    <div className="relative flex flex-col gap-1.5" ref={rootRef}>
+      <label className="text-sm font-medium text-text-main">{label}</label>
+      <div className="flex items-center gap-1.5">
+        <input
+          value={open ? query : value}
+          placeholder={value || "Search models…"}
+          onChange={(e) => {
+            setQuery(e.target.value);
+            setOpen(true);
+          }}
+          onFocus={() => {
+            setQuery("");
+            setOpen(true);
+          }}
+          className="w-full py-2.5 px-3 text-xs font-mono text-text-main bg-surface-2 rounded-[10px] border border-transparent focus:outline-none focus:ring-2 focus:ring-brand-500/30"
+        />
+        <button
+          type="button"
+          onClick={() => setOpen((v) => !v)}
+          aria-label="Toggle model list"
+          aria-expanded={open}
+          className="shrink-0 p-2 rounded-lg text-text-muted hover:text-text-main hover:bg-surface-2"
+        >
+          <span className="material-symbols-outlined text-[18px]">expand_more</span>
+        </button>
+      </div>
+      {open && (
+        <div
+          role="listbox"
+          className="absolute left-0 right-0 top-full z-30 mt-1 max-h-64 overflow-y-auto rounded-xl border border-border-subtle bg-surface shadow-xl py-1"
+        >
+          {options.length === 0 ? (
+            <p className="px-3 py-2 text-xs text-text-muted">{emptyHint || "No models available."}</p>
+          ) : filtered.length === 0 ? (
+            <p className="px-3 py-2 text-xs text-text-muted">No match for “{query}”.</p>
+          ) : (
+            filtered.map((option) => (
+              <button
+                key={option.value}
+                type="button"
+                role="option"
+                aria-selected={option.value === value}
+                onClick={() => {
+                  onChange(option.value);
+                  setOpen(false);
+                  setQuery("");
+                }}
+                className={`block w-full truncate px-3 py-1.5 text-left text-xs font-mono ${
+                  option.value === value
+                    ? "bg-primary/10 text-primary"
+                    : "text-text-main hover:bg-surface-2"
+                }`}
+              >
+                {option.label}
+              </button>
+            ))
+          )}
+        </div>
+      )}
+      {options.length > 0 && (
+        <p className="text-[11px] text-text-muted">{options.length} available</p>
+      )}
+    </div>
+  );
+}
 
 export default function CliToolsPage() {
   const { t } = useI18n();
@@ -163,7 +237,9 @@ export default function CliToolsPage() {
   const [providers, setProviders] = useState<AdminConfigResponse["providers"]>([]);
 
   const [selectedTool, setSelectedTool] = useState<CliToolDef | null>(null);
-  const [selectedKey, setSelectedKey] = useState("<YOUR_AUTH_TOKEN_OR_VIRTUAL_KEY>");
+  /** Selected virtual key id, or CUSTOM_KEY for manual entry. */
+  const [selectedKeyId, setSelectedKeyId] = useState<string>(CUSTOM_KEY);
+  const [customKey, setCustomKey] = useState(CUSTOM_KEY_VALUE);
   const [selectedModel, setSelectedModel] = useState("omni-free");
   const [copied, setCopied] = useState(false);
 
@@ -181,30 +257,40 @@ export default function CliToolsPage() {
       .catch(() => {});
   }, []);
 
-  const modelOptions = useMemo(() => {
-    const opts: Array<{ value: string; label: string }> = [];
-    for (const c of combos) {
-      if (c.enabled) opts.push({ value: c.id, label: `Combo: ${c.id}` });
-    }
-    for (const p of providers) {
-      if (!isProviderConfigured(p)) continue;
-      for (const m of p.models.slice(0, 8)) {
-        const val = m.startsWith(`${p.id}/`) || m.startsWith("@cf/") ? m : `${p.id}/${m}`;
-        opts.push({ value: val, label: val });
-      }
-    }
-    return opts;
-  }, [combos, providers]);
+  const selectedKey = useMemo(
+    () => keyItems.find((k) => k.id === selectedKeyId) || null,
+    [keyItems, selectedKeyId]
+  );
+  const keyRestricted = isKeyRestricted(selectedKey);
+
+  // Full catalogue (canonical ids, no truncation) for unrestricted keys; the
+  // key's allowlist as-is for restricted keys.
+  const allModelOptions = useMemo(
+    () => listCliModelOptions(providers, combos),
+    [providers, combos]
+  );
+  const modelOptions = useMemo(
+    () => (keyRestricted ? restrictedModelOptions(selectedKey) : allModelOptions),
+    [keyRestricted, selectedKey, allModelOptions]
+  );
+
+  // When the key changes, keep the current model if the key still allows it,
+  // otherwise fall back to the first option the key allows.
+  useEffect(() => {
+    setSelectedModel((current) => pickValidModel(modelOptions, current));
+  }, [modelOptions]);
+
+  const keyValue = selectedKey ? selectedKey.id : customKey.trim() || CUSTOM_KEY_VALUE;
 
   const snippet = useMemo(() => {
     if (!selectedTool) return "";
     return selectedTool.buildSnippet({
       baseUrl: `${origin}/v1`,
       rootUrl: origin,
-      apiKey: selectedKey.trim() || "<YOUR_TOKEN>",
+      apiKey: keyValue,
       model: selectedModel.trim() || "omni-free",
     });
-  }, [selectedTool, origin, selectedKey, selectedModel]);
+  }, [selectedTool, origin, keyValue, selectedModel]);
 
   const handleCopy = async () => {
     try {
@@ -215,6 +301,14 @@ export default function CliToolsPage() {
       notify("warning", "Clipboard access blocked");
     }
   };
+
+  const keyOptions = [
+    ...keyItems.map((k) => ({
+      value: k.id,
+      label: `${k.name} — ${k.keyPreview}${isKeyRestricted(k) ? ` (${(k.allowedModels || []).length} models)` : ""}`,
+    })),
+    { value: CUSTOM_KEY, label: t("cli.customKeyOption") },
+  ];
 
   return (
     <div className="flex flex-col gap-6">
@@ -267,28 +361,35 @@ export default function CliToolsPage() {
 
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
               <div className="flex flex-col gap-1.5">
-                <label className="text-sm font-medium text-text-main">{t("cli.selectKey")}</label>
-                <input
-                  list="cli-key-suggestions"
-                  value={selectedKey}
-                  onChange={(e) => setSelectedKey(e.target.value)}
-                  className="w-full py-2.5 px-3 text-xs font-mono text-text-main bg-surface-2 rounded-[10px] border border-transparent focus:outline-none focus:ring-2 focus:ring-brand-500/30"
+                <Select
+                  label={t("cli.selectKey")}
+                  options={keyOptions}
+                  value={selectedKeyId}
+                  onChange={(e) => setSelectedKeyId(e.target.value)}
+                  hint={
+                    keyRestricted
+                      ? t("cli.restrictedKeyHint", {
+                          count: (selectedKey?.allowedModels || []).length,
+                        })
+                      : t("cli.unrestrictedKeyHint")
+                  }
                 />
-                <datalist id="cli-key-suggestions">
-                  <option value="<YOUR_AUTH_TOKEN_OR_VIRTUAL_KEY>" />
-                  {keyItems.map((vk) => (
-                    <option key={vk.id} value={vk.id}>
-                      {vk.name} ({vk.keyPreview})
-                    </option>
-                  ))}
-                </datalist>
+                {selectedKeyId === CUSTOM_KEY && (
+                  <input
+                    value={customKey}
+                    onChange={(e) => setCustomKey(e.target.value)}
+                    placeholder={CUSTOM_KEY_VALUE}
+                    className="w-full py-2.5 px-3 text-xs font-mono text-text-main bg-surface-2 rounded-[10px] border border-transparent focus:outline-none focus:ring-2 focus:ring-brand-500/30"
+                  />
+                )}
               </div>
 
-              <Select
+              <ModelCombobox
                 label={t("cli.selectModel")}
                 options={modelOptions}
                 value={selectedModel}
-                onChange={(e) => setSelectedModel(e.target.value)}
+                onChange={setSelectedModel}
+                emptyHint={t("cli.noModelsForKey")}
               />
             </div>
 
@@ -306,7 +407,7 @@ export default function CliToolsPage() {
                   {copied ? t("common.copied") : t("common.copy")}
                 </Button>
               </div>
-              <pre className="p-4 rounded-xl bg-bg border border-border-subtle text-xs font-mono text-text-main overflow-x-auto custom-scrollbar">
+              <pre className="max-h-72 overflow-auto rounded-xl border border-border-subtle bg-bg p-3 text-[11px] leading-relaxed font-mono text-text-main whitespace-pre-wrap break-all">
                 {snippet}
               </pre>
             </div>

@@ -35,7 +35,11 @@ import { getUsageSummary } from "@/routing/costTracker";
 import { getCircuitStatus, resetCircuit } from "@/routing/circuitBreaker";
 import { getStaticCatalog, listAllAvailableModels } from "@/config/modelRegistry";
 import { normalizeProviderId } from "@/config/providerAliases";
-import { SEARCH_PROVIDERS, isSearchProviderId } from "@/config/searchProviders";
+import {
+  SEARCH_PROVIDERS,
+  SEARCH_PROVIDER_ORDER,
+  isSearchProviderId,
+} from "@/config/searchProviders";
 import {
   encodeRelayProxy,
   isValidProxyUrl,
@@ -1253,10 +1257,11 @@ adminRouter.post("/providers/:id/test-models", async (c) => {
     (m) => !removedModels.includes(m)
   );
 
+  // Every model in the batch is tested (no 12-model cap); the result order is
+  // "as each model finishes", so a slow model never blocks the badges of the
+  // ones after it.
   const targetModels =
-    Array.isArray(body.models) && body.models.length > 0
-      ? body.models.slice(0, 12)
-      : discovered.slice(0, 12);
+    Array.isArray(body.models) && body.models.length > 0 ? body.models : discovered;
 
   if (targetModels.length === 0) {
     return c.json({ ok: false, results: [], message: "No models registered to test" });
@@ -1280,10 +1285,9 @@ adminRouter.post("/providers/:id/test-models", async (c) => {
     id === "antigravity" || id === "gemini" || id === "nvidia" || id === "huggingface"
       ? 30000
       : 12000;
-  const results: Awaited<ReturnType<typeof executeDirectProviderTest>>[] = [];
-  let usableCredentials = providerCredentials;
 
-  for (const model of targetModels) {
+  const testOne = async (model: string) => {
+    let usableCredentials = providerCredentials;
     let result: Awaited<ReturnType<typeof executeDirectProviderTest>> | undefined;
     let limitedKey = "";
     for (let keyIndex = 0; keyIndex < Math.max(usableCredentials.length, 1); keyIndex++) {
@@ -1327,10 +1331,60 @@ adminRouter.post("/providers/:id/test-models", async (c) => {
     if (result?.status === 429 && limitedKey && usableCredentials.length > 1) {
       usableCredentials = usableCredentials.filter((entry) => entry.apiKey !== limitedKey);
     }
-    results.push(result!);
-  }
+    return result!;
+  };
 
-  return c.json({ ok: true, results });
+  // Stream one JSON object per line (application/x-ndjson) so the dashboard can
+  // paint each badge the moment its model finishes.
+  const encoder = new TextEncoder();
+  const concurrency = Math.max(1, Math.min(6, targetModels.length));
+  const stream = new ReadableStream<Uint8Array>({
+    async start(controller) {
+      const send = (payload: unknown) => controller.enqueue(encoder.encode(`${JSON.stringify(payload)}\n`));
+      send({ type: "start", total: targetModels.length });
+      let next = 0;
+      const worker = async () => {
+        for (;;) {
+          const index = next++;
+          if (index >= targetModels.length) return;
+          const model = targetModels[index];
+          try {
+            const result = await testOne(model);
+            send({ type: "result", result });
+          } catch (err: unknown) {
+            send({
+              type: "result",
+              result: {
+                provider: id,
+                model,
+                status: 0,
+                latency_ms: 0,
+                success: false,
+                classification: "other_error",
+                error: err instanceof Error ? err.message : String(err),
+              },
+            });
+          }
+        }
+      };
+      try {
+        await Promise.all(Array.from({ length: concurrency }, () => worker()));
+        send({ type: "done" });
+      } catch (err: unknown) {
+        send({ type: "error", error: err instanceof Error ? err.message : String(err) });
+      } finally {
+        controller.close();
+      }
+    },
+  });
+
+  return new Response(stream, {
+    headers: {
+      "Content-Type": "application/x-ndjson; charset=utf-8",
+      "Cache-Control": "no-cache, no-transform",
+      "X-Accel-Buffering": "no",
+    },
+  });
 });
 
 adminRouter.delete("/providers/:id/models", async (c) => {
@@ -1471,6 +1525,63 @@ async function serializeSearchConfig(
 
   return out;
 }
+
+/**
+ * Search configuration for the Web Search / Web Fetch provider pages: the
+ * engine order, the active engine, per-engine metadata (free tier, docs) and a
+ * ready-to-run example. Single source of truth: `searchConfig.activeProvider`.
+ */
+adminRouter.get("/search/config", async (c) => {
+  const cfg = await getAdminConfig(c.env);
+  const activeProvider = cfg.searchConfig?.activeProvider || "auto";
+  const engines = Object.values(SEARCH_PROVIDERS).map((definition) => ({
+    id: definition.id,
+    name: definition.name,
+    category: definition.category,
+    description: definition.description,
+    requiresKey: definition.requiresKey,
+    website: definition.website,
+    apiKeyUrl: definition.apiKeyUrl,
+    notice: definition.notice,
+    isActive: activeProvider === definition.id,
+  }));
+  const origin = new URL(c.req.url).origin;
+  return c.json({
+    ok: true,
+    activeProvider,
+    order: SEARCH_PROVIDER_ORDER,
+    engines,
+    example: {
+      endpoint: `${origin}/v1/search`,
+      method: "POST",
+      request: {
+        provider: activeProvider,
+        query: "cloudflare workers limits",
+        limit: 5,
+      },
+      curl: [
+        `curl -sS ${origin}/v1/search \\`,
+        "  -H \"Authorization: Bearer $EDGEROUTER_KEY\" \\",
+        "  -H \"Content-Type: application/json\" \\",
+        `  -d '${JSON.stringify({ provider: activeProvider, query: "cloudflare workers limits", limit: 5 })}'`,
+      ].join("\n"),
+      sampleResponse: {
+        query: "cloudflare workers limits",
+        provider: activeProvider === "auto" ? "tavily" : activeProvider,
+        took_ms: 412,
+        total_results: 1,
+        results: [
+          {
+            title: "Limits · Cloudflare Workers docs",
+            url: "https://developers.cloudflare.com/workers/platform/limits/",
+            content: "Workers plans differ in CPU time, memory, subrequests…",
+            engine: activeProvider === "auto" ? "tavily" : activeProvider,
+          },
+        ],
+      },
+    },
+  });
+});
 
 adminRouter.get("/search", async (c) => {
   const cfg = await getAdminConfig(c.env);

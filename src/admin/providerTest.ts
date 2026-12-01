@@ -7,6 +7,7 @@ import type { EnvBindings } from "@/types/provider";
 
 export type TestClassification =
   | "ok"
+  | "model_not_supported"
   | "model_not_found"
   | "no_access"
   | "quota_exceeded"
@@ -30,6 +31,20 @@ export function classifyError(status: number, errText?: string): TestClassificat
   if (status >= 200 && status < 300) return "ok";
   const err = (errText || "").toLowerCase();
   if (status === 408 || status === 504 || err.includes("timeout") || err.includes("abort")) return "timeout";
+  // The provider knows the model but refuses it for this account/plan
+  // (e.g. GitHub Copilot Student: "The requested model is not supported").
+  // Distinct from model_not_found so the badge reads "model not supported"
+  // instead of looking like a broken provider.
+  if (
+    status === 400 &&
+    (err.includes("requested model is not supported") ||
+      err.includes("model is not supported") ||
+      err.includes("not accessible via the /chat/completions endpoint") ||
+      err.includes("not supported for your plan") ||
+      err.includes("not supported with your subscription"))
+  ) {
+    return "model_not_supported";
+  }
   if (status === 404 || err.includes("not found") || err.includes("does not exist") || err.includes("invalid model")) {
     return "model_not_found";
   }

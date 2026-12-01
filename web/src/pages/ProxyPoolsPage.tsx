@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { apiFetch, type ProxyPool, type ProxyPoolEntry } from "@web/lib/api";
 import { useI18n } from "@web/i18n";
 import { useToast } from "@web/lib/toast";
@@ -45,6 +45,29 @@ export default function ProxyPoolsPage() {
   const [probeResults, setProbeResults] = useState<Record<string, ProbeResult>>({});
   const [probing, setProbing] = useState<string | null>(null);
   const [deployOpen, setDeployOpen] = useState(false);
+  const deployRef = useRef<HTMLDivElement | null>(null);
+  const deployButtonRef = useRef<HTMLButtonElement | null>(null);
+
+  // Standard dropdown behaviour: Escape and outside clicks close the menu, and
+  // focus returns to the trigger when it closes from the keyboard.
+  useEffect(() => {
+    if (!deployOpen) return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        setDeployOpen(false);
+        deployButtonRef.current?.focus();
+      }
+    };
+    const onPointerDown = (event: PointerEvent) => {
+      if (!deployRef.current?.contains(event.target as Node)) setDeployOpen(false);
+    };
+    document.addEventListener("keydown", onKeyDown);
+    document.addEventListener("pointerdown", onPointerDown);
+    return () => {
+      document.removeEventListener("keydown", onKeyDown);
+      document.removeEventListener("pointerdown", onPointerDown);
+    };
+  }, [deployOpen]);
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -207,31 +230,70 @@ export default function ProxyPoolsPage() {
           <p className="text-sm text-text-muted mt-1">{t("page.proxyPools.desc")}</p>
         </div>
         <div className="flex flex-wrap items-center gap-2">
-          <div className="relative">
-            <Button variant="secondary" icon="cloud_upload" iconRight="expand_more" onClick={() => setDeployOpen((open) => !open)}>
+          <div className="relative isolate" ref={deployRef}>
+            <Button
+              ref={deployButtonRef}
+              variant="secondary"
+              icon="cloud_upload"
+              iconRight="expand_more"
+              aria-haspopup="menu"
+              aria-expanded={deployOpen}
+              onClick={() => setDeployOpen((open) => !open)}
+            >
               Deploy Relay
             </Button>
             {deployOpen && (
-              <div className="absolute right-0 top-full z-20 mt-2 w-64 rounded-xl border border-border-subtle bg-surface shadow-xl p-2">
-                <a className="block rounded-lg p-3 hover:bg-surface-2" href="https://github.com/kernux7ishere/edge-router/blob/main/relay/README.md" target="_blank" rel="noreferrer">
+              <div
+                role="menu"
+                // Right-aligned under the trigger: the button sits at the end of
+                // the action row, so `left-0` pushed the menu off-screen left.
+                className="absolute right-0 top-full z-20 mt-2 w-[min(20rem,calc(100vw-2rem))] rounded-xl border border-border-subtle bg-surface shadow-xl"
+              >
+                <a
+                  role="menuitem"
+                  className="block rounded-t-xl px-3 py-2.5 hover:bg-surface-2"
+                  href="https://github.com/kernux7ishere/edge-router/blob/main/relay/README.md"
+                  target="_blank"
+                  rel="noreferrer"
+                >
                   <span className="block text-sm font-medium text-text-main">Node.js / Docker VPS</span>
-                  <span className="text-xs text-text-muted">Required for HTTP and SOCKS5 proxy pools</span>
+                  <span className="mt-0.5 block text-xs text-text-muted">
+                    Required for HTTP and SOCKS5 proxy pools
+                  </span>
                 </a>
-                <div className="mt-1 border-t border-border-subtle p-3">
+                <div className="border-t border-border-subtle px-3 py-2.5">
                   <span className="block text-sm font-medium text-text-main">Cloudflare Worker</span>
-                  <span className="text-xs text-text-muted">Direct relay only; cannot dial HTTP/SOCKS5</span>
-                  <a className="text-xs text-primary underline" href="https://github.com/kernux7ishere/edge-router/blob/main/relay/README.md#option-b--cloudflare-worker-with-smart-placement-experimental" target="_blank" rel="noreferrer">Open deployment guide</a>
+                  <span className="mt-0.5 block text-xs text-text-muted">
+                    Direct relay only; cannot dial HTTP/SOCKS5
+                  </span>
+                  <a
+                    className="mt-1.5 inline-block text-xs font-medium text-primary underline underline-offset-2"
+                    href="https://github.com/kernux7ishere/edge-router/blob/main/relay/README.md#option-b--cloudflare-worker-with-smart-placement-experimental"
+                    target="_blank"
+                    rel="noreferrer"
+                  >
+                    Open deployment guide
+                  </a>
                 </div>
               </div>
             )}
           </div>
-          <Button variant="secondary" icon="playlist_add" onClick={() => { openCreate(); setBatchText("socks5h://user:password@host:1080, Residential VPS"); }}>
+          <Button
+            variant="secondary"
+            icon="playlist_add"
+            onClick={() => {
+              openCreate();
+              setBatchText("socks5h://user:password@host:1080, Proxy 1");
+            }}
+          >
             Batch Import
           </Button>
           <Button icon="add" onClick={openCreate}>Add Proxy Pool</Button>
         </div>
       </div>
 
+      {/* Sections below are ordered: configuration first (dry-run relay), separated
+          from the pool list by a divider, so the page reads top-to-bottom. */}
       <Card title="Proxy Relay" subtitle="Relay URL for all providers and connections assigned to a pool" icon="hub">
         <div className="flex flex-col md:flex-row gap-3 items-end">
           <Input
@@ -248,8 +310,11 @@ export default function ProxyPoolsPage() {
         <p className="mt-3 text-xs text-text-muted">No proxy pools are used by default. Providers remain on direct egress until a pool is assigned.</p>
       </Card>
 
+      <div className="border-t border-border-subtle" />
+
       <div className="flex flex-wrap items-center justify-between gap-3">
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
+          <h2 className="text-base font-semibold text-text-main">Proxy Pools</h2>
           <Badge variant="default">Total: {pools.length} pools · {totalEntries} proxies</Badge>
           <Badge variant={activeCount ? "success" : "default"}>Active: {activeCount}</Badge>
         </div>
@@ -309,7 +374,7 @@ export default function ProxyPoolsPage() {
 
       <Modal isOpen={modalOpen} onClose={() => setModalOpen(false)} title={draft.id ? "Edit Proxy Pool" : "Add Proxy Pool"} size="2xl">
         <div className="flex flex-col gap-4 max-h-[75vh] overflow-y-auto pr-1">
-          <Input label="Pool name" placeholder="Residential VPS" value={draft.name} onChange={(event) => setDraft((current) => ({ ...current, name: event.target.value }))} />
+          <Input label="Pool name" placeholder="My pool" value={draft.name} onChange={(event) => setDraft((current) => ({ ...current, name: event.target.value }))} />
           <Toggle checked={draft.enabled} onChange={(enabled) => setDraft((current) => ({ ...current, enabled }))} label="Pool enabled" description="Disable a pool temporarily without deleting its entries." />
           <div className="flex flex-col gap-2">
             <div className="flex items-center justify-between gap-2"><h3 className="text-sm font-semibold text-text-main">Proxy entries</h3><Button size="sm" variant="secondary" icon="add" onClick={() => setDraft((current) => ({ ...current, entries: [...current.entries, newEntry()] }))}>Add proxy</Button></div>
@@ -317,7 +382,7 @@ export default function ProxyPoolsPage() {
             {draft.entries.map((entry) => (
               <div key={entry.id} className="grid gap-2 rounded-xl border border-border-subtle bg-surface-2/40 p-3 md:grid-cols-[1fr_1fr_auto_auto] md:items-end">
                 <Input label="Proxy URL" placeholder="socks5h://user:password@host:1080" value={entry.url} onChange={(event) => updateEntry(entry.id, { url: event.target.value })} />
-                <Input label="Label (optional)" placeholder="Residential VPS" value={entry.label || ""} onChange={(event) => updateEntry(entry.id, { label: event.target.value })} />
+                <Input label="Label (optional)" placeholder="Label" value={entry.label || ""} onChange={(event) => updateEntry(entry.id, { label: event.target.value })} />
                 <Toggle checked={entry.enabled} onChange={(enabled) => updateEntry(entry.id, { enabled })} label="Enabled" size="sm" />
                 <Button size="sm" variant="ghost" icon="delete" onClick={() => removePoolEntry(entry.id)} aria-label="Remove proxy" />
               </div>
@@ -325,7 +390,7 @@ export default function ProxyPoolsPage() {
           </div>
           <div className="rounded-xl border border-border-subtle p-3">
             <div className="flex items-center justify-between gap-2"><h3 className="text-sm font-semibold text-text-main">Batch import</h3><span className="text-xs text-text-muted">one URL per line; optional label after comma</span></div>
-            <textarea className="mt-2 min-h-24 w-full rounded-lg border border-border-subtle bg-surface-2 p-3 text-sm text-text-main outline-none focus:border-brand-500/40" placeholder={'socks5h://user:password@host:1080, Residential VPS\nhttp://user:password@host:8080, Backup'} value={batchText} onChange={(event) => setBatchText(event.target.value)} />
+            <textarea className="mt-2 min-h-24 w-full rounded-lg border border-border-subtle bg-surface-2 p-3 text-sm text-text-main outline-none focus:border-brand-500/40" placeholder={'socks5h://user:password@host:1080, Proxy 1\nhttp://user:password@host:8080, Proxy 2'} value={batchText} onChange={(event) => setBatchText(event.target.value)} />
             <Button className="mt-2" size="sm" variant="secondary" icon="playlist_add" onClick={importBatch} disabled={!batchText.trim()}>Import entries</Button>
           </div>
           <div className="flex gap-2 pt-1">

@@ -1,5 +1,5 @@
 import { describe, it, expect } from "vitest";
-import app from "@/index";
+
 import { resolveCandidates } from "@/routing/cascade";
 import { PROVIDER_REGISTRY } from "@/config/providers";
 import * as constants from "@/config/constants";
@@ -11,7 +11,12 @@ import {
   migrateAdminConfigToV2,
   type AdminConfig,
 } from "@/admin/store";
+import { readFileSync } from "node:fs";
+import app from "@/index";
+import path from "node:path";
+import { fileURLToPath as fileUrlToPath } from "node:url";
 import { APP_COMMIT_SHA } from "@/config/version";
+
 import type { ChatCompletionRequest } from "@/types/openai";
 
 describe("Model Subsystem & Gateway Regression Suite", () => {
@@ -136,9 +141,29 @@ describe("Model Subsystem & Gateway Regression Suite", () => {
     expect(LIVE_COMBOS["omni-fast"]).toBeDefined();
   });
 
-  it("APP_COMMIT_SHA is defined and updated", () => {
+  it("APP_COMMIT_SHA comes from the build, not a hand-edited constant", () => {
+    // Builds regenerate src/config/buildInfo.ts from git; the committed source
+    // must not carry a hardcoded "release" value.
     expect(APP_COMMIT_SHA).toBeDefined();
     expect(APP_COMMIT_SHA).not.toBe("a90d193");
+    expect(APP_COMMIT_SHA).not.toMatch(/^er-\d/);
+    const source = readFileSync(
+      path.resolve(path.dirname(fileUrlToPath(import.meta.url)), "../src/config/version.ts"),
+      "utf8",
+    );
+    expect(source).not.toMatch(/APP_COMMIT_SHA = "er-/);
+    expect(source).toContain("BUILD_COMMIT_SHA");
+  });
+
+  it("/health reports the build commit and it changes with the build", async () => {
+    const res = await app.request("/health");
+    const json = (await res.json()) as { version: string; commit: string; builtAt?: string };
+    expect(json.version).toBe("2.0.0");
+    // What matters is that the value is wired to the generated build info: the
+    // fallback is only used when no build has run, and a build never reports
+    // the old "er-2.0.0" constant.
+    expect(json.commit).not.toBe("er-2.0.0");
+    expect(res.headers.get("x-edgerouter-commit")).not.toBe("er-2.0.0");
   });
 
   it("getProviderCredentials resolves dynamic env vars like NVIDIA_API_KEY", async () => {

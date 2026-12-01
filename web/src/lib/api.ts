@@ -54,6 +54,99 @@ export async function apiFetch<T = any>(
   return data as T;
 }
 
+/**
+ * Sends a request whose response is newline-delimited JSON (one object per
+ * line) and invokes `onItem` for every line as soon as it arrives. Used by the
+ * streaming "Test Models" endpoint so rows update while the batch runs.
+ */
+export async function apiFetchNdjson<T = any>(
+  path: string,
+  options: RequestInit & { tokenOverride?: string } = {},
+  onItem: (item: T) => void
+): Promise<void> {
+  const { tokenOverride, headers, ...rest } = options;
+  const token = tokenOverride ?? getStoredToken();
+  const res = await fetch(path, {
+    ...rest,
+    headers: {
+      Accept: "application/x-ndjson",
+      ...(rest.body ? { "Content-Type": "application/json" } : {}),
+      ...(token ? { Authorization: `Bearer ${token}` } : {}),
+      ...(headers || {}),
+    },
+  });
+  if (!res.ok) {
+    if (res.status === 401 && !tokenOverride && onUnauthorizedHandler) {
+      onUnauthorizedHandler();
+    }
+    const data: any = await res.json().catch(() => ({}));
+    const msg = data?.error?.message || data?.error || `HTTP ${res.status}`;
+    throw new ApiError(typeof msg === "string" ? msg : JSON.stringify(msg), res.status);
+  }
+  const contentType = res.headers.get("content-type") || "";
+  if (!contentType.includes("ndjson") || !res.body) {
+    // Older servers answer with a single JSON document.
+    const data = (await res.json().catch(() => ({}))) as any;
+    for (const result of data?.results || []) onItem({ type: "result", result } as unknown as T);
+    return;
+  }
+  const reader = res.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = "";
+  for (;;) {
+    const { value, done } = await reader.read();
+    if (done) break;
+    buffer += decoder.decode(value, { stream: true });
+    let newline = buffer.indexOf("\n");
+    while (newline >= 0) {
+      const line = buffer.slice(0, newline).trim();
+      buffer = buffer.slice(newline + 1);
+      if (line) {
+        try {
+          onItem(JSON.parse(line) as T);
+        } catch {
+          // ignore malformed line
+        }
+      }
+      newline = buffer.indexOf("\n");
+    }
+  }
+  const tail = buffer.trim();
+  if (tail) {
+    try {
+      onItem(JSON.parse(tail) as T);
+    } catch {
+      // ignore
+    }
+  }
+}
+
+export interface SearchEngineInfo {
+  id: string;
+  name: string;
+  category: "search" | "fetch";
+  description: string;
+  requiresKey: boolean;
+  website?: string;
+  apiKeyUrl?: string;
+  notice?: string;
+  isActive: boolean;
+}
+
+export interface SearchConfigResponse {
+  ok: boolean;
+  activeProvider: string;
+  order: string[];
+  engines: SearchEngineInfo[];
+  example: {
+    endpoint: string;
+    method: string;
+    request: Record<string, unknown>;
+    curl: string;
+    sampleResponse: Record<string, unknown>;
+  };
+}
+
 export interface ProviderCredentialItem {
   id: string;
   index: number;

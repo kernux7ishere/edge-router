@@ -1,4 +1,4 @@
-import type { ButtonHTMLAttributes, ReactNode } from "react";
+import type { ButtonHTMLAttributes, ReactNode, Ref } from "react";
 import { cn } from "./cn";
 
 const variants = {
@@ -18,6 +18,8 @@ const sizes = {
 };
 
 export interface ButtonProps extends ButtonHTMLAttributes<HTMLButtonElement> {
+  /** React 19 passes `ref` as a prop, so no forwardRef is needed. */
+  ref?: Ref<HTMLButtonElement>;
   variant?: keyof typeof variants;
   size?: keyof typeof sizes;
   icon?: string;

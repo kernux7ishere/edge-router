@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import {
   apiFetch,
+  apiFetchNdjson,
   type AdminConfigResponse,
   type AntigravityAccount,
   type AntigravityStatusResponse,
@@ -8,6 +9,7 @@ import {
   type ProviderCredentialItem,
   type ProviderItem,
   type ProxyPool,
+  type SearchConfigResponse,
 } from "@web/lib/api";
 import { useI18n } from "@web/i18n";
 import { useToast } from "@web/lib/toast";
@@ -82,10 +84,28 @@ export default function ProviderDetailPage({
   const [testing, setTesting] = useState(false);
   const [testingModelId, setTestingModelId] = useState<string | null>(null);
   const [testResults, setTestResults] = useState<Record<string, ModelTestResult>>({});
+  const [disableFailedOpen, setDisableFailedOpen] = useState(false);
+  const [disablingFailed, setDisablingFailed] = useState(false);
+  const [searchConfig, setSearchConfig] = useState<SearchConfigResponse | null>(null);
+  const [searchQuery, setSearchQuery] = useState("");
+  const [searchTesting, setSearchTesting] = useState(false);
+  const [searchResult, setSearchResult] = useState<{
+    engine: string;
+    took_ms?: number;
+    results: Array<{ title: string; url: string; content: string }>;
+  } | null>(null);
   const [copiedModel, setCopiedModel] = useState("");
   const [batchToggling, setBatchToggling] = useState(false);
 
   const isAntigravity = providerId === "antigravity";
+
+  const loadSearchConfig = useCallback(async () => {
+    try {
+      setSearchConfig(await apiFetch<SearchConfigResponse>("/api/admin/search/config"));
+    } catch {
+      setSearchConfig(null);
+    }
+  }, []);
 
   const loadAll = useCallback(async () => {
     try {
@@ -102,6 +122,10 @@ export default function ProviderDetailPage({
   setKeyStrategy((provForKey?.keyStrategy as any) || "priority");
       if (agyRes) setAgyStatus(agyRes);
       onConfigLoaded?.(cfgRes);
+      const isSearchLike = cfgRes.providers.find((p) => p.id === providerId)?.providerType;
+      if (isSearchLike === "search" || isSearchLike === "fetch") {
+        void loadSearchConfig();
+      }
       const found = cfgRes.providers.find((p) => p.id === providerId);
       if (found) {
         setCustomBaseUrl(found.baseUrl || "");
@@ -112,7 +136,7 @@ export default function ProviderDetailPage({
     } finally {
       setLoading(false);
     }
-  }, [providerId, isAntigravity, notify, onConfigLoaded]);
+  }, [providerId, isAntigravity, notify, onConfigLoaded, loadSearchConfig]);
 
   useEffect(() => {
     setLoading(true);
@@ -440,26 +464,90 @@ export default function ProviderDetailPage({
     const singleModel = modelsToTest?.length === 1 ? modelsToTest[0] : null;
     if (singleModel) setTestingModelId(singleModel);
     else setTesting(true);
+    let total = 0;
+    let okCount = 0;
     try {
-      const res = await apiFetch<{ results: ModelTestResult[] }>(
+      // The endpoint streams one result per line, so each row's badge appears
+      // the moment its model finishes instead of after the whole batch.
+      await apiFetchNdjson<{ type: string; total?: number; result?: ModelTestResult; error?: string }>(
         `/api/admin/providers/${encodeURIComponent(provider.id)}/test-models`,
         {
           method: "POST",
           body: JSON.stringify(modelsToTest ? { models: modelsToTest } : {}),
-        }
+        },
+        (item) => {
+          if (item.type === "start") {
+            total = item.total ?? 0;
+            return;
+          }
+          if (item.type === "result" && item.result) {
+            const result = item.result;
+            total = Math.max(total, 1);
+            if (result.success) okCount += 1;
+            setTestResults((prev) => ({ ...prev, [result.model]: result }));
+          }
+        },
       );
-      const map: Record<string, ModelTestResult> = { ...testResults };
-      for (const r of res.results || []) {
-        map[r.model] = r;
-      }
-      setTestResults(map);
-      const okCount = (res.results || []).filter((r) => r.success).length;
-      notify("info", `Tested ${res.results?.length || 0} model(s): ${okCount} passed`);
+      notify("success", `Tested ${total} model(s): ${okCount} passed`);
     } catch (err: any) {
       notify("error", err.message || "Model test failed");
     } finally {
       setTesting(false);
       setTestingModelId(null);
+    }
+  };
+
+  /**
+   * Models whose last test failed for a reason retrying will not fix. Transient
+   * failures (timeouts, 429/quota, 5xx) are excluded: they can pass later.
+   */
+  const failedModelsForDisable = useMemo(() => {
+    const qualifying: ModelTestResult[] = [];
+    const transient: ModelTestResult[] = [];
+    for (const result of Object.values(testResults)) {
+      if (result.success) continue;
+      const isClientError = result.classification === "model_not_supported" || result.status === 400;
+      const isExplicitlyPermanent = result.classification === "model_not_found";
+      const isTransient =
+        result.classification === "timeout" ||
+        result.classification === "quota_exceeded" ||
+        result.status === 429 ||
+        result.status === 408 ||
+        result.status >= 500;
+      if (isTransient) transient.push(result);
+      else if (isExplicitlyPermanent || isClientError) qualifying.push(result);
+    }
+    return { qualifying, transient };
+  }, [testResults]);
+
+  const handleDisableFailedModels = async () => {
+    if (!provider) return;
+    const { qualifying } = failedModelsForDisable;
+    if (qualifying.length === 0) return;
+    setDisablingFailed(true);
+    try {
+      for (const result of qualifying) {
+        const model = result.model.startsWith(`${provider.id}/`)
+          ? result.model.slice(provider.id.length + 1)
+          : result.model;
+        await apiFetch("/api/admin/models/toggle", {
+          method: "POST",
+          body: JSON.stringify({ provider: provider.id, model, enabled: false }),
+        });
+      }
+      await loadAll();
+      // Drop the stale failure badges for the rows that are now disabled.
+      setTestResults((prev) => {
+        const next = { ...prev };
+        for (const result of qualifying) delete next[result.model];
+        return next;
+      });
+      setDisableFailedOpen(false);
+      notify("success", `Disabled ${qualifying.length} model(s)`);
+    } catch (err: any) {
+      notify("error", err.message || "Failed to disable models");
+    } finally {
+      setDisablingFailed(false);
     }
   };
 
@@ -525,6 +613,51 @@ export default function ProviderDetailPage({
     } finally {
       setBatchToggling(false);
     }
+  };
+
+  const activeSearchEngine = searchConfig?.activeProvider || "auto";
+  // `isSearchProvider` / `provider` are derived further down; keep this a
+  // plain comparison so it can be declared before them.
+  const isThisSearchActive = Boolean(provider) && activeSearchEngine === provider!.id;
+
+  const handleMakeActiveSearch = async () => {
+    if (!provider) return;
+    try {
+      await apiFetch("/api/admin/search", {
+        method: "POST",
+        body: JSON.stringify({ activeProvider: provider.id }),
+      });
+      await loadSearchConfig();
+      notify("success", `${provider.name} is now the active search engine`);
+    } catch (err: any) {
+      notify("error", err.message || "Failed to activate search engine");
+    }
+  };
+
+  const handleTestSearch = async () => {
+    if (!provider || !searchQuery.trim()) return;
+    setSearchTesting(true);
+    try {
+      const res = await apiFetch<{
+        ok: boolean;
+        engine: string;
+        took_ms?: number;
+        results: Array<{ title: string; url: string; content: string }>;
+      }>("/api/admin/search/test", {
+        method: "POST",
+        body: JSON.stringify({ query: searchQuery.trim(), provider: provider.id }),
+      });
+      setSearchResult({ engine: res.engine, took_ms: res.took_ms, results: res.results || [] });
+    } catch (err: any) {
+      notify("error", err.message || "Search test failed");
+    } finally {
+      setSearchTesting(false);
+    }
+  };
+
+  const handleClearSearchTest = () => {
+    setSearchQuery("");
+    setSearchResult(null);
   };
 
   const handleCopyModel = async (modelId: string) => {
@@ -779,7 +912,7 @@ export default function ProviderDetailPage({
                   return (
                     <div
                       key={acc.id}
-                      className={`flex flex-col sm:flex-row sm:items-center justify-between gap-3 px-3.5 py-3 ${
+                      className={`flex flex-row items-center justify-between gap-2 sm:gap-3 px-3 sm:px-3.5 py-3 ${
                         isEnabled ? "" : "opacity-60"
                       }`}
                     >
@@ -816,7 +949,7 @@ export default function ProviderDetailPage({
                             </span>
                           </button>
                         </div>
-                        <ProviderIcon providerId="antigravity" size={28} />
+                        <ProviderIcon providerId="antigravity" size={24} className="hidden sm:block" />
                         <div className="min-w-0">
                           <div className="flex items-center gap-2 flex-wrap">
                             <span className="text-sm font-medium text-text-main truncate">
@@ -833,7 +966,7 @@ export default function ProviderDetailPage({
                           </div>
                         </div>
                       </div>
-                      <div className="flex items-center gap-1.5 shrink-0 self-end sm:self-center">
+                      <div className="flex shrink-0 items-center gap-0.5 sm:gap-1.5 self-center">
                         <Toggle
                           size="sm"
                           checked={isEnabled}
@@ -898,7 +1031,7 @@ export default function ProviderDetailPage({
                 {sortedCredentials.map((cred, pos) => (
                   <div
                     key={cred.id}
-                    className={`flex flex-col sm:flex-row sm:items-center justify-between gap-3 px-3.5 py-2.5 ${
+                    className={`flex flex-row items-center justify-between gap-2 sm:gap-3 px-3 sm:px-3.5 py-2.5 ${
                       cred.enabled ? "" : "opacity-60"
                     }`}
                   >
@@ -938,7 +1071,7 @@ export default function ProviderDetailPage({
                       <span className="material-symbols-outlined text-[18px] text-text-muted shrink-0">
                         key
                       </span>
-                      <div className="min-w-0">
+                      <div className="min-w-0 overflow-hidden">
                         <div className="flex items-center gap-2 flex-wrap">
                           <span className="text-sm font-medium text-text-main truncate">
                             {cred.name}
@@ -969,7 +1102,7 @@ export default function ProviderDetailPage({
                       </div>
                     </div>
 
-                    <div className="flex items-center gap-1.5 shrink-0 self-end sm:self-center">
+                    <div className="flex shrink-0 items-center gap-0.5 sm:gap-1.5 self-center">
                       <Toggle
                         size="sm"
                         checked={cred.enabled}
@@ -1046,17 +1179,15 @@ export default function ProviderDetailPage({
       </Card>
 
       {/* Endpoint Card — search/fetch providers use fixed upstreams, except
-          self-hosted SearXNG and Jina Reader (optional custom base URL). */}
-      {(!isSearchProvider || provider.id === "searxng" || provider.id === "jina-reader") && (
+          Jina Reader (optional self-hosted/custom base URL). */}
+      {(!isSearchProvider || provider.id === "jina-reader") && (
       <Card title={t("providers.endpoint")} icon="link">
         <div className="flex flex-col gap-4">
           <Input
             label={
-              provider.id === "searxng"
-                ? "SearXNG Instance URL"
-                : provider.id === "jina-reader"
-                  ? "Jina Reader Base URL"
-                  : t("providers.customEndpointLabel")
+              provider.id === "jina-reader"
+                ? "Jina Reader Base URL"
+                : t("providers.customEndpointLabel")
             }
             placeholder={provider.defaultBaseUrl || "https://api.example.com/v1"}
             hint={provider.defaultBaseUrl ? `Default: ${provider.defaultBaseUrl}` : undefined}
@@ -1200,6 +1331,152 @@ export default function ProviderDetailPage({
       </Card>
       )}
 
+      {/* Web Search / Web Fetch configuration (search & fetch providers only) */}
+      {isSearchProvider && (
+        <Card
+          title={t("providers.searchConfigTitle")}
+          icon="travel_explore"
+          action={
+            <Button
+              size="sm"
+              variant={isThisSearchActive ? "secondary" : "primary"}
+              icon={isThisSearchActive ? "check_circle" : "offline_pin"}
+              onClick={handleMakeActiveSearch}
+              disabled={isThisSearchActive}
+            >
+              {isThisSearchActive ? t("providers.searchActive") : t("providers.makeActiveSearch")}
+            </Button>
+          }
+        >
+          <div className="flex flex-col gap-4 text-sm">
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+              <div className="rounded-xl border border-border-subtle bg-surface-2/40 px-3 py-2">
+                <p className="text-[11px] uppercase tracking-wide text-text-muted">
+                  {provider.category === "fetch" ? t("providers.searchModeFetch") : t("providers.searchModeSearch")}
+                </p>
+                <p className="mt-1 font-mono text-xs text-text-main">
+                  {provider.category === "fetch" ? "POST /v1/web/fetch" : "POST /v1/search"}
+                </p>
+              </div>
+              <div className="rounded-xl border border-border-subtle bg-surface-2/40 px-3 py-2">
+                <p className="text-[11px] uppercase tracking-wide text-text-muted">
+                  {t("providers.searchActiveEngine")}
+                </p>
+                <p className="mt-1 flex flex-wrap items-center gap-1.5 text-xs text-text-main">
+                  <span className="font-medium">
+                    {searchConfig?.engines.find((e) => e.id === activeSearchEngine)?.name || "Auto (cascade)"}
+                  </span>
+                  {isThisSearchActive && (
+                    <Badge variant="success" size="sm">
+                      {t("common.active")}
+                    </Badge>
+                  )}
+                </p>
+              </div>
+              <div className="rounded-xl border border-border-subtle bg-surface-2/40 px-3 py-2">
+                <p className="text-[11px] uppercase tracking-wide text-text-muted">
+                  {t("providers.searchCascade")}
+                </p>
+                <p className="mt-1 text-xs text-text-main">
+                  {searchConfig?.order.join(" → ") || "tavily → exa → firecrawl → serper"}
+                </p>
+              </div>
+            </div>
+
+            {(provider.apiKeyUrl || provider.website) && (
+              <p className="text-xs text-text-muted">
+                {t("providers.searchPricingHint")}{" "}
+                {provider.apiKeyUrl && (
+                  <a className="text-primary underline" href={provider.apiKeyUrl} target="_blank" rel="noreferrer">
+                    {t("providers.getApiKey")}
+                  </a>
+                )}
+                {provider.website && (
+                  <>
+                    {" · "}
+                    <a className="text-primary underline" href={provider.website} target="_blank" rel="noreferrer">
+                      {t("providers.website")}
+                    </a>
+                  </>
+                )}
+              </p>
+            )}
+
+            {searchConfig?.example && (
+              <div className="flex flex-col gap-2">
+                <div className="flex items-center justify-between">
+                  <p className="text-xs font-semibold uppercase tracking-wide text-text-muted">
+                    {t("providers.searchExample")}
+                  </p>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      void navigator.clipboard.writeText(searchConfig.example.curl);
+                      notify("success", t("common.copied"));
+                    }}
+                    className="inline-flex items-center gap-1 text-[11px] text-text-muted hover:text-text-main cursor-pointer"
+                  >
+                    <span className="material-symbols-outlined text-[14px]">content_copy</span>
+                    {t("common.copy")}
+                  </button>
+                </div>
+                <pre className="overflow-auto rounded-xl border border-border-subtle bg-bg p-3 text-[11px] leading-relaxed font-mono text-text-main whitespace-pre-wrap break-all">
+                  {searchConfig.example.curl}
+                </pre>
+              </div>
+            )}
+
+            <div className="flex flex-col gap-2 pt-2 border-t border-border-subtle">
+              <p className="text-xs font-semibold uppercase tracking-wide text-text-muted">
+                {t("settings.testSearch")}
+              </p>
+              <div className="flex flex-col sm:flex-row gap-2">
+                <Input
+                  className="flex-1"
+                  placeholder={t("settings.testQueryPlaceholder")}
+                  value={searchQuery}
+                  onChange={(e) => setSearchQuery(e.target.value)}
+                />
+                <div className="flex gap-2">
+                  <Button
+                    variant="secondary"
+                    icon="search"
+                    onClick={handleTestSearch}
+                    loading={searchTesting}
+                    disabled={!searchQuery.trim()}
+                  >
+                    {t("settings.testSearch")}
+                  </Button>
+                  {(searchResult || searchQuery) && (
+                    <Button variant="ghost" onClick={handleClearSearchTest}>
+                      {t("settings.clearTestResults")}
+                    </Button>
+                  )}
+                </div>
+              </div>
+              {searchResult && (
+                <div className="p-3 rounded-xl bg-bg border border-border-subtle flex flex-col gap-2">
+                  <div className="flex items-center gap-2 text-xs text-text-muted">
+                    <Badge variant="primary" size="sm">
+                      {searchResult.engine}
+                    </Badge>
+                    {searchResult.took_ms !== undefined && <span>{searchResult.took_ms}ms</span>}
+                    <span>· {searchResult.results.length} result(s)</span>
+                  </div>
+                  {searchResult.results.map((r, i) => (
+                    <div key={i} className="text-xs border-t border-border-subtle pt-2 first:border-t-0 first:pt-0">
+                      <div className="font-semibold text-text-main">{r.title}</div>
+                      <div className="font-mono text-[11px] text-primary truncate">{r.url}</div>
+                      <p className="text-text-muted line-clamp-2 mt-0.5">{r.content}</p>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          </div>
+        </Card>
+      )}
+
       {/* Available Models Card — search/fetch providers have no models. */}
       {!isSearchProvider && (
       <Card
@@ -1230,6 +1507,20 @@ export default function ProviderDetailPage({
               >
                 {t("providers.testModels")}
               </Button>
+              {failedModelsForDisable.qualifying.length > 0 && (
+                <Button
+                  size="sm"
+                  variant="secondary"
+                  icon="block"
+                  onClick={() => setDisableFailedOpen(true)}
+                  disabled={testing || disablingFailed}
+                  className="text-red-500"
+                >
+                  {t("providers.disableFailedModels", {
+                    count: failedModelsForDisable.qualifying.length,
+                  })}
+                </Button>
+              )}
               {(provider.allModels || provider.models || []).length > 0 && (
                 <>
                   <Button
@@ -1480,6 +1771,50 @@ export default function ProviderDetailPage({
           </div>
         </Modal>
       )}
+
+      {/* Disable models that failed the last test */}
+      <Modal
+        isOpen={disableFailedOpen}
+        onClose={() => setDisableFailedOpen(false)}
+        title={t("providers.disableFailedTitle")}
+        size="lg"
+      >
+        <div className="flex flex-col gap-3 text-sm">
+          <p className="text-text-muted">{t("providers.disableFailedIntro")}</p>
+          <div className="max-h-64 overflow-y-auto rounded-xl border border-border-subtle divide-y divide-border-subtle">
+            {failedModelsForDisable.qualifying.map((result) => (
+              <div key={result.model} className="flex items-center justify-between gap-2 px-3 py-2">
+                <code className="min-w-0 truncate text-xs font-mono text-text-main">{result.model}</code>
+                <Badge variant="error" size="sm">
+                  {result.status} {result.classification}
+                </Badge>
+              </div>
+            ))}
+          </div>
+          {failedModelsForDisable.transient.length > 0 && (
+            <div className="rounded-xl border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-xs text-amber-600 dark:text-amber-400">
+              <p className="font-medium">{t("providers.disableFailedTransient")}</p>
+              <ul className="mt-1 space-y-0.5 font-mono">
+                {failedModelsForDisable.transient.map((result) => (
+                  <li key={result.model}>
+                    {result.model} — {result.status} {result.classification}
+                  </li>
+                ))}
+              </ul>
+            </div>
+          )}
+          <div className="flex justify-end gap-2 pt-1">
+            <Button variant="ghost" onClick={() => setDisableFailedOpen(false)}>
+              {t("common.cancel")}
+            </Button>
+            <Button variant="danger" onClick={handleDisableFailedModels} loading={disablingFailed}>
+              {t("providers.disableFailedConfirm", {
+                count: failedModelsForDisable.qualifying.length,
+              })}
+            </Button>
+          </div>
+        </div>
+      </Modal>
 
       {/* Delete Custom Provider Confirm */}
       <ConfirmModal

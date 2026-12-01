@@ -36,7 +36,8 @@ import { resolveAntigravityEgress } from "./config/antigravityEgress";
 import { executeMcpTool, handleMcpSse, MCP_TOOLS_LIST } from "./mcp/server";
 import { adminRouter } from "./admin/routes";
 import { fromBase64, getStoredProviderIcon } from "./admin/providerIcons";
-import { APP_VERSION, APP_COMMIT_SHA } from "./config/version";
+import { APP_VERSION, APP_COMMIT_SHA, APP_BUILD_TIME } from "./config/version";
+import { BUILD_COMMIT_FULL } from "./config/buildInfo";
 import {
   extractBearer,
   resolvePrincipal,
@@ -168,6 +169,8 @@ app.get("/health", (c) =>
     version: APP_VERSION,
     commit: APP_COMMIT_SHA,
     architecture: "Cloudflare Workers Serverless",
+    commitFull: BUILD_COMMIT_FULL,
+    builtAt: APP_BUILD_TIME,
     timestamp: new Date().toISOString(),
   })
 );
@@ -433,11 +436,14 @@ app.post("/v1/search", async (c) => {
 app.post("/v1/web/fetch", async (c) => {
   try {
     const cfg = await getAdminConfigShared(c.env);
+    // Single source of truth: the Jina Reader provider switch under
+    // Providers → Web Fetch (Settings no longer has a duplicate toggle).
     const providerEnabled = cfg.providerStates?.["jina-reader"]?.enabled !== false;
-    const globalEnabled =
-      cfg.gatewaySettings?.enableJinaReader ?? c.env.ENABLE_JINA_READER !== "false";
-    if (!providerEnabled || !globalEnabled) {
-      return c.json({ error: { message: "Web fetch (Jina Reader) is disabled in Settings." } }, 404);
+    if (!providerEnabled) {
+      return c.json(
+        { error: { message: "Web fetch is disabled: enable the Jina Reader provider in Providers → Web Fetch." } },
+        404
+      );
     }
     const body = (await c.req.json()) as { url: string };
     if (!body.url) return c.json({ error: { message: "Parameter 'url' is required" } }, 400);
