@@ -12,6 +12,7 @@ import {
 import { executeResponsesUpstream } from "./responses";
 import { aggregateOpenAISseToJson } from "./sseAggregate";
 import type { ChatCompletionRequest } from "@/types/openai";
+import type { EnvBindings } from "@/types/provider";
 
 export function parseCredentialPayload(raw: string): {
   token: string;
@@ -182,7 +183,8 @@ export async function executeOpenAICompatible(
   signal?: AbortSignal,
   proxyUrl?: string,
   upstreamProxyUrl?: string,
-  rawBody?: string
+  rawBody?: string,
+  env?: EnvBindings
 ): Promise<Response> {
   providerId = normalizeProviderId(providerId);
   const provider = getProviderConfig(providerId);
@@ -230,28 +232,35 @@ export async function executeOpenAICompatible(
     }
     const compatReasoningEffort = geminiCompatReasoningEffort(cleanModel, request.reasoning_effort);
 
-    const res = await proxiedFetch(url, {
-      method: "POST",
-      headers: useOpenAICompat
-        ? { "Content-Type": "application/json", Authorization: `Bearer ${token}` }
-        : { "Content-Type": "application/json" },
-      body: JSON.stringify(
-        useOpenAICompat
-          ? {
-              ...request,
-              model: cleanModel,
-              reasoning_effort: compatReasoningEffort,
-              routing_strategy: undefined,
-              output_style: undefined,
-              enable_search: undefined,
-              search_provider: undefined,
-              fallbacks: undefined,
-              compression: undefined,
-            }
-          : geminiBody
-      ),
-      signal,
-    }, proxyUrl, upstreamProxyUrl);
+    const res = await (() => {
+      const init: RequestInit = {
+        method: "POST",
+        headers: useOpenAICompat
+          ? { "Content-Type": "application/json", Authorization: `Bearer ${token}` }
+          : { "Content-Type": "application/json" },
+        body: JSON.stringify(
+          useOpenAICompat
+            ? {
+                ...request,
+                model: cleanModel,
+                reasoning_effort: compatReasoningEffort,
+                routing_strategy: undefined,
+                output_style: undefined,
+                enable_search: undefined,
+                search_provider: undefined,
+                fallbacks: undefined,
+                compression: undefined,
+              }
+            : geminiBody
+        ),
+        signal,
+      };
+      // No manual relay/proxy -> use the dedicated US-egress Worker when bound.
+      if (!proxyUrl && !upstreamProxyUrl && env?.GEMINI_EGRESS) {
+        return env.GEMINI_EGRESS.fetch(url, init);
+      }
+      return proxiedFetch(url, init, proxyUrl, upstreamProxyUrl);
+    })();
 
     if (!res.ok) {
       const errText = await res.text();

@@ -402,20 +402,26 @@ export async function tryLargeBodyFastPath(
   }
 
   const { relayUrl, upstreamProxyUrl } = resolveRequestProxy(adminCfg, providerId, credential);
+  // No manual relay/proxy -> use the dedicated US-egress Worker when bound.
+  // This is what avoids Google's "User location is not supported" error from
+  // Hong Kong colos without running a VPS egress proxy.
+  const geminiEgress =
+    providerId === "gemini" && !relayUrl && !upstreamProxyUrl
+      ? env.GEMINI_EGRESS
+      : undefined;
   const timeoutMs = boundedInt(env.CASCADE_TIMEOUT_MS, 45000, 5000, 120000);
   const response = await withDeadline(
-    (signal) =>
-      proxiedFetch(
-        endpoint,
-        {
-          method: "POST",
-          headers,
-          body: body.makeBody(targetModel),
-          signal,
-        },
-        relayUrl,
-        upstreamProxyUrl,
-      ),
+    (signal) => {
+      const init: RequestInit = {
+        method: "POST",
+        headers,
+        body: body.makeBody(targetModel),
+        signal,
+      };
+      return geminiEgress
+        ? geminiEgress.fetch(endpoint, init)
+        : proxiedFetch(endpoint, init, relayUrl, upstreamProxyUrl);
+    },
     timeoutMs,
   );
 

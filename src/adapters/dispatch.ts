@@ -140,6 +140,7 @@ export async function executeProviderRequest(opts: {
     signal,
     proxyUrl,
     upstreamProxyUrl,
-    rawBody
+    rawBody,
+    env
   );
 }

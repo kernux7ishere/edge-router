@@ -1,0 +1,17 @@
+name = "gemini-egress"
+main = "index.ts"
+compatibility_date = "2025-02-24"
+
+# Keep the egress Worker private: only edge-router reaches it via the
+# GEMINI_EGRESS service binding.
+workers_dev = false
+
+[placement]
+# Explicit region hint for the egress IP. Deploy from an account/plan that
+# supports region hints; if Wrangler rejects `region`, replace this block with:
+#
+# [placement]
+# mode = "smart"
+#
+# Smart Placement is a best-effort alternative and may still run in APAC.
+region = "gcp:us-east4"

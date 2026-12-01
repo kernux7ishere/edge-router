@@ -109,7 +109,10 @@ async function describeImageWithVision(imageUrl: string, env: EnvBindings): Prom
     undefined,
     undefined,
     undefined,
-    adminCfg?.providerProxyUrls?.["gemini"]
+    adminCfg?.providerProxyUrls?.["gemini"],
+    undefined,
+    undefined,
+    env
   );
   if (!res.ok) return "Unable to transcribe image.";
 
