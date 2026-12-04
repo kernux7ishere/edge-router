@@ -263,6 +263,45 @@ describe("read path routing", () => {
     expect(readPathStats().legacyFallbacks).toBeGreaterThan(0);
   });
 
+  for (const [label, prefix] of [
+    ["model at the head", true],
+    ["model at the tail", false],
+  ] as const) {
+    it(`forwards a >100 KB rerank body whole (${label})`, async () => {
+      const { env, data } = createMockEnv();
+      await seedRoute(env, data);
+      // ~140 KB of documents: well past the 64 KB head window and split into
+      // many chunks, like a real >64 KB upload.
+      const documents = Array.from({ length: 4000 }, (_, i) => `doc-${i}-${"y".repeat(30)}`);
+      const payload = prefix
+        ? JSON.stringify({ model: "rerank-model", query: "q", documents })
+        : JSON.stringify({ query: "q", documents, model: "rerank-model" });
+      expect(payload.length).toBeGreaterThan(100_000);
+      const runs: Array<{ model: string; input: any }> = [];
+      const envWithAI = {
+        ...env,
+        AI: {
+          run: async (model: string, input: any) => {
+            runs.push({ model, input });
+            return { response: [] };
+          },
+        },
+      } as unknown as EnvBindings;
+
+      const res = await app.request(
+        "/v1/rerank",
+        { method: "POST", headers: auth, body: payload },
+        envWithAI,
+      );
+      expect(res.status).toBe(200);
+      expect(res.headers.get("x-edgerouter-route")).toBe("1");
+      // The whole body reached the upstream: no chunk was cut by the peek.
+      expect(runs).toHaveLength(1);
+      expect(runs[0].input.documents).toEqual(documents);
+      expect(JSON.stringify(runs[0].input).length).toBe(payload.length);
+    });
+  }
+
   it("passes a native rerank payload straight to the Workers AI binding", async () => {
     const { env, data } = createMockEnv();
     await seedRoute(env, data);

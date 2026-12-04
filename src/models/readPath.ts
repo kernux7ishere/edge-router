@@ -107,7 +107,9 @@ async function planChatRoute(c: Context<{ Bindings: EnvBindings; Variables: Vari
     legacyFallbacks++;
     return null;
   }
-  const { model } = await peekModelName(copy);
+  // This body is never forwarded (the legacy pipeline keeps the original
+  // request), so stop reading the clone as soon as the name is known.
+  const { model } = await peekModelName(copy, { cancelAfterPeek: true });
   if (!model) {
     legacyFallbacks++;
     return null;

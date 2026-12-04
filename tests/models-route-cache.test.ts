@@ -191,15 +191,42 @@ describe("model name without parsing the body", () => {
     expect(forwarded).toBe(text);
   });
 
-  it("releases the clone reader after a successful peek", async () => {
-    const text = JSON.stringify({ model: "m", messages: [{ role: "user", content: "x".repeat(5000) }] });
-    const request = new Request("https://x/v1/chat/completions", { method: "POST", body: text });
-    const clone = request.clone();
-    const { model, body } = await peekModelName(clone, { headBytes: 64, tailBytes: 64 });
+  it("forwards the whole payload when the peek does not opt into cancelling", async () => {
+    // The non-chat endpoints send this body upstream: the model is at the head
+    // and the >64 KB tail must survive the peek.
+    const text = JSON.stringify({ model: "m", messages: [{ role: "user", content: "x".repeat(90_000) }] });
+    const { model, forwarded } = await peek(text, 64, 64);
     expect(model).toBe("m");
-    // The reader is released (not locked) right after the peek.
-    expect(clone.body!.locked).toBe(false);
-    expect(await new Response(body!).text()).toBe(text);
+    expect(forwarded).toBe(text);
+  });
+
+  it("cancels the stream and cuts the replay only with cancelAfterPeek", async () => {
+    const cancels: string[] = [];
+    const proto = ReadableStream.prototype as unknown as {
+      getReader(this: ReadableStream): ReadableStreamDefaultReader<Uint8Array>;
+    };
+    const origGetReader = proto.getReader;
+    const spy = vi.spyOn(proto, "getReader").mockImplementation(function (this: ReadableStream) {
+      const reader = origGetReader.call(this);
+      const origCancel = reader.cancel.bind(reader);
+      reader.cancel = (reason?: unknown) => {
+        cancels.push(String(reason ?? ""));
+        return origCancel(reason);
+      };
+      return reader;
+    });
+    try {
+      // The chat plan keeps the original request: the clone is cancelled as soon
+      // as the name is known and the (unused) replay ends with an error.
+      const text = JSON.stringify({ model: "m", messages: [{ role: "user", content: "x".repeat(90_000) }] });
+      const request = new Request("https://x/v1/chat/completions", { method: "POST", body: text });
+      const { model, body } = await peekModelName(request, { cancelAfterPeek: true });
+      expect(model).toBe("m");
+      expect(cancels.length).toBeGreaterThan(0);
+      await expect(new Response(body!).text()).rejects.toThrow("peek_body_truncated");
+    } finally {
+      spy.mockRestore();
+    }
   });
 
   it("finds a model that sits after a large message", async () => {

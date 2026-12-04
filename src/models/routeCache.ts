@@ -359,12 +359,18 @@ const KEY_MODEL = '"model"';
  * Extracts the top-level `"model"` value from a bounded head window and, when
  * absent, from a tail window of the body — without `JSON.parse` of the payload.
  *
- * Returns `{ model, body }` where `body` is a stream that replays the chunks
- * already consumed (the caller must forward `body`, not the original request).
+ * Returns `{ model, body }` where `body` is a stream that yields the whole
+ * payload (the bytes the peek consumed, then the rest of `request.body`): the
+ * caller must forward `body`, not the original request.
+ *
+ * `cancelAfterPeek` is opt-in: set it only when the caller never forwards the
+ * body (chat planning peeks a `clone()` and keeps the original), so the peek
+ * can cancel the rest instead of reading it to EOF. With it unset the body is
+ * read whole — the non-chat endpoints forward it upstream.
  */
 export async function peekModelName(
   request: Request,
-  options: { headBytes?: number; tailBytes?: number } = {},
+  options: { headBytes?: number; tailBytes?: number; cancelAfterPeek?: boolean } = {},
 ): Promise<{ model: string | null; body: ReadableStream<Uint8Array> | null }> {
   // 64 KB matches `src/routing/largeBody.ts`: a long `tools` array at the start
   // of the JSON must not push the `"model"` key past the head window.
@@ -392,41 +398,51 @@ export async function peekModelName(
   }
 
   if (!found) {
-    if (!head) head = decoder.decode(concat(chunks));
-    found = readModelValue(head);
+    // The key can straddle the head window: scan the whole text held so far.
+    found = readModelValue(decoder.decode(concat(chunks)));
   }
   if (found) {
-    // `planChatRoute()` never forwards this body: stop the clone immediately so
-    // the `tee()` side of `request.clone()` stops buffering the payload.
-    stopReader(reader);
-    try {
-      await reader.cancel();
-    } catch {
-      // already released / errored
+    // Only the chat plan opts in: it never forwards this body, so the `tee()`
+    // side of `request.clone()` must stop buffering the payload. Otherwise the
+    // remaining chunks are kept for `replay()` (non-chat endpoints send them).
+    const stop = options.cancelAfterPeek === true;
+    if (stop) {
+      cancelReader(reader);
+    } else {
+      // Read the rest here: `replay()` only serves bytes the peek already holds.
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (value?.byteLength) chunks.push(value);
+      }
+      stopReader(reader);
     }
-    return { model: found, body: replay(chunks, reader) };
+    return { model: found, body: replay(chunks, stop) };
   }
 
-  // The name sits after the head window: keep only the tail in memory. The
-  // head chunks stay (the body is replayed), the rest is released in slices to
-  // bound memory on a 128 MB isolate.
+  // The name sits after the head window. `chunks` already holds the head; the
+  // rest is streamed into `rest` while only the tail window stays decoded.
+  // `cut` (cancelAfterPeek) keeps just the head — the caller never forwards it.
+  const cut = options.cancelAfterPeek === true;
+  const rest: Uint8Array[] = [];
   const tail: Uint8Array[] = [];
   let tailBytes = 0;
   for (;;) {
     const { done, value } = await reader.read();
     if (done) break;
     if (!value?.byteLength) continue;
-    chunks.push(value);
+    if (!cut) rest.push(value);
     tail.push(value);
     tailBytes += value.byteLength;
+    // The head's last chunk can be part of the window too: keep it once.
     while (tailBytes > tailLimit && tail.length > 1) {
-      tailBytes -= tail[0].byteLength;
-      tail.shift();
+      tailBytes -= tail.shift()!.byteLength;
     }
   }
-  const tailText = decoder.decode(concat(tail));
-  const model = readModelValue(tailText);
   stopReader(reader);
+  // The scanner needs the payload from the root `{`: the name can follow a
+  // large array, so decoding only the window would start mid-structure.
+  const model = readModelValue(decoder.decode(concat([...chunks, ...tail])));
   if (!model) {
     try {
       await reader.cancel();
@@ -435,7 +451,9 @@ export async function peekModelName(
     }
     return { model: null, body: null };
   }
-  return { model, body: replay(chunks, reader) };
+  if (cut) return { model, body: replay(chunks, true) };
+  // Non-chat endpoints forward the whole payload: the rest is already read.
+  return { model, body: replay([...chunks, ...rest], false) };
 }
 
 /**
@@ -539,13 +557,12 @@ export function scanModel(text: string): ModelScan {
   return inString ? { kind: "incomplete" } : { kind: "none" };
 }
 
-/** Extracts the `model` from a multipart body window (`name="model"`). */
-/** Consumed chunks by a reader the peek stopped (the stream is abandoned). */
-const stoppedPeekReaders = new WeakSet<ReadableStreamDefaultReader<Uint8Array>>();
+/** Readers the peek drained to EOF or cancelled. */
+const peekedReaders = new WeakSet<ReadableStreamDefaultReader<Uint8Array>>();
 
-/** Releases the clone's lock; a pending `cancel()` then flushes the tee. */
+/** Releases the reader's lock (a drained or cancelled stream). */
 function stopReader(reader: ReadableStreamDefaultReader<Uint8Array>) {
-  stoppedPeekReaders.add(reader);
+  peekedReaders.add(reader);
   try {
     reader.releaseLock();
   } catch {
@@ -553,41 +570,31 @@ function stopReader(reader: ReadableStreamDefaultReader<Uint8Array>) {
   }
 }
 
+/** Releases the reader's lock and cancels the stream (flushes a `tee()` side). */
+function cancelReader(reader: ReadableStreamDefaultReader<Uint8Array>) {
+  stopReader(reader);
+  void reader.cancel().catch(() => {});
+}
+
 /**
- * A body that yields the chunks consumed by the peek (plus the rest of the
- * clone when the peek stopped early). Once the peek stopped the reader, the
- * prefetched chunks are all the bytes needed, so the stream closes.
+ * A body made of the chunks the peek already read. With `cut` the peek stopped
+ * early (chat, which never forwards the body): the stream errors instead of
+ * ending silently, so a truncated payload is never forwarded as if it were
+ * whole.
  */
-function replay(
-  chunks: Uint8Array[],
-  reader: ReadableStreamDefaultReader<Uint8Array>,
-): ReadableStream<Uint8Array> {
+function replay(chunks: Uint8Array[], cut = false): ReadableStream<Uint8Array> {
   let index = 0;
-  let finished = false;
-  const close = (controller: ReadableStreamDefaultController<Uint8Array>) => {
-    if (finished) return;
-    finished = true;
-    controller.close();
-  };
   return new ReadableStream<Uint8Array>({
-    async pull(controller) {
+    pull(controller) {
       if (index < chunks.length) {
         controller.enqueue(chunks[index++]);
         return;
       }
-      if (finished) return;
-      if (stoppedPeekReaders.has(reader)) return close(controller);
-      const { done, value } = await reader.read();
-      if (done) {
-        stopReader(reader);
-        return close(controller);
+      if (cut) {
+        controller.error(new Error("peek_body_truncated"));
+        return;
       }
-      if (value?.byteLength) controller.enqueue(value);
-    },
-    cancel(reason) {
-      finished = true;
-      stopReader(reader);
-      void reader.cancel(reason).catch(() => {});
+      controller.close();
     },
   });
 }
