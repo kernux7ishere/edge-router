@@ -34,6 +34,9 @@ import {
 import { resolveAntigravityEgress } from "./config/antigravityEgress";
 import { executeMcpTool, handleMcpSse, MCP_TOOLS_LIST } from "./mcp/server";
 import { adminRouter } from "./admin/routes";
+import { handleRoutedRequest } from "./models/readPath";
+import { buildModelsBody, buildModelsBodyForKinds, parseListKinds } from "./models/routeCache";
+import { readSynced } from "./models/compile";
 import { fromBase64, getStoredProviderIcon } from "./admin/providerIcons";
 import { APP_VERSION, APP_COMMIT_SHA, APP_BUILD_TIME } from "./config/version";
 import { BUILD_COMMIT_FULL } from "./config/buildInfo";
@@ -62,6 +65,8 @@ import type { SearchRequest } from "./types/search";
 type Variables = {
   principal: import("./admin/auth").AuthPrincipal;
   adminConfig: import("./admin/store").AdminConfig;
+  /** Provider order resolved from a compiled route (chat path). */
+  routePlan: import("./routing/cascade").RouteDispatchPlan;
 };
 const app = new Hono<{ Bindings: EnvBindings; Variables: Variables }>();
 
@@ -121,6 +126,15 @@ app.use("/v1/*", async (c, next) => {
   return next();
 });
 
+// Compiled-route read path (models with a `model:route:*` entry). It returns
+// null for every request it does not own, and those fall through to the legacy
+// handlers below unchanged.
+app.use("/v1/*", async (c, next) => {
+  const routed = await handleRoutedRequest(c as any);
+  if (routed) return routed;
+  return next();
+});
+
 // AUTH MIDDLEWARE — /api/oauth/* (admin-only, except browser redirect callback)
 app.use("/api/oauth/*", async (c, next) => {
   if (c.req.path === "/api/oauth/antigravity/callback") return next();
@@ -176,6 +190,32 @@ app.get("/health", (c) =>
 
 // GET /v1/models
 app.get("/v1/models", async (c) => {
+  // Compiled routes own the list when the store has it (single KV read, cached
+  // 60 s per isolate); otherwise the legacy catalog below is used.
+  const kv = c.env.OMNI_KEYS as unknown as import("./models/dict").DictKv | undefined;
+  const kinds = parseListKinds(c.req.query("kind"));
+  if (kv && kinds) {
+    let ctxWaiter: { waitUntil(p: Promise<unknown>): void } | undefined;
+    try {
+      ctxWaiter = c.executionCtx;
+    } catch {
+      ctxWaiter = undefined;
+    }
+    // Compiled lists are authoritative only after a built-in Sync (`model:synced`).
+    const synced = await readSynced(kv);
+    const raw = synced ? await kv.get(`model:list:${kinds[0]}`) : null;
+    if (raw !== null) {
+      return new Response(await buildModelsBodyForKinds(kv, kinds, ctxWaiter), {
+        headers: { "Content-Type": "application/json", "X-EdgeRouter-Models": "routes" },
+      });
+    }
+    // Not synced yet: `?kind=` (except `all`) compares against compiled lists,
+    // so an empty answer must not hide legacy models. Fall through instead.
+    if (kinds[0] !== "all" && synced) {
+      return c.json({ object: "list", data: [] });
+    }
+  }
+
   const adminCfg = c.get("adminConfig") ?? (await getAdminConfigShared(c.env));
   const principal = c.get("principal") as import("./admin/auth").AuthPrincipal | null | undefined;
 
@@ -306,6 +346,19 @@ app.post("/v1/chat/completions", async (c) => {
       );
     }
 
+    if (typeof body.model !== "string" || !body.model.trim()) {
+      return Response.json(
+        {
+          error: {
+            message: "A top-level \"model\" field is required.",
+            type: "invalid_request_error",
+            code: "model_required",
+          },
+        },
+        { status: 400 }
+      );
+    }
+
     if (principal && body.model && !isRequestModelAllowed(body.model, adminCfg, principal)) {
       return forbidden(body.model);
     }
@@ -338,6 +391,8 @@ app.post("/v1/chat/completions", async (c) => {
       adminCfg,
       bodyUnchanged ? rawText : undefined,
       true,
+      // Route plan from the read-path middleware (provider order + filters).
+      c.get("routePlan"),
     );
   } catch (err: unknown) {
     const msg = err instanceof Error ? err.message : String(err);

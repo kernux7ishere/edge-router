@@ -227,7 +227,14 @@ export interface ProviderItem {
   credentials?: ProviderCredentialItem[];
 }
 
+/** `[kind, caps, ctx, src, metaVersion]` per canonical model id. */
+export type ModelMetaTuple = [number, number, number, number, number];
+
 export interface AdminConfigResponse {
+  /** Classification of every compiled model, keyed by canonical id. */
+  modelMeta?: Record<string, ModelMetaTuple>;
+  /** True once a built-in Sync ran (compiled `/v1/models` is authoritative). */
+  modelSynced?: boolean;
   providers: ProviderItem[];
   hasKV: boolean;
   hasAI: boolean;

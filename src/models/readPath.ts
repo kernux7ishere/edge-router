@@ -1,0 +1,354 @@
+/**
+ * Read path for the compiled model routes (Phase 4).
+ *
+ * `handleRoutedRequest` runs before the legacy handlers. It:
+ *  1. resolves the endpoint → `kind` bit;
+ *  2. peeks the model name from the head/tail of the stream (never parses it);
+ *  3. looks the name up in `model:route:*` (isolate cache, SWR, negative cache);
+ *  4. checks the kind bitmask, picks targets (429 cooldown + ctx filter) and
+ *     forwards the request to the provider with its REAL upstream id;
+ *  5. returns `null` whenever anything is unknown (no route, non-chat endpoint,
+ *     provider not usable), so the caller falls back to the legacy handlers.
+ *
+ * Native pass-through: for `/v1/decisions`, `/v1/rerank` and other non-chat
+ * endpoints the client's payload is forwarded untouched; the Cloudflare AI
+ * adapter receives the native payload via `env.AI.run(model, input)`.
+ */
+
+import type { Context } from "hono";
+import { getAdminConfigShared, getStoredProviderCredentials } from "@/admin/store";
+import type { AdminConfig } from "@/admin/store";
+import { getProviderConfig } from "@/config/providers";
+import { normalizeProviderId } from "@/config/providerAliases";
+import { executeProviderRequest } from "@/adapters/dispatch";
+import { getProviderCredentials } from "@/routing/keyPool";
+import { proxiedFetch } from "@/config/upstreamProxy";
+import { resolveRequestProxy } from "@/routing/proxyResolver";
+import type { ChatCompletionRequest } from "@/types/openai";
+import type { EnvBindings } from "@/types/provider";
+import { KIND } from "@/models/types";
+import {
+  coolDown,
+  endpointBit,
+  getRoute,
+  isNegativeCached,
+  peekModelName,
+  pickTargets,
+  readMultipartModel,
+  readModelValue,
+  retryAfterSeconds,
+  routeSupportsEndpoint,
+} from "./routeCache";
+import type { CompiledRoute } from "./compile";
+
+/** Number of times the read path fell back to the legacy handlers. */
+let legacyFallbacks = 0;
+
+export function readPathStats(): { legacyFallbacks: number } {
+  return { legacyFallbacks };
+}
+
+export function resetReadPathStats(): void {
+  legacyFallbacks = 0;
+}
+
+const NATIVE_ENDPOINTS = new Set([
+  "/v1/embeddings",
+  "/v1/images/generations",
+  "/v1/images/edits",
+  "/v1/audio/transcriptions",
+  "/v1/audio/speech",
+  "/v1/audio/translations",
+  "/v1/decisions",
+  "/v1/rerank",
+]);
+
+/** Endpoints the read path resolves routes for (chat is delegated to the cascade). */
+const ROUTED_LEGACY = new Set([
+  "/v1/embeddings",
+  "/v1/images/generations",
+  "/v1/decisions",
+  "/v1/rerank",
+  "/v1/chat/completions",
+]);
+
+/** Chat surfaces keep their adapters/streaming; only the route is resolved here. */
+export const CHAT_SURFACES = new Set(["/v1/chat/completions"]);
+
+/** `/v1/messages` + `/v1/responses` are planned by chat too (kind gate only). */
+const PATH_FOR_CHAT_PLAN = new Set(["/v1/chat/completions", "/v1/messages", "/v1/responses"]);
+
+let compiledRoutesProbe: { until: number; exists: boolean } | null = null;
+
+/** Cheap probe (isolate-level, 5 min) so untouched deployments keep zero work. */
+async function hasCompiledRoutes(kv: import("./dict").DictKv): Promise<boolean> {
+  if (compiledRoutesProbe && compiledRoutesProbe.until > Date.now()) return compiledRoutesProbe.exists;
+  let exists = false;
+  try {
+    const raw = await kv.get("model:meta");
+    exists = typeof raw === "string" && raw.length > 2;
+  } catch {
+    exists = false;
+  }
+  compiledRoutesProbe = { until: Date.now() + 5 * 60_000, exists };
+  return exists;
+}
+
+/** Chat keeps its own body pipeline; the route is resolved from a copy. */
+async function planChatRoute(c: Context<{ Bindings: EnvBindings; Variables: Variables }>, path: string): Promise<Response | null> {
+  const kv = c.env.OMNI_KEYS as unknown as import("./dict").DictKv | undefined;
+  // No compiled routes at all: skip the peek so the legacy body pipeline is
+  // untouched (and a body that cannot be cloned is not consumed).
+  if (!kv || !(await hasCompiledRoutes(kv))) return null;
+  let copy: Request;
+  try {
+    copy = c.req.raw.clone();
+  } catch {
+    legacyFallbacks++;
+    return null;
+  }
+  const { model } = await peekModelName(copy);
+  if (!model) {
+    legacyFallbacks++;
+    return null;
+  }
+  let waitCtx: { waitUntil(p: Promise<unknown>): void } | undefined;
+  try {
+    waitCtx = c.executionCtx;
+  } catch {
+    waitCtx = undefined;
+  }
+  const route = await getRoute(kv, model, waitCtx);
+  if (!route) {
+    legacyFallbacks++;
+    return null;
+  }
+  if (!routeSupportsEndpoint(route, path)) {
+    return errorBody(400, `Model '${model}' is not supported on this endpoint.`, "model_not_supported_on_endpoint");
+  }
+  const contentLength = Number(c.req.header("content-length") || 0);
+  const targets = pickTargets(route, { contentLength: Number.isFinite(contentLength) ? contentLength : 0 });
+  if (targets.length === 0) {
+    return errorBody(429, "Every provider for this model is rate-limited. Retry later.", "all_targets_cooling_down");
+  }
+  c.set("routePlan", { name: model, targets, kind: route.k, ctx: route.x, checkedEndpoint: true });
+  return null;
+}
+
+/**
+ * Surfaces whose transform stays in the legacy handlers but still get the
+ * `kind` bitmask check (a rerank/embedding model must not be called as chat).
+ */
+export const KIND_GATED_SURFACES = new Set(["/v1/messages", "/v1/responses"]);
+
+interface TargetContext {
+  providerId: string;
+  upstream: string;
+}
+
+type Variables = {
+  adminConfig?: AdminConfig;
+  routePlan?: import("@/routing/cascade").RouteDispatchPlan;
+};
+
+function corsHeaders(requestId: string): Headers {
+  return new Headers({
+    "Access-Control-Allow-Origin": "*",
+    "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
+    "Access-Control-Allow-Headers": "Content-Type, Authorization",
+    "X-EdgeRouter-Route": "1",
+    "X-Request-Id": requestId,
+  });
+}
+
+function errorBody(status: number, message: string, code: string): Response {
+  return Response.json(
+    { error: { message, type: status >= 500 ? "api_error" : "invalid_request_error", code } },
+    { status },
+  );
+}
+
+/** Reads the model for the endpoint without parsing the body. */
+async function peekForEndpoint(
+  request: Request,
+  path: string,
+): Promise<{ model: string | null; body: ReadableStream<Uint8Array> | null }> {
+  if (path === "/v1/audio/transcriptions") {
+    const peeked = await peekModelName(request, { headBytes: 8 * 1024, tailBytes: 8 * 1024 });
+    if (peeked.model) return peeked;
+    // Multipart: look for `name="model"` in the already-consumed windows. The
+    // helper above returns a replay stream; read it once for the multipart form.
+    if (!peeked.body) return { model: null, body: null };
+    const text = await new Response(peeked.body).text();
+    const model = readMultipartModel(text);
+    return {
+      model,
+      body: new Response(text).body,
+    };
+  }
+  return peekModelName(request);
+}
+
+/**
+ * Native pass-through for non-chat payloads.
+ *
+ * Cloudflare AI models take the client's shape directly (`{documents}` for
+ * rerank, `{prompt}` / `{messages}` for others); everything else is forwarded
+ * to the provider's base URL unchanged.
+ */
+async function forwardNative(
+  env: EnvBindings,
+  adminCfg: AdminConfig,
+  providerId: string,
+  upstream: string,
+  path: string,
+  body: ReadableStream<Uint8Array> | null,
+  headers: Headers,
+  signal: AbortSignal,
+): Promise<Response> {
+  const config = getProviderConfig(providerId);
+  if (providerId === "cloudflare-ai") {
+    if (!env.AI) return errorBody(503, "Cloudflare Workers AI binding (env.AI) is missing.", "workers_ai_unavailable");
+    const input = body ? JSON.parse(await new Response(body).text()) : {};
+    const output = await env.AI.run(upstream, input);
+    return new Response(JSON.stringify(output), {
+      status: 200,
+      headers: { "Content-Type": "application/json" },
+    });
+  }
+
+  const credential = (await getProviderCredentials(env, providerId))[0];
+  if (!credential) return errorBody(503, `No usable credential for ${providerId}.`, "no_credential");
+  const token = credential.apiKey;
+  const base = (adminCfg.providerBaseUrls?.[providerId] || config?.baseUrl || "").replace(/\/+$/, "");
+  if (!base) return errorBody(400, `Provider ${providerId} has no base URL.`, "no_base_url");
+  const endpoint = path.replace(/^\/v1/, "");
+  const target = `${base}${endpoint}`;
+  const outHeaders = new Headers(headers);
+  outHeaders.set("Content-Type", "application/json");
+  outHeaders.set("Authorization", `Bearer ${token}`);
+  const { relayUrl, upstreamProxyUrl } = resolveRequestProxy(adminCfg, providerId, credential);
+  return proxiedFetch(target, { method: "POST", headers: outHeaders, body, signal }, relayUrl, upstreamProxyUrl);
+}
+
+/**
+ * Handles a request through the compiled routes.
+ *
+ * Returns `null` when the legacy handler should take over (unknown route,
+ * endpoint not managed by routes, or a provider that cannot serve the request).
+ */
+export async function handleRoutedRequest(c: Context<{ Bindings: EnvBindings; Variables: Variables }>): Promise<Response | null> {
+  const path = new URL(c.req.url).pathname.replace(/\/+$/, "") || "/";
+  const bit = endpointBit(path);
+  if (bit === 0) return null;
+  // `/v1/messages` + `/v1/responses` are kind-gated but never routed here.
+  if (!ROUTED_LEGACY.has(path) && !PATH_FOR_CHAT_PLAN.has(path)) return null;
+
+  const kv = c.env.OMNI_KEYS as unknown as import("./dict").DictKv | undefined;
+  if (!kv) return null;
+
+  const requestId = crypto.randomUUID();
+  // Chat surfaces keep the legacy body handling (large-body fast path, peeking
+  // rules), so the body is only peeked for the endpoints this handler owns.
+  if (PATH_FOR_CHAT_PLAN.has(path)) {
+    // Chat surfaces keep the legacy body pipeline; only the route is resolved.
+    return await planChatRoute(c, path);
+  }
+  const peeked = await peekForEndpoint(c.req.raw, path);
+  if (!peeked.model) {
+    legacyFallbacks++;
+    return null;
+  }
+
+  // `c.executionCtx` throws outside a real Worker invocation (tests).
+  let waitCtx: { waitUntil(p: Promise<unknown>): void } | undefined;
+  try {
+    waitCtx = c.executionCtx;
+  } catch {
+    waitCtx = undefined;
+  }
+  const route = await getRoute(kv, peeked.model, waitCtx);
+  if (!route) {
+    legacyFallbacks++;
+    return null;
+  }
+  if (!routeSupportsEndpoint(route, path)) {
+    return errorBody(
+      400,
+      `Model '${peeked.model}' is not supported on this endpoint.`,
+      "model_not_supported_on_endpoint",
+    );
+  }
+
+  const contentLength = Number(c.req.header("content-length") || 0);
+  const targets = pickTargets(route, { contentLength: Number.isFinite(contentLength) ? contentLength : 0 });
+  if (targets.length === 0) {
+    return errorBody(429, "Every provider for this model is rate-limited. Retry later.", "all_targets_cooling_down");
+  }
+
+  const adminCfg = (c.get("adminConfig") as AdminConfig | undefined) ?? (await getAdminConfigShared(c.env));
+
+  const body = peeked.body ?? c.req.raw.body;
+  const headers = new Headers(c.req.raw.headers);
+  const isNative = NATIVE_ENDPOINTS.has(path);
+  const timeoutMs = 30_000;
+  let lastResponse: Response | null = null;
+
+  for (const [providerIdRaw, upstream] of targets) {
+    const providerId = normalizeProviderId(providerIdRaw);
+    const requestBody = body ? body.tee()[0] : null;
+    const signal = AbortSignal.timeout(timeoutMs);
+    try {
+      let response: Response;
+      if (isNative) {
+        response = await forwardNative(c.env, adminCfg, providerId, upstream, path, requestBody, headers, signal);
+      } else {
+        const credential = (await getProviderCredentials(c.env, providerId))[0];
+        if (!credential) continue;
+        const { relayUrl, upstreamProxyUrl } = resolveRequestProxy(adminCfg, providerId, credential);
+        // The legacy chat handler rewrites the model itself; here the payload is
+        // forwarded as JSON after a single parse (small bodies only).
+        const text = requestBody ? await new Response(requestBody).text() : "{}";
+        const chat = JSON.parse(text) as ChatCompletionRequest;
+        response = await executeProviderRequest({
+          request: { ...chat, model: `${providerId}/${upstream}` },
+          env: c.env,
+          providerId,
+          apiKey: credential.apiKey,
+          modelName: upstream,
+          customBaseUrl: adminCfg.providerBaseUrls?.[providerId] ?? adminCfg.customProviders?.[providerId]?.baseUrl,
+          customProtocol: adminCfg.customProviders?.[providerId]?.protocol,
+          proxyUrl: relayUrl,
+          upstreamProxyUrl,
+          signal,
+        });
+      }
+
+      if (response.status === 429) {
+        coolDown(providerId, upstream, retryAfterSeconds(response.headers));
+        lastResponse = response;
+        continue;
+      }
+      if (response.status >= 500 && !response.bodyUsed) {
+        lastResponse = response;
+        continue;
+      }
+      return withRouteHeaders(response, corsHeaders(requestId), route);
+    } catch {
+      continue;
+    }
+  }
+
+  return lastResponse
+    ? withRouteHeaders(lastResponse, corsHeaders(requestId), route)
+    : errorBody(502, "All targets failed for this model.", "cascade_exhausted");
+}
+
+function withRouteHeaders(response: Response, extra: Headers, route: CompiledRoute): Response {
+  const headers = new Headers(response.headers);
+  extra.forEach((value, key) => headers.set(key, value));
+  headers.set("X-EdgeRouter-Route-Targets", String(route.t.length));
+  return new Response(response.body, { status: response.status, statusText: response.statusText, headers });
+}
+
+export { readModelValue };

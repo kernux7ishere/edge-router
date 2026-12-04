@@ -92,6 +92,8 @@ export default function ProvidersPage({
     initialListState.categoryFilter
   );
   const [compatibleVariant, setCompatibleVariant] = useState<"openai" | "anthropic" | null>(null);
+  /** `null` = idle, otherwise the number of models compiled so far. */
+  const [syncingAll, setSyncingAll] = useState<number | null>(null);
 
   const pageRef = useRef<HTMLDivElement | null>(null);
   const scrollRestoredRef = useRef(false);
@@ -148,6 +150,37 @@ export default function ProvidersPage({
   useEffect(() => {
     loadAll();
   }, []);
+
+  /**
+   * Compiles every built-in model by looping the cursor. The last page sets
+   * `model:synced`, which switches `/v1/models` to the compiled lists.
+   */
+  const handleSyncAllRoutes = async () => {
+    setSyncingAll(0);
+    try {
+      let cursor: number | undefined;
+      let processed = 0;
+      // A hard stop keeps a stuck cursor from looping forever (Free CPU budget).
+      for (let page = 0; page < 500; page++) {
+        const res: { ok: boolean; processed: number; nextCursor: number | null; error?: string } =
+          await apiFetch("/api/admin/models/sync", {
+            method: "POST",
+            body: JSON.stringify(cursor === undefined ? {} : { cursor }),
+          });
+        if (!res.ok) throw new Error(res.error || "Route sync failed");
+        processed += res.processed || 0;
+        setSyncingAll(processed);
+        if (res.nextCursor === null) break;
+        cursor = res.nextCursor;
+      }
+      notify("success", `Synced ${processed} model route(s)`);
+      await loadAll();
+    } catch (err: any) {
+      notify("error", err.message || "Route sync failed");
+    } finally {
+      setSyncingAll(null);
+    }
+  };
 
   const handleToggleProvider = async (provider: ProviderItem, enabled: boolean) => {
   // Optimistic: flip the UI immediately, revert only if the request fails.
@@ -367,6 +400,29 @@ export default function ProvidersPage({
 
   return (
     <div ref={pageRef} className="flex flex-col gap-6">
+      {config && config.modelSynced === false && Object.keys(config.modelMeta || {}).length > 0 && (
+        <div className="flex items-center justify-between gap-3 rounded-xl border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-xs text-amber-700 dark:text-amber-400">
+          <div className="flex items-start gap-2">
+            <span className="material-symbols-outlined text-[18px] leading-none">warning</span>
+            <div>
+              <p className="font-medium">{t("providers.notSyncedTitle")}</p>
+              <p className="mt-0.5 opacity-90">{t("providers.notSyncedHint")}</p>
+            </div>
+          </div>
+          <Button
+            size="sm"
+            variant="secondary"
+            icon="sync"
+            loading={syncingAll !== null}
+            onClick={handleSyncAllRoutes}
+            className="shrink-0"
+          >
+            {syncingAll !== null
+              ? t("providers.syncingRoutes", { count: syncingAll })
+              : t("providers.syncAllRoutes")}
+          </Button>
+        </div>
+      )}
       {/* Toolbar */}
       <div className="flex flex-col gap-3">
         <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">

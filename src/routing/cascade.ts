@@ -1,5 +1,6 @@
 import { enrichModelMetadata, getStaticCatalog, getProviderModelSet } from "@/config/modelRegistry";
 import { usableProviderIds } from "@/routing/credentialHealth";
+import { coolDown, retryAfterSeconds } from "@/models/routeCache";
 import { ownEntries } from "@/adapters/openai-compatible";
 import { executeProviderRequest } from "@/adapters/dispatch";
 import { markKeyModelUnavailable, markKeyRateLimited, selectCredentialForAttempt } from "./keyPool";
@@ -11,6 +12,7 @@ import { normalizeProviderId } from "@/config/providerAliases";
 import { applyRoutingStrategy, recordCandidateSuccess, type TargetCandidate } from "./strategies";
 import { injectToolCallingPrompt, postProcessEmulatedResponse, completionToSSE } from "@/adapters/toolEmulation";
 import { withDeadline, UpstreamTimeout, boundedInt } from "./resilience";
+import { recordTtft } from "./latency";
 import { enforceRateLimit } from "./rateLimiter";
 import { getCachedResponse, cacheResponse, isRequestCacheable } from "./responseCache";
 import { recordUsage, checkBudget } from "./costTracker";
@@ -280,6 +282,22 @@ function extractTokenUsage(body: any): { prompt: number; completion: number } {
   };
 }
 
+/**
+ * Targets taken from a compiled route (`model:route:*`).
+ *
+ * Set by the read path so chat honours the same ordered fallback, ctx filter
+ * and 429 cooldowns as the other endpoints, while this module keeps owning the
+ * provider adapters, payload rewrites and streaming.
+ */
+export interface RouteDispatchPlan {
+  name: string;
+  targets: Array<[string, string]>;
+  kind: number;
+  ctx: number;
+  /** True when the caller already checked the endpoint bitmask. */
+  checkedEndpoint?: boolean;
+}
+
 export async function dispatchWithCascade(
   request: ChatCompletionRequest,
   env: EnvBindings,
@@ -287,7 +305,8 @@ export async function dispatchWithCascade(
   principal?: AuthPrincipal,
   preloadedConfig?: AdminConfig,
   rawBody?: string,
-  modelAlreadyAuthorized = false
+  modelAlreadyAuthorized = false,
+  route?: RouteDispatchPlan
 ): Promise<Response> {
   const adminCfg = preloadedConfig ?? (await getAdminConfigShared(env));
 
@@ -325,7 +344,20 @@ export async function dispatchWithCascade(
   const cached = await getCachedResponse(request, rawBody);
   if (cached) return cached;
 
-  const { candidates, comboStrategy } = resolveCandidates(request, adminCfg, principal);
+  // A compiled route fixes the provider order (bare name = fallback group).
+  const routeCandidates: TargetCandidate[] | null =
+    route && route.targets.length > 0
+      ? route.targets.map(([provider, upstream], index) => ({
+          provider,
+          model: upstream,
+          priority: index + 1,
+          weight: 1,
+          cost: 0,
+        }))
+      : null;
+  const { candidates, comboStrategy } = routeCandidates
+    ? { candidates: routeCandidates, comboStrategy: "priority" as string }
+    : resolveCandidates(request, adminCfg, principal);
   if (candidates.length === 0) {
     return Response.json(
       {
@@ -345,7 +377,11 @@ export async function dispatchWithCascade(
     adminCfg.gatewaySettings?.defaultRoutingStrategy ||
     env.DEFAULT_ROUTING_STRATEGY ||
     "priority";
-  const ordered = applyRoutingStrategy(candidates, strategyName, request.model);
+  // Route targets keep their compiled order (no weight/rr reshuffle) and skip
+  // the ctx filter/cooldown logic in `pickTargets` only when the caller did it.
+  const ordered = routeCandidates
+    ? applyRoutingStrategy(routeCandidates, "priority", request.model)
+    : applyRoutingStrategy(candidates, strategyName, request.model);
 
   // Combo (and single) steps whose provider has no usable credential cannot
   // serve anything: drop them up front so a dead first step does not burn an
@@ -440,14 +476,17 @@ export async function dispatchWithCascade(
           candidate.provider,
           credential,
           {
-            // Antigravity can dial the proxy itself via the AGY_EGRESS binding
-            // and must keep one sticky proxy per account.
+            // Antigravity needs one sticky proxy per account, so it may run
+            // without a relay (the relay/proxy is resolved below).
             allowNoRelay: candidate.provider === "antigravity",
             stickyKey: candidate.provider === "antigravity" ? credential.apiKey : undefined,
           },
         );
 
         let response: Response;
+        // Zero-overhead latency probe: one clock read before the attempt, used
+        // as the TTFT baseline (see routing/latency.ts).
+        const startedAt = performance.now();
         try {
           response = await withDeadline(async (signal) => {
             const customProtocol = adminCfg.customProviders?.[candidate.provider]?.protocol;
@@ -485,6 +524,11 @@ export async function dispatchWithCascade(
           if (cbEnabled) await recordProviderSuccess(env, candidate.provider, ctx);
           recordCandidateSuccess(candidate);
 
+          // Latency signal for the next request: time to first token. For a
+          // stream that is when the headers / first chunk arrive (no buffering);
+          // for a JSON answer the whole body is the first token. One Map update.
+          const recordLatency = () => recordTtft(candidate.provider, performance.now() - startedAt);
+
           if (needsToolEmulation) {
             try {
               const json = await response.json();
@@ -495,6 +539,7 @@ export async function dispatchWithCascade(
                 ctx.waitUntil(recordUsage(env, principal, candidate.provider, usage.prompt, usage.completion));
               }
 
+              recordLatency();
               if (wantedStream) return completionToSSE(processed);
               const respBody = new Response(JSON.stringify(processed), {
                 headers: { "Content-Type": "application/json" },
@@ -515,6 +560,10 @@ export async function dispatchWithCascade(
           // a streamed response (the clone would tee and buffer the entire SSE
           // stream in memory, burning CPU after the client is already served).
           const responseIsStream = (response.headers.get("content-type") || "").includes("text/event-stream");
+          // Streams: headers/first chunk are the TTFT. JSON answers: reading the
+          // body here is required for usage/caching anyway, so the full read is
+          // the first token.
+          if (responseIsStream) recordLatency();
           if (principal && ctx && !wantedStream && !responseIsStream) {
             const cloned = response.clone();
             ctx.waitUntil(
@@ -533,6 +582,8 @@ export async function dispatchWithCascade(
 
           // Surface what was skipped so the client can explain a slow answer
           // caused by dead combo steps.
+          if (!responseIsStream) recordLatency();
+
           const skipped = attempts.filter((a) => a.message === "Skipped: no usable credential");
           if (skipped.length > 0) {
             const headers = new Headers(response.headers);
@@ -567,6 +618,11 @@ export async function dispatchWithCascade(
           continue;
         }
         if ((failure.scope === "quota" || failure.scope === "model") && apiKey) {
+          // Route targets get the same 429 cooldown the other endpoints use, so
+          // the next chat request skips this provider from the very start.
+          if (response.status === 429) {
+            coolDown(candidate.provider, candidate.model, retryAfterSeconds(response.headers));
+          }
           const p = markKeyModelUnavailable(env, apiKey, candidate.model, failure.cooldownSec ?? 3600);
           if (ctx) ctx.waitUntil(p);
           else await p;

@@ -12,7 +12,8 @@ export async function applyModalityBridge(
   request: ChatCompletionRequest,
   env: EnvBindings
 ): Promise<ChatCompletionRequest> {
-  const model = request.model;
+  // `model` can be absent on a malformed request: treat it as "not vision".
+  const model = request.model || "";
   const isVisionCapable =
     model.includes("gemini") ||
     model.includes("claude") ||

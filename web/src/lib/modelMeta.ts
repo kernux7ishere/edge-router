@@ -1,0 +1,100 @@
+import type { ModelMetaTuple } from "./api";
+
+/**
+ * Display metadata for one model row: `kind` / `caps` / `ctx` / `src`, decoded
+ * from the compact `[kind, caps, ctx, src, v]` tuple the API stores.
+ */
+
+export const KIND_BITS = {
+  chat: 1,
+  embedding: 2,
+  image: 4,
+  stt: 8,
+  tts: 16,
+  decision: 32,
+  rerank: 64,
+} as const;
+
+export const CAP_BITS = {
+  tools: 1,
+  vision: 2,
+  reasoning: 4,
+  coding: 8,
+  structured_output: 16,
+} as const;
+
+export const KIND_LABELS: Record<number, string> = {
+  1: "chat",
+  2: "embedding",
+  4: "image",
+  8: "stt",
+  16: "tts",
+  32: "decision",
+  64: "rerank",
+  0: "not routable",
+};
+
+export const SRC_LABELS: Record<number, string> = {
+  0: "override",
+  1: "dict",
+  2: "family",
+  3: "regex",
+  4: "default",
+};
+
+/** The `?kind=` name of a model's primary kind (for the badge colour). */
+export function kindName(kind: number): string {
+  return KIND_LABELS[kind] || "unknown";
+}
+
+export function capsList(caps: number): string[] {
+  const out: string[] = [];
+  if (caps & CAP_BITS.tools) out.push("tools");
+  if (caps & CAP_BITS.vision) out.push("vision");
+  if (caps & CAP_BITS.reasoning) out.push("reasoning");
+  if (caps & CAP_BITS.coding) out.push("coding");
+  if (caps & CAP_BITS.structured_output) out.push("structured");
+  return out;
+}
+
+/** Human context window: unknown is shown as "?" (never a guessed 128k). */
+export function ctxLabel(ctx: number): string {
+  if (!ctx || ctx <= 0) return "?";
+  if (ctx >= 1_000_000) return `${Math.round(ctx / 100_000) / 10}M`;
+  if (ctx >= 1000) return `${Math.round(ctx / 1000)}k`;
+  return String(ctx);
+}
+
+export function decodeMeta(tuple: ModelMetaTuple | undefined): {
+  kind: number;
+  caps: number;
+  ctx: number;
+  src: number;
+} | null {
+  if (!Array.isArray(tuple) || tuple.length < 4) return null;
+  const [kind, caps, ctx, src] = tuple;
+  if (![kind, caps, ctx, src].every((n) => typeof n === "number")) return null;
+  return { kind, caps, ctx, src };
+}
+
+/** Canonical key used by `modelMeta` for a provider model row. */
+export function canonLookupKey(providerId: string, modelId: string): string {
+  let name = (modelId || "").trim().toLowerCase();
+  const prefix = `${providerId.toLowerCase()}/`;
+  if (name.startsWith(prefix)) name = name.slice(prefix.length);
+  // Strip `@cf/`, `@hf/` and one vendor segment, like the write path.
+  name = name.replace(/^@(cf|hf)\//, "");
+  const slash = name.indexOf("/");
+  if (slash > 0) name = name.slice(slash + 1);
+  // Quantization/date/latest/tag suffixes (mirrors src/models/normalize.ts).
+  for (let i = 0; i < 4; i++) {
+    const before = name;
+    name = name
+      .replace(/:(?:free|beta|preview|latest)$/i, "")
+      .replace(/-latest$/i, "")
+      .replace(/-(?:\d{4}-\d{2}-\d{2}|\d{8})$/, "")
+      .replace(/-(?:fp8|fp16|bf16|fp32|int4|int8|awq|gptq)$/i, "");
+    if (name === before) break;
+  }
+  return name.replace(/[-_]{2,}/g, "-").replace(/^[-_.]+|[-_.]+$/g, "");
+}

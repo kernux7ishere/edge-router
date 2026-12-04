@@ -25,6 +25,7 @@ import ProviderIcon from "@web/components/ui/ProviderIcon";
 import OAuthModal from "@web/components/providers/OAuthModal";
 import AddApiKeyModal from "@web/components/providers/AddApiKeyModal";
 import EditConnectionModal, { type EditableConnection } from "@web/components/providers/EditConnectionModal";
+import { CAP_BITS, KIND_BITS, canonLookupKey, capsList, ctxLabel, decodeMeta, kindName } from "@web/lib/modelMeta";
 
 export default function ProviderDetailPage({
   providerId,
@@ -80,6 +81,15 @@ export default function ProviderDetailPage({
 
   // Models state
   const [modelSearch, setModelSearch] = useState("");
+  const [syncingRoutes, setSyncingRoutes] = useState<number | null>(null);
+  const [refreshingDict, setRefreshingDict] = useState(false);
+  const [overrideTarget, setOverrideTarget] = useState<{
+    modelId: string;
+    kind: number;
+    caps: number;
+    ctx: string;
+  } | null>(null);
+  const [savingOverride, setSavingOverride] = useState(false);
   const [newModel, setNewModel] = useState("");
   const [syncing, setSyncing] = useState(false);
   const [syncInfo, setSyncInfo] = useState<{
@@ -690,6 +700,96 @@ export default function ProviderDetailPage({
   const handleClearSearchTest = () => {
     setSearchQuery("");
     setSearchResult(null);
+  };
+
+  const modelMeta = config?.modelMeta || {};
+  const metaFor = (providerIdForKey: string, modelId: string) =>
+    decodeMeta(modelMeta[canonLookupKey(providerIdForKey, modelId)]);
+
+  const handleSyncRoutes = async () => {
+    if (!provider) return;
+    setSyncingRoutes(0);
+    try {
+      let cursor: number | null = 0;
+      let processed = 0;
+      for (let guard = 0; guard < 200 && cursor !== null; guard++) {
+        const page: { ok: boolean; processed: number; nextCursor: number | null } = await apiFetch(
+          "/api/admin/models/sync",
+          {
+            method: "POST",
+            body: JSON.stringify({ provider: provider.id, cursor }),
+          },
+        );
+        processed += page.processed || 0;
+        setSyncingRoutes(processed);
+        cursor = page.nextCursor;
+      }
+      notify("success", `Synced ${processed} model route(s)`);
+      await loadAll();
+    } catch (err: any) {
+      notify("error", err.message || "Route sync failed");
+    } finally {
+      setSyncingRoutes(null);
+    }
+  };
+
+  const handleForceRefreshDict = async () => {
+    if (!provider) return;
+    setRefreshingDict(true);
+    try {
+      const res = await apiFetch<{ ok: boolean; processed: number }>("/api/admin/models/reclassify", {
+        method: "POST",
+        body: JSON.stringify({ provider: provider.id, forceDict: true }),
+      });
+      notify("success", `Dictionary refreshed, reclassified ${res.processed} model(s)`);
+      await loadAll();
+    } catch (err: any) {
+      notify("error", err.message || "Dictionary refresh failed");
+    } finally {
+      setRefreshingDict(false);
+    }
+  };
+
+  const handleSaveOverride = async () => {
+    if (!provider || !overrideTarget) return;
+    setSavingOverride(true);
+    try {
+      await apiFetch("/api/admin/models/override", {
+        method: "PUT",
+        body: JSON.stringify({
+          provider: provider.id,
+          model: overrideTarget.modelId,
+          kind: overrideTarget.kind,
+          caps: overrideTarget.caps,
+          ctx: overrideTarget.ctx.trim() ? Number(overrideTarget.ctx) : undefined,
+        }),
+      });
+      notify("success", `Override saved for ${overrideTarget.modelId}`);
+      setOverrideTarget(null);
+      await loadAll();
+    } catch (err: any) {
+      notify("error", err.message || "Failed to save override");
+    } finally {
+      setSavingOverride(false);
+    }
+  };
+
+  const handleResetOverride = async () => {
+    if (!provider || !overrideTarget) return;
+    setSavingOverride(true);
+    try {
+      await apiFetch("/api/admin/models/override", {
+        method: "PUT",
+        body: JSON.stringify({ provider: provider.id, model: overrideTarget.modelId, reset: true }),
+      });
+      notify("success", `Override reset for ${overrideTarget.modelId}`);
+      setOverrideTarget(null);
+      await loadAll();
+    } catch (err: any) {
+      notify("error", err.message || "Failed to reset override");
+    } finally {
+      setSavingOverride(false);
+    }
   };
 
   const handleCopyModel = async (modelId: string) => {
@@ -1667,6 +1767,24 @@ export default function ProviderDetailPage({
                   })}
                 </Button>
               )}
+              <Button
+                size="sm"
+                variant="secondary"
+                icon="hub"
+                onClick={handleSyncRoutes}
+                loading={syncingRoutes !== null}
+              >
+                {syncingRoutes !== null ? t("providers.syncingRoutes", { count: syncingRoutes }) : t("providers.syncRoutes")}
+              </Button>
+              <Button
+                size="sm"
+                variant="secondary"
+                icon="refresh"
+                onClick={handleForceRefreshDict}
+                loading={refreshingDict}
+              >
+                {t("providers.forceDict")}
+              </Button>
               {(provider.allModels || provider.models || []).length > 0 && (
                 <>
                   <Button
@@ -1750,6 +1868,7 @@ export default function ProviderDetailPage({
                 const isCopied = copiedModel === m;
                 const isRowTesting = testingModelId === m;
                 const fullModelId = m.startsWith(`${provider.id}/`) ? m : `${provider.id}/${m}`;
+                const meta = metaFor(provider.id, m);
 
                 return (
                   <div
@@ -1767,6 +1886,36 @@ export default function ProviderDetailPage({
                           <Badge variant="info" size="sm">
                             discovered
                           </Badge>
+                        )}
+                        {meta && (
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setOverrideTarget({
+                                modelId: m,
+                                kind: meta.kind,
+                                caps: meta.caps,
+                                ctx: meta.ctx > 0 ? String(meta.ctx) : "",
+                              })
+                            }
+                            title={t("providers.editOverride")}
+                            className="inline-flex items-center gap-1 rounded-full border border-border-subtle bg-surface-2 px-2 py-0.5 text-[10px] font-mono text-text-muted hover:border-primary/40 hover:text-primary cursor-pointer"
+                          >
+                            <span className="font-semibold text-text-main">{kindName(meta.kind)}</span>
+                            <span>· ctx {ctxLabel(meta.ctx)}</span>
+                            {capsList(meta.caps).length > 0 && (
+                              <span>· {capsList(meta.caps).join(",")}</span>
+                            )}
+                            <span
+                              className={`rounded px-1 ${
+                                meta.src === 0
+                                  ? "bg-amber-500/15 text-amber-600 dark:text-amber-400"
+                                  : "bg-surface-3 text-text-muted"
+                              }`}
+                            >
+                              {["override", "dict", "family", "regex", "default"][meta.src] ?? "?"}
+                            </span>
+                          </button>
                         )}
                         {tr && (
                           <Badge variant={tr.success ? "success" : "error"} size="sm">
@@ -1917,6 +2066,108 @@ export default function ProviderDetailPage({
           </div>
         </Modal>
       )}
+
+      {/* Manual classification override (src = 0) */}
+      <Modal
+        isOpen={Boolean(overrideTarget)}
+        onClose={() => setOverrideTarget(null)}
+        title={t("providers.overrideTitle")}
+        size="lg"
+      >
+        {overrideTarget && (
+          <div className="flex flex-col gap-4 text-sm">
+            <p className="text-xs text-text-muted">
+              <code className="font-mono text-text-main">{overrideTarget.modelId}</code> ·{" "}
+              {t("providers.overrideHint")}
+            </p>
+
+            <div className="grid grid-cols-2 gap-2">
+              {(
+                [
+                  ["chat", KIND_BITS.chat],
+                  ["embedding", KIND_BITS.embedding],
+                  ["image", KIND_BITS.image],
+                  ["stt", KIND_BITS.stt],
+                  ["tts", KIND_BITS.tts],
+                  ["decision", KIND_BITS.decision],
+                  ["rerank", KIND_BITS.rerank],
+                  ["not routable", 0],
+                ] as const
+              ).map(([label, value]) => (
+                <label
+                  key={label}
+                  className={`flex items-center gap-2 rounded-lg border px-2.5 py-1.5 text-xs cursor-pointer ${
+                    overrideTarget.kind === value
+                      ? "border-primary bg-primary/10 text-primary"
+                      : "border-border-subtle hover:bg-surface-2"
+                  }`}
+                >
+                  <input
+                    type="radio"
+                    name="override-kind"
+                    className="accent-[var(--color-primary)]"
+                    checked={overrideTarget.kind === value}
+                    onChange={() => setOverrideTarget((cur) => (cur ? { ...cur, kind: value } : cur))}
+                  />
+                  {t(`providers.kind.${label.replace(/ /g, "_")}` as never)}
+                </label>
+              ))}
+            </div>
+
+            <div className="flex flex-wrap gap-3">
+              {(
+                [
+                  ["tools", CAP_BITS.tools],
+                  ["vision", CAP_BITS.vision],
+                  ["reasoning", CAP_BITS.reasoning],
+                ] as const
+              ).map(([label, bit]) => (
+                <label key={label} className="flex items-center gap-1.5 text-xs cursor-pointer">
+                  <input
+                    type="checkbox"
+                    className="accent-[var(--color-primary)]"
+                    checked={(overrideTarget.caps & bit) !== 0}
+                    onChange={(e) =>
+                      setOverrideTarget((cur) =>
+                        cur
+                          ? { ...cur, caps: e.target.checked ? cur.caps | bit : cur.caps & ~bit }
+                          : cur,
+                      )
+                    }
+                  />
+                  {label}
+                </label>
+              ))}
+            </div>
+
+            <Input
+              label={t("providers.overrideCtx")}
+              placeholder="32768"
+              inputMode="numeric"
+              value={overrideTarget.ctx}
+              onChange={(e) =>
+                setOverrideTarget((cur) =>
+                  cur ? { ...cur, ctx: e.target.value.replace(/[^0-9]/g, "") } : cur,
+                )
+              }
+            />
+
+            <div className="flex justify-between gap-2 pt-1">
+              <Button variant="ghost" onClick={handleResetOverride} loading={savingOverride}>
+                {t("providers.overrideReset")}
+              </Button>
+              <div className="flex gap-2">
+                <Button variant="ghost" onClick={() => setOverrideTarget(null)}>
+                  {t("common.cancel")}
+                </Button>
+                <Button onClick={handleSaveOverride} loading={savingOverride}>
+                  {t("common.save")}
+                </Button>
+              </div>
+            </div>
+          </div>
+        )}
+      </Modal>
 
       {/* Disable models that failed the last test */}
       <Modal

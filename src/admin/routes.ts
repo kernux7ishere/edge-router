@@ -57,6 +57,14 @@ import { resolveRequestProxy } from "@/routing/proxyResolver";
 import { fetchConnectionQuota, listQuotaConnections, partitionQuotaConnections } from "./quotaTracker";
 import { getSearchProviderBaseUrl } from "@/search/providers";
 import {
+  compileProviderModels,
+  removeCompiledModels,
+  canonOf,
+  routeTargetsFor,
+  setModelOverride,
+  syncModelsBatch,
+} from "./modelRoutes";
+import {
   discoverAndStoreProviderIcon,
   removeStoredProviderIcon,
 } from "./providerIcons";
@@ -310,7 +318,24 @@ adminRouter.get("/config", async (c) => {
     buildSearchProviderItems(c.env, cfg),
   ]);
 
+  // Machine-readable model classification (for the Providers page badges).
+  const modelMeta = await (async () => {
+    const kv = c.env.OMNI_KEYS as unknown as import("@/models/dict").DictKv | undefined;
+    if (!kv) return {};
+    const [{ readMetaMap }, { readGroups }] = await Promise.all([
+      import("@/models/dict"),
+      import("@/models/compile"),
+    ]);
+    const [meta, groups] = await Promise.all([readMetaMap(kv), readGroups(kv)]);
+    void groups;
+    return meta;
+  })();
+  const modelSynced = cfg && c.env.OMNI_KEYS
+    ? await (await import("@/models/compile")).readSynced(c.env.OMNI_KEYS as unknown as import("@/models/dict").DictKv)
+    : false;
   return c.json({
+    modelSynced,
+    modelMeta,
     providers: [
       ...builtInProviders.filter(Boolean),
       ...customProvidersList.filter(Boolean),
@@ -350,6 +375,12 @@ adminRouter.post("/providers/:id/toggle", async (c) => {
     const current = cfg.providerStates[id]?.enabled ?? (known ? true : false);
     cfg.providerStates[id] = { enabled: enabled ?? !current };
   });
+  if (cfg.providerStates[id]?.enabled === false) {
+    const all = routeTargetsFor(cfg, id).allModels.map((modelId) => ({ providerId: id, modelId }));
+    void (await removeCompiledModels(c.env, all));
+  } else {
+    void (await compileProviderModels(c.env, cfg, id, { useDict: false }));
+  }
   return c.json({ ok: true, id, providerStates: cfg.providerStates });
 });
 
@@ -1100,6 +1131,8 @@ adminRouter.post("/providers/:id/models", async (c) => {
       cfg.modelStates[mk] = { enabled: true };
     }
   });
+  // Write path: classify the new ids and compile their route/group/list rows.
+  const compiled = await compileProviderModels(c.env, cfg, id, { useDict: true });
   return c.json({
     ok: true,
     id,
@@ -1107,6 +1140,7 @@ adminRouter.post("/providers/:id/models", async (c) => {
     ignoredStaticModelsCount: rawModelsToAdd.length - modelsToAdd.length,
     customModels: cfg.customModels,
     customProviders: cfg.customProviders,
+    ...(compiled ? { compiled: { routes: compiled.routesWritten, lists: compiled.listsWritten } } : {}),
   });
 });
 
@@ -1408,6 +1442,7 @@ adminRouter.delete("/providers/:id/models", async (c) => {
     }
     cfg.modelStates[id + "/" + model] = { enabled: false };
   });
+  void (await removeCompiledModels(c.env, [{ providerId: id, modelId: model }]));
   return c.json({
     ok: true,
     id,
@@ -1491,7 +1526,105 @@ adminRouter.post("/models/toggle", async (c) => {
     const current = cfg.modelStates[mk]?.enabled ?? true;
     cfg.modelStates[mk] = { enabled: typeof body.enabled === "boolean" ? body.enabled : !current };
   });
+  const target = { providerId: provider, modelId: model };
+  if (cfg.modelStates[mk].enabled) {
+    void (await compileProviderModels(c.env, cfg, provider, { useDict: false }));
+  } else {
+    void (await removeCompiledModels(c.env, [target]));
+  }
   return c.json({ ok: true, provider, model, enabled: cfg.modelStates[mk].enabled });
+});
+
+// ---------------------------------------------------------------------------
+// Compiled model routes — batch sync + reclassify (Phase 3 write path)
+// ---------------------------------------------------------------------------
+adminRouter.post("/models/sync", async (c) => {
+  const body = (await c.req.json().catch(() => ({}))) as {
+    provider?: string;
+    cursor?: number;
+  };
+  const providerId = body.provider ? normalizeProviderId(body.provider) : undefined;
+  const cfg = await getAdminConfig(c.env);
+  const result = await syncModelsBatch(c.env, cfg, providerId, body.cursor, { useDict: true });
+  if (!result) {
+    return c.json({ ok: false, error: "Model route store (OMNI_KEYS) is not configured", processed: 0, nextCursor: null }, 503);
+  }
+  return c.json({ ok: true, ...result });
+});
+
+adminRouter.post("/models/reclassify", async (c) => {
+  const body = (await c.req.json().catch(() => ({}))) as { provider?: string; cursor?: number; forceDict?: boolean };
+  const providerId = body.provider ? normalizeProviderId(body.provider) : undefined;
+  const cfg = await getAdminConfig(c.env);
+  // Re-classify family/default-grade entries with the current rules.
+  const result = await syncModelsBatch(c.env, cfg, providerId, body.cursor, {
+    useDict: true,
+    forceDict: body.forceDict === true,
+    reclassify: true,
+  });
+  if (!result) {
+    return c.json({ ok: false, error: "Model route store (OMNI_KEYS) is not configured", processed: 0, nextCursor: null }, 503);
+  }
+  return c.json({ ok: true, reclassified: true, ...result });
+});
+
+adminRouter.put("/models/override", async (c) => {
+  const body = (await c.req.json().catch(() => ({}))) as {
+    provider?: string;
+    model?: string;
+    kind?: number;
+    caps?: number;
+    ctx?: number;
+    /** `true` reverts the manual override for this model. */
+    reset?: boolean;
+  };
+  const provider = normalizeProviderId(body.provider?.trim() || "");
+  const model = body.model?.trim();
+  if (!provider || !model) {
+    return c.json({ error: { message: "provider and model are required", type: "validation" } }, 400);
+  }
+  const num = (value: unknown) => (typeof value === "number" && Number.isFinite(value) && value >= 0 ? Math.floor(value) : undefined);
+  const patch = body.reset
+    ? undefined
+    : {
+        ...(num(body.kind) !== undefined ? { kind: num(body.kind) } : {}),
+        ...(num(body.caps) !== undefined ? { caps: num(body.caps) } : {}),
+        ...(num(body.ctx) !== undefined ? { ctx: num(body.ctx) } : {}),
+      };
+  const cfg = await getAdminConfig(c.env);
+  if (body.reset) {
+    // Reset: reclassify from the current rules and dictionary (an override is
+    // never recomputed otherwise).
+    const kv = c.env.OMNI_KEYS as unknown as import("@/models/dict").DictKv | undefined;
+    const { patchMetaMap, readMetaMap } = await import("@/models/dict");
+    const canon = canonOf(provider, model);
+    if (kv) {
+      // Drop the override first: reclassification keeps src = override.
+      const existing = (await readMetaMap(kv))[canon];
+      if (existing) await patchMetaMap(kv, { [canon]: [existing[0], existing[1], existing[2], 4, existing[4]] });
+    }
+    const compiled = await compileProviderModels(c.env, cfg, provider, { reclassify: true, useDict: true });
+    const meta = kv ? (await readMetaMap(kv))[canon] : undefined;
+    return c.json({ ok: true, provider, model, reset: true, meta, compiled: compiled?.routesWritten ?? 0 });
+  }
+  if (!patch || Object.keys(patch).length === 0) {
+    return c.json({ error: { message: "Provide kind, caps or ctx (or reset: true).", type: "validation" } }, 400);
+  }
+  const saved = await setModelOverride(c.env, { providerId: provider, modelId: model, override: patch });
+  return c.json({ ok: Boolean(saved), provider, model, override: patch, ...(saved || {}) });
+});
+
+adminRouter.get("/models/routes", async (c) => {
+  const cfg = await getAdminConfig(c.env);
+  const kv = c.env.OMNI_KEYS as unknown as import("@/models/dict").DictKv | undefined;
+  const meta = kv ? await (await import("@/models/dict")).readMetaMap(kv) : {};
+  const provider = c.req.query("provider");
+  const targets = provider ? routeTargetsFor(cfg, normalizeProviderId(provider)) : null;
+  return c.json({
+    ok: true,
+    metaCount: Object.keys(meta).length,
+    ...(targets ? { provider: normalizeProviderId(provider!), models: targets.models.length, disabled: targets.allModels.length - targets.models.length } : {}),
+  });
 });
 
 // ---------------------------------------------------------------------------
