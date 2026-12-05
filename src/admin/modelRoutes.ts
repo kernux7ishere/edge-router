@@ -23,13 +23,45 @@ import {
   compileTargets,
   deriveChatList,
   removeTargets,
+  upstreamModelId,
   type CompileResult,
   type ListEndpoint,
   type ModelTargetInput,
 } from "@/models/compile";
 import { canonicalId } from "@/models/normalize";
+import { readMetaMapSafe, patchMetaMap } from "@/models/dict";
+import { KIND, SRC, fromTuple, toTuple, type MetaTuple } from "@/models/types";
 import { PROVIDER_REGISTRY } from "@/config/providers";
-import { getStaticCatalog } from "@/config/modelRegistry";
+import { enrichModelMetadata, getStaticCatalog } from "@/config/modelRegistry";
+
+/**
+ * Every model of a provider that is offered to the gateway, regardless of the
+ * provider-level enabled flag:
+ *   - custom providers: `customProviders[id].models`;
+ *   - built-in providers: `registry.models + staticCatalog + customModels[id]`;
+ * minus `removedModels[id]` and models disabled via `modelStates`.
+ *
+ * Single source of truth for `enabledTargets`, `test-models`, `fetch-models` and
+ * `GET /models`, so a model the admin sees is exactly a model that can be
+ * compiled/tested. Note: `cloudflare-ai` has no `registry.models` (native
+ * binding), so without the static catalog its list would be empty.
+ */
+export function providerModelList(cfg: AdminConfig, providerId: string): string[] {
+  const custom = cfg.customProviders?.[providerId];
+  if (custom) return routeTargetsFor(cfg, providerId).models;
+
+  const removed = new Set(cfg.removedModels?.[providerId] || []);
+  const base = [
+    ...(PROVIDER_REGISTRY[providerId]?.models || []),
+    ...(getStaticCatalog(providerId) || []),
+    ...(cfg.customModels?.[providerId] || []),
+  ];
+  return Array.from(new Set(base)).filter((modelId) => {
+    if (removed.has(modelId)) return false;
+    if (cfg.modelStates?.[`${providerId}/${modelId}`]?.enabled === false) return false;
+    return true;
+  });
+}
 
 /** Provider/model pairs currently enabled in the config. */
 export function enabledTargets(cfg: AdminConfig, onlyProviderId?: string): ModelTargetInput[] {
@@ -39,7 +71,7 @@ export function enabledTargets(cfg: AdminConfig, onlyProviderId?: string): Model
   for (const providerId of Object.keys(cfg.customProviders || {})) {
     if (onlyProviderId && providerId !== onlyProviderId) continue;
     if (!enabled(providerId)) continue;
-    for (const modelId of routeTargetsFor(cfg, providerId).models) out.push({ providerId, modelId });
+    for (const modelId of providerModelList(cfg, providerId)) out.push({ providerId, modelId });
   }
 
   // Built-in providers: their registry catalog (or static catalog) plus the
@@ -49,17 +81,7 @@ export function enabledTargets(cfg: AdminConfig, onlyProviderId?: string): Model
     if (onlyProviderId && providerId !== onlyProviderId) continue;
     if (cfg.customProviders?.[providerId]) continue;
     if (!enabled(providerId)) continue;
-    const removed = new Set(cfg.removedModels?.[providerId] || []);
-    const base = [
-      ...(PROVIDER_REGISTRY[providerId]?.models || []),
-      ...(getStaticCatalog(providerId) || []),
-      ...(cfg.customModels?.[providerId] || []),
-    ];
-    for (const modelId of new Set(base)) {
-      if (removed.has(modelId)) continue;
-      if (cfg.modelStates?.[`${providerId}/${modelId}`]?.enabled === false) continue;
-      out.push({ providerId, modelId });
-    }
+    for (const modelId of providerModelList(cfg, providerId)) out.push({ providerId, modelId });
   }
   return dedupe(out);
 }
@@ -94,7 +116,7 @@ export async function compileProviderModels(
   try {
     const targets = enabledTargets(cfg, providerId);
     if (targets.length === 0) return null;
-    return await compileTargets(kv, targets, {
+    return await compileTargets(kv, withDiscoveredCtx(targets), {
       useDict: options.useDict ?? true,
       forceDict: options.forceDict,
       reclassify: options.reclassify,
@@ -122,11 +144,15 @@ export async function syncModelsBatch(
     const targets = enabledTargets(cfg, providerId);
     const { batch, nextCursor } = batchTargets(targets, cursor, 30);
     if (batch.length === 0) return { processed: 0, nextCursor: null, names: [], synced: await readSynced(kv) };
-    const result = await compileTargets(kv, batch, {
-      useDict: options.useDict ?? false,
+    const useDict = options.useDict ?? false;
+    const result = await compileTargets(kv, withDiscoveredCtx(batch), {
+      useDict,
       reclassify: options.reclassify === true,
       forceDict: options.forceDict === true,
     });
+    if (useDict && options.reclassify !== true) {
+      await settleDictCoverage(kv, batch, result.dict, cfg);
+    }
     // The last page of a *built-in* sync makes the compiled lists authoritative
     // (`reclassify` never does: it rewrites rows without a full pass).
     if (nextCursor === null && !providerId && !options.reclassify) {
@@ -137,6 +163,66 @@ export async function syncModelsBatch(
     console.error("[models] syncModelsBatch failed:", err);
     return null;
   }
+}
+
+/** Adds the provider's known context window to every target (no KV I/O). */
+function withDiscoveredCtx(targets: ModelTargetInput[]): ModelTargetInput[] {
+  return targets.map((target) => {
+    const ctx = enrichModelMetadata(target.providerId, target.modelId).context_length ?? 0;
+    return ctx > 0 ? { ...target, catalogCtx: ctx } : target;
+  });
+}
+
+/**
+ * Ends the dictionary retry loop for models it will never contain.
+ *
+ * A model the dictionary resolved but gave no context window stays
+ * `ctx = 0 / src = default`, which `isReclassifiable()` keeps retrying forever.
+ * After a *successful* fetch the verdict is final for those ids (`validated`):
+ * they get `src = dict` so they stop being refetched; a model absent from the
+ * dictionary entirely (`pending`) is final too and keeps 0/0 at `src = default`.
+ * The next `forceDict` still re-asks for everything.
+ */
+async function settleDictCoverage(
+  kv: DictKv,
+  batch: ModelTargetInput[],
+  dict: CompileResult["dict"],
+  cfg: AdminConfig,
+): Promise<void> {
+  if (!dict.validated || !dict.pending) return;
+  if (!dict.attempted || dict.status !== "ok") return;
+  const validated = new Set(dict.validated);
+  const pending = new Set(dict.pending);
+  const canonByTarget = new Map<string, string>();
+  for (const target of batch) {
+    const canon = canonicalId(upstreamModelId(target), []);
+    if (!canon) continue;
+    canonByTarget.set(`${target.providerId}\u0000${target.modelId}`, canon);
+  }
+  const meta = await readMetaMapSafe(kv);
+  if (!meta) return;
+  const patches: Record<string, MetaTuple> = {};
+  for (const target of batch) {
+    const canon = canonByTarget.get(`${target.providerId}\u0000${target.modelId}`);
+    if (!canon) continue;
+    if (!validated.has(canon) && !pending.has(canon)) continue;
+    const current = meta[canon] ? fromTuple(meta[canon]) : null;
+    if (current && current.src !== SRC.DEFAULT) continue;
+    // The catalog says a window (known data): keep it, but stop refetching.
+    const known = enrichModelMetadata(target.providerId, target.modelId).context_length ?? 0;
+    if (known > 0) {
+      patches[canon] = toTuple({
+        kind: current?.kind ?? KIND.CHAT,
+        caps: current?.caps ?? 0,
+        ctx: known,
+        src: SRC.FAMILY,
+      });
+    } else if (current && current.ctx > 0) {
+      // Only a provider-reported window: default-grade, settled anyway.
+      patches[canon] = toTuple({ ...current, src: SRC.DEFAULT });
+    }
+  }
+  if (Object.keys(patches).length > 0) await patchMetaMap(kv, patches).catch(() => {});
 }
 
 /** Removes models (or a whole provider) from the compiled routes. */

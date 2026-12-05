@@ -161,7 +161,10 @@ export default function ProvidersPage({
       let cursor: number | undefined;
       let processed = 0;
       // A hard stop keeps a stuck cursor from looping forever (Free CPU budget).
-      for (let page = 0; page < 500; page++) {
+      const limit = 500;
+      let page = 0;
+      let lastCursor: number | null = null;
+      for (; page < limit; page++) {
         const res: { ok: boolean; processed: number; nextCursor: number | null; error?: string } =
           await apiFetch("/api/admin/models/sync", {
             method: "POST",
@@ -169,11 +172,23 @@ export default function ProvidersPage({
           });
         if (!res.ok) throw new Error(res.error || "Route sync failed");
         processed += res.processed || 0;
+        lastCursor = res.nextCursor;
         setSyncingAll(processed);
         if (res.nextCursor === null) break;
         cursor = res.nextCursor;
       }
-      notify("success", `Synced ${processed} model route(s)`);
+      if (lastCursor !== null) {
+        // Stopped at the iteration guard with work left: not a success.
+        notify(
+          "warning",
+          t("providers.syncRoutesPartial", {
+            count: processed,
+            remaining: Number.isFinite(lastCursor as number) ? String(lastCursor) : "?",
+          }),
+        );
+      } else {
+        notify("success", `Synced ${processed} model(s)`);
+      }
       await loadAll();
     } catch (err: any) {
       notify("error", err.message || "Route sync failed");

@@ -199,6 +199,24 @@ describe("family inheritance", () => {
     expect(meta.src).toBe(SRC.DEFAULT);
     expect(isReclassifiable(meta)).toBe(true);
   });
+
+  it("keeps a catalog window as a known (family-grade) value", () => {
+    const meta = classifyModel({ name: "totally-new-model", catalogCtx: 24_000 });
+    expect(meta.ctx).toBe(24_000);
+    // Known, not guessed: the badge does not claim a 128k default.
+    expect(meta.src).toBe(SRC.FAMILY);
+    expect(isReclassifiable(meta)).toBe(true);
+  });
+
+  it("a catalog window never beats a dictionary entry", () => {
+    const meta = classifyModel({
+      name: "m",
+      catalogCtx: 8_000,
+      dict: { ctx: 64_000 },
+    });
+    expect(meta.ctx).toBe(64_000);
+    expect(meta.src).toBe(SRC.DICT);
+  });
 });
 
 describe("storage tuple", () => {

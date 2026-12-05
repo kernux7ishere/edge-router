@@ -35,6 +35,26 @@ Add Model = 5 write.
 > So với mục tiêu "Sync 30 model ≈ 60–65 write": đạt. Với 160 model, chi phí tỉ lệ
 > tuyến tính; muốn dư ngân sách thì chỉ Sync provider thay đổi, không Sync toàn bộ.
 
+### Ngân sách KV write của **một ngày vận hành thật** (0.5 KB value/put)
+
+Cloudflare Free cho **1.000 write/ngày**. Với ~320 provider/model đang bật (catalog
+Workers AI 23 + registry các provider), ước lượng trung bình:
+
+| Thao tác | Write | Ghi chú |
+|---|---|---|
+| Add Model (1 model mới) | **5** | meta + groups + route + list + synced |
+| Add Model (model đã có trong catalog) | **1** | chỉ `model:synced` (không đổi) |
+| Test trong combo / chat | **1** | `recordUsage` (1 key/ngày/period) |
+| Sync provider X (30 model) | **~63** | ~2.1/model |
+| Sync toàn bộ (160 model) | **344** | chỉ khi điều kiện |
+| `/v1/decide` | **~1** | usage per period |
+
+**Lưu ý quan trọng (đo được):** `Sync routes` / `Test all` lặp tới hết danh sách của
+**mọi provider**, dù chỉ 1 provider thay đổi → 1 lần bấm = 344 write. Với 1.000/ngày,
+**chỉ ~2.9 lần Sync toàn bộ**. Vì vậy UI hiện tại giữ nút **per-provider** (tab
+provider → Sync routes) là đúng; nút "Sync all" trên banner chỉ bấm **một lần** khi
+catalog mới chưa có cờ synced.
+
 ### Đường đọc
 
 | Tình huống | Đọc KV |

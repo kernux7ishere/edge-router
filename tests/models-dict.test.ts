@@ -11,6 +11,7 @@ import {
   patchMetaMap,
   readDictState,
   readMetaMap,
+  readMetaMapSafe,
   resolveFromDict,
   toDictEntry,
   type DictKv,
@@ -313,8 +314,11 @@ describe("model:meta persistence", () => {
     expect(kv.stats.writes).toBe(0);
   });
 
-  it("survives a corrupted model:meta value", async () => {
+  it("never silently treats a corrupted model:meta as empty", async () => {
     const kv = memoryKv({ "model:meta": "{not json" });
-    expect(await readMetaMap(kv)).toEqual({});
+    // Rewriting every entry from an empty map would reset overrides: fail loud.
+    await expect(readMetaMap(kv)).rejects.toThrow("not valid JSON");
+    expect(await readMetaMapSafe(kv)).toBeNull();
+    expect(await readMetaMap(memoryKv({}))).toEqual({});
   });
 });

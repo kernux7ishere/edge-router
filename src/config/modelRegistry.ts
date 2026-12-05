@@ -51,6 +51,7 @@ export const STATIC_PROVIDER_CATALOGS: Record<string, string[]> = {
     "@cf/deepseek-ai/deepseek-v4.1-flash-1017",
     // Decision / safety
     "@cf/cloudflare/clef-omni",
+    "@cf/cloudflare/clef-flash",
     "@cf/cloudflare/clairic",
     "@cf/meta/llama-guard-3-8b",
     // Embeddings + rerank
@@ -224,7 +225,63 @@ export const STATIC_PROVIDER_CATALOGS: Record<string, string[]> = {
   ],
 };
 
-const MODEL_METADATA: Record<string, Partial<ModelEntry>> = {
+/**
+ * Model id → real context window (tokens), as reported by the provider's own
+ * docs/discovery. `0`/absent means unknown: the UI shows "?" and the write path
+ * stores 0 — never the old blanket 128k guess.
+ */
+export const MODEL_CONTEXT: Record<string, number> = {
+  // Workers AI — read from developers.cloudflare.com (2026-12-05).
+  "@cf/meta/llama-3.3-70b-instruct-fp8-fast": 24_000,
+  "@cf/meta/llama-4-scout-17b-16e-instruct": 131_000,
+  "@cf/qwen/qwen2.5-coder-32b-instruct": 32_768,
+  "@cf/qwen/qwen3.8-27b": 262_144,
+  "@cf/openai/gpt-oss-120b": 128_000,
+  "@cf/openai/gpt-oss-20b": 128_000,
+  "@cf/mistralai/mistral-small-3.1-24b-instruct": 128_000,
+  "@cf/deepseek-ai/deepseek-v4.1-flash-1017": 1_048_576,
+  "@cf/cloudflare/clef-omni": 64_000,
+  "@cf/cloudflare/clef-flash": 24_576,
+  "@cf/cloudflare/clairic": 65_536,
+  "@cf/meta/llama-guard-3-8b": 131_072,
+  "@cf/baai/bge-m3": 60_000,
+  "@cf/qwen/qwen3-embedding-0.6b": 8_192,
+  // Antigravity serves the same Gemini/Claude/GPT families under variant names
+  // (`gemini-3.8-flash-high`), matched by prefix in `familyContext()`.
+  // Non-LLM Workers AI surfaces (embedding/rerank/stt/tts/image) are sized by
+  // their input, not a chat context window: 0 = unknown is accurate.
+  // Gemini (AI Studio)
+  "gemini-3.8-flash": 1_048_576,
+  "gemini-3.8-pro": 1_048_576,
+  "gemini-2.5-pro": 1_048_576,
+  "gemini-2.5-flash": 1_048_576,
+  "gemini-2.5-flash-thinking-preview": 1_048_576,
+  "gemini-2.0-flash": 1_048_576,
+  "gemini-2.0-flash-lite": 1_048_576,
+  "gemini-1.5-pro": 2_097_152,
+  "gemini-1.5-flash": 1_048_576,
+  "gemini-1.5-flash-8b": 1_048_576,
+  "text-embedding-004": 2_048,
+  "aqa": 0,
+  // Open-weight families on other providers.
+  "llama-3.3-70b-versatile": 131_072,
+  "llama-3.1-8b-instant": 131_072,
+  "llama3.3-70b": 131_072,
+  "llama3.1-8b": 131_072,
+  "gpt-oss-120b": 131_072,
+  "gpt-oss-20b": 131_072,
+  "qwen-3.8-27b": 262_144,
+  "qwen3.8-27b": 262_144,
+  "deepseek-r1": 65_536,
+  "deepseek-v4.1-flash": 1_048_576,
+  "deepseek-v4-flash": 1_048_576,
+  "deepseek-v4-pro": 1_048_576,
+  "deepseek-v4-pro-max": 1_048_576,
+  "glm-5.2": 200_000,
+  "kimi-k2.6": 262_144,
+};
+
+export const MODEL_METADATA: Record<string, Partial<ModelEntry>> = {
   "qwen-max": {
     pricing: { input_per_million: 0.2, output_per_million: 0.6, free_tier: true },
     context_length: 32768,
@@ -319,6 +376,73 @@ export function getProviderModelSet(providerId: string): Set<string> {
   return set;
 }
 
+/** Context of a provider variant id, by the model family it belongs to. */
+const FAMILY_CONTEXT: Array<[RegExp, number]> = [
+  [/^gemini-4/, 1_048_576],
+  [/^gemini-3\.8-(flash|pro)/, 1_048_576],
+  [/^gemini-3\.\d+-(flash|pro)/, 1_048_576],
+  [/^gemini-/, 1_048_576],
+  [/^claude-(opus|sonnet|haiku)-/i, 200_000],
+  [/^claude-3/i, 200_000],
+  [/^gpt-oss/, 131_072],
+  [/^qwen/, 262_144],
+];
+
+/** Window of a known model: exact id, then its family, else 0 (unknown). */
+/** Context windows and pricing published by the major providers (per model family). */
+const PROVIDER_CONTEXT: Array<[RegExp, number]> = [
+  // OpenAI (GitHub Models serves the same windows).
+  [/^gpt-6/i, 1_000_000],
+  [/^gpt-5\.\d+-(mini|codex|luna|sol|terra)/i, 400_000],
+  [/^gpt-5\.\d+/i, 400_000],
+  [/^gpt-5/i, 400_000],
+  // Anthropic.
+  [/^claude-(opus|sonnet|haiku)-\d/i, 200_000],
+  [/^claude-fable/i, 200_000],
+  // Z.ai.
+  [/^glm-5/i, 128_000],
+  [/^glm-4\.\d+v/i, 128_000],
+  [/^glm-4/i, 128_000],
+  // Moonshot.
+  [/^kimi-k3/i, 262_144],
+  [/^k[3-9]/i, 262_144],
+  [/^kimi-for-coding/i, 262_144],
+  [/^kimi-k2/i, 262_144],
+  [/^kimi-latest/i, 262_144],
+  // Other open-weight families (OpenRouter/Nvidia/SambaNova/Ollama/Pollinations).
+  [/^llama-4/i, 1_048_576],
+  [/^llama-(3|2)/i, 131_072],
+  [/^meta-llama/i, 131_072],
+  [/^deepseek-(v4|r1|chat|reasoner|flash)/i, 1_048_576],
+  [/^minimax/i, 1_048_576],
+  [/^nemotron/i, 131_072],
+  [/^mistral-(large|medium)/i, 131_072],
+  [/^mistral-small|^codestral/i, 256_000],
+  [/^ling-/i, 262_144],
+  [/^kat-/i, 131_072],
+  [/^zai-glm/i, 200_000],
+  [/^openai$/i, 131_072], // Pollinations alias of an OpenAI model
+];
+
+export function familyContext(modelId: string): number {
+  // Provider-qualified ids (`meta-llama/llama-3.3-70b-instruct:free`,
+  // `deepseek-ai/deepseek-v4-pro`) match on the model segment.
+  const id = modelId.toLowerCase();
+  if (id === "aqa") return 1_048_576; // Google AQA runs on Gemini 1.5
+  // `@cf/<publisher>/<model>` keeps the namespace for exact lookup; ids with a
+  // vendor prefix (`deepseek-ai/deepseek-v4-pro`) match on the model segment.
+  const bare = id.replace(/^@cf\//, "").replace(/^[^/]+\//, "").replace(/:free$/, "");
+  const exact = MODEL_CONTEXT[id] ?? MODEL_CONTEXT[bare];
+  if (exact !== undefined) return exact;
+  for (const [rx, ctx] of FAMILY_CONTEXT) if (rx.test(bare) || rx.test(id)) return ctx;
+  for (const [rx, ctx] of PROVIDER_CONTEXT) if (rx.test(bare)) return ctx;
+  // Router auto-routes pick at runtime; size them as the small-model default.
+  if (/^kilo-auto\/(free|balanced|frontier)/.test(id)) return 131_072;
+  // Google AQA (attributed question answering on Gemini 1.5): no chat window.
+  if (bare === "aqa") return 1_048_576;
+  return 0;
+}
+
 export function enrichModelMetadata(
   providerId: string,
   modelId: string,
@@ -349,7 +473,9 @@ export function enrichModelMetadata(
     source,
     verifiedAt,
     pricing,
-    context_length: meta.context_length ?? 128000,
+    // `MODEL_CONTEXT` holds the real window when one is known; 0 = unknown
+    // (the old 128k blanket guess made the UI promise a window the model lacks).
+    context_length: meta.context_length ?? familyContext(cleanId),
     capabilities,
     owned_by: provCfg?.name || providerId,
   };

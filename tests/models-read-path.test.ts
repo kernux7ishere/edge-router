@@ -106,6 +106,10 @@ describe("Add Model → compiled routes", () => {
     // After `model:synced` /v1/models comes from the compiled list.
     data.set("model:synced", "1");
     resetRouteCaches();
+    // Add Model leaves `model:meta` with the new row; only a Sync publishes.
+    const sync = await app.request("/api/admin/models/sync", { method: "POST", headers: auth, body: "{}" }, env);
+    expect(sync.status).toBe(200);
+    resetRouteCaches();
     const models = await app.request("/v1/models", { headers: auth }, env);
     const body = (await models.json()) as { object: string; data: unknown[] };
     expect(body.object).toBe("list");

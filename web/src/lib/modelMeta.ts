@@ -6,6 +6,7 @@ import type { ModelMetaTuple } from "./api";
  */
 
 export const KIND_BITS = {
+  none: 0,
   chat: 1,
   embedding: 2,
   image: 4,
@@ -42,9 +43,17 @@ export const SRC_LABELS: Record<number, string> = {
   4: "default",
 };
 
-/** The `?kind=` name of a model's primary kind (for the badge colour). */
+/**
+ * The `?kind=` name of a model's primary kind. A route may serve several
+ * endpoints (kind is a bitmask), so the label comes from the bits rather than an
+ * exact lookup (which showed "unknown" for any combined value).
+ */
 export function kindName(kind: number): string {
-  return KIND_LABELS[kind] || "unknown";
+  if (!kind) return KIND_LABELS[0];
+  const names = Object.keys(KIND_BITS)
+    .filter((key) => (kind & KIND_BITS[key as keyof typeof KIND_BITS]) !== 0)
+    .map((key) => key.replace(/_/g, "-"));
+  return names.length > 0 ? names.join(", ") : "unknown";
 }
 
 export function capsList(caps: number): string[] {
@@ -80,8 +89,14 @@ export function decodeMeta(tuple: ModelMetaTuple | undefined): {
 /** Canonical key used by `modelMeta` for a provider model row. */
 export function canonLookupKey(providerId: string, modelId: string): string {
   let name = (modelId || "").trim().toLowerCase();
-  const prefix = `${providerId.toLowerCase()}/`;
-  if (name.startsWith(prefix)) name = name.slice(prefix.length);
+  // The row may show `cloudflare-ai/@cf/...`: strip the provider prefix once,
+  // then the alias (`cf/@cf/...`) and the namespace (`@cf/meta/...`).
+  for (const prefix of [`${providerId.toLowerCase()}/`, "cloudflare-ai/", "cf/"]) {
+    if (name.startsWith(prefix)) {
+      name = name.slice(prefix.length);
+      break;
+    }
+  }
   // Strip `@cf/`, `@hf/` and one vendor segment, like the write path.
   name = name.replace(/^@(cf|hf)\//, "");
   const slash = name.indexOf("/");

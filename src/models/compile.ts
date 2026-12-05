@@ -23,6 +23,7 @@ import {
   DICT_MAX_TARGETS,
   patchMetaMap,
   readMetaMap,
+  readMetaMapSafe,
   resolveFromDict,
   type DictKv,
 } from "./dict";
@@ -67,32 +68,47 @@ export interface GroupMember {
   u: string;
 }
 
-/** Reads `model:groups` (1 read). Tolerates a malformed value. */
+/**
+ * Reads `model:groups` (1 read). A malformed value raises instead of looking
+ * like "no groups" (rewriting from empty would orphan every fallback group);
+ * writers use `readGroupsSafe`, which rebuilds it.
+ */
 export async function readGroups(kv: DictKv): Promise<GroupMap> {
+  const raw = await kv.get(GROUPS_KEY);
+  if (!raw) return {};
+  let parsed: unknown;
   try {
-    const raw = await kv.get(GROUPS_KEY);
-    if (!raw) return {};
-    const parsed: unknown = JSON.parse(raw);
-    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return {};
-    const out: GroupMap = {};
-    for (const [key, value] of Object.entries(parsed as Record<string, unknown>)) {
-      if (!Array.isArray(value)) continue;
-      const members = value.filter(
-        (item): item is GroupMember =>
-          Boolean(item) &&
-          typeof item === "object" &&
-          typeof (item as GroupMember).p === "string" &&
-          typeof (item as GroupMember).u === "string",
-      );
-      if (members.length > 0) out[key] = members;
-    }
-    return out;
+    parsed = JSON.parse(raw);
   } catch {
-    return {};
+    throw new Error("model:groups is not valid JSON");
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw new Error("model:groups is not an object map");
+  }
+  const out: GroupMap = {};
+  for (const [key, value] of Object.entries(parsed as Record<string, unknown>)) {
+    if (!Array.isArray(value)) continue;
+    const members = value.filter(
+      (item): item is GroupMember =>
+        Boolean(item) &&
+        typeof item === "object" &&
+        typeof (item as GroupMember).p === "string" &&
+        typeof (item as GroupMember).u === "string",
+    );
+    if (members.length > 0) out[key] = members;
+  }
+  return out;
+}
+
+/** Safe variant: `null` when the stored groups are corrupt (never "no groups"). */
+export async function readGroupsSafe(kv: DictKv): Promise<GroupMap | null> {
+  try {
+    return await readGroups(kv);
+  } catch {
+    return null;
   }
 }
 
-/** Writes `model:groups` only when it changed (1 write max). */
 export async function writeGroupsIfChanged(
   kv: DictKv,
   groups: GroupMap,
@@ -139,8 +155,10 @@ export interface ModelTargetInput {
   modelId: string;
   /** Manual override (src = override, never recomputed). */
   override?: { kind?: number; caps?: number; ctx?: number };
-  /** Context length reported by the provider's own discovery. */
+  /** Context length reported by the provider's own discovery (src = default). */
   discoveredCtx?: number;
+  /** Context window from the model's catalog/docs (known: src <= family). */
+  catalogCtx?: number;
 }
 
 export interface CompileResult {
@@ -153,7 +171,16 @@ export interface CompileResult {
   names: string[];
   metaClassified: number;
   unknownModels: string[];
-  dict: { attempted: boolean; status: string; resolved: number; error?: string };
+  dict: {
+    attempted: boolean;
+    status: string;
+    resolved: number;
+    error?: string;
+    /** Canonical ids the dictionary resolved (may carry no context window). */
+    validated?: string[];
+    /** Canonical ids the dictionary does not know. */
+    pending?: string[];
+  };
   kvReads: number;
 }
 
@@ -185,6 +212,41 @@ export function upstreamModelId(input: ModelTargetInput): string {
 /** Canonical id used for metadata lookups (vendor namespaces stripped). */
 export function metaCanonFor(input: ModelTargetInput): string {
   return canonicalId(upstreamModelId(input), []);
+}
+
+/**
+ * Case variants of one model (`llama-3.3-70B` and `llama-3.3-70b` canonicalise to
+ * the same lowercase id) must not overwrite each other in `model:meta`. The
+ * first variant keeps the canonical id; later ones get a `~<provider>` suffix.
+ * `lookup` holds the primary cases seen in this batch, keyed by canonical id.
+ */
+function metaKeyFor(
+  input: ModelTargetInput,
+  metas: Map<string, unknown>,
+  lookup: Map<string, string>,
+): string {
+  const canon = metaCanonFor(input);
+  if (!canon) return "";
+  const provider = input.providerId.toLowerCase();
+  const exact = canonicalId(upstreamModelId(input), []).toLowerCase();
+  const raw = upstreamModelId(input).toLowerCase();
+  // Same case as the canonical id (or the case a previous variant used): share.
+  if (raw === exact || lookup.get(exact) === raw) {
+    lookup.set(exact, lookup.get(exact) ?? raw);
+    return exact;
+  }
+  const current = lookup.get(exact);
+  if (current === undefined) {
+    lookup.set(exact, raw);
+    return exact;
+  }
+  let key = `${exact}~${provider}`;
+  const seen = new Set<string>();
+  while (metas.has(key) || seen.has(key)) {
+    seen.add(key);
+    key = `${key.slice(0, key.lastIndexOf("~") + 1)}${provider}${seen.size + 1}`;
+  }
+  return key;
 }
 
 /** The callable names of one model: `provider/model` plus the bare group name. */
@@ -351,7 +413,12 @@ export async function compileTargets(
   };
   if (targets.length === 0) return result;
 
-  const rawMeta = options.metaMap ? { ...options.metaMap } : kv ? await readMetaMap(kv) : {};
+  let rawMeta: Record<string, MetaTuple> = options.metaMap ? { ...options.metaMap } : {};
+  if (!options.metaMap && kv) {
+    // Writes must not fail on a corrupt map: it is rebuilt by this pass. The
+    // read path and the dashboard use `readMetaMapSafe` and surface it instead.
+    rawMeta = (await readMetaMapSafe(kv)) ?? {};
+  }
   const metas = new Map<string, ModelMeta>();
   for (const [canon, tuple] of Object.entries(rawMeta)) {
     const parsed = fromTuple(tuple);
@@ -362,9 +429,10 @@ export async function compileTargets(
   const patches: Record<string, MetaTuple> = {};
   const canonByTarget = new Map<string, string>();
   const unknown: string[] = [];
+  const canonCases = new Map<string, string>();
 
   for (const target of targets) {
-    const canon = metaCanonFor(target);
+    const canon = metaKeyFor(target, metas, canonCases);
     if (!canon) continue;
     canonByTarget.set(`${target.providerId}\u0000${target.modelId}`, canon);
     const existing = metas.get(canon) ?? null;
@@ -419,7 +487,10 @@ export async function compileTargets(
       providerIds: [target.providerId],
       dict: dictEntries[canon],
       family: pool,
+      // A provider's own discovery wins as a temporary ctx (src = default) when
+      // neither an override, the dictionary nor the family knows one.
       discoveredCtx: target.discoveredCtx,
+      catalogCtx: target.catalogCtx,
     });
     patches[canon] = toTuple(classified);
     metas.set(canon, classified);
@@ -455,7 +526,7 @@ export async function compileTargets(
   const touchedNames = Object.keys(touched);
   if (touchedNames.length === 0) return result;
 
-  const storedGroups = kv ? await readGroups(kv) : {};
+  const storedGroups = kv ? ((await readGroupsSafe(kv)) ?? {}) : {};
   const groups: GroupMap = { ...storedGroups };
   for (const name of touchedNames) {
     const merged = [...(groups[name] || [])];
@@ -562,7 +633,7 @@ export async function removeTargets(
     canon: metaCanonFor(target),
   }));
 
-  const groups: GroupMap = await readGroups(kv);
+  const groups: GroupMap = (await readGroupsSafe(kv)) ?? {};
   const deletedRoutes = new Set<string>();
   let groupsChanged = false;
 
@@ -610,10 +681,13 @@ export function unknownCanonIds(
   targets: ModelTargetInput[],
 ): string[] {
   const out = new Set<string>();
+  const lookup = new Map<string, string>();
+  const keys = new Map<string, unknown>();
   for (const target of targets) {
-    const canon = metaCanonFor(target);
+    const canon = metaKeyFor(target, keys, lookup);
     if (!canon) continue;
-    const existing = meta[canon] ? fromTuple(meta[canon]) : null;
+    const tuple = meta[canon] ?? meta[metaCanonFor(target)];
+    const existing = tuple ? fromTuple(tuple) : null;
     if (!existing || isReclassifiable(existing)) out.add(target.modelId);
   }
   return Array.from(out);

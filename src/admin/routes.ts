@@ -60,6 +60,7 @@ import {
   compileProviderModels,
   removeCompiledModels,
   canonOf,
+  providerModelList,
   routeTargetsFor,
   setModelOverride,
   syncModelsBatch,
@@ -319,23 +320,21 @@ adminRouter.get("/config", async (c) => {
   ]);
 
   // Machine-readable model classification (for the Providers page badges).
-  const modelMeta = await (async () => {
+  // A corrupt `model:meta` must not blank the dashboard: report it and serve {}.
+  const metaState = await (async () => {
     const kv = c.env.OMNI_KEYS as unknown as import("@/models/dict").DictKv | undefined;
-    if (!kv) return {};
-    const [{ readMetaMap }, { readGroups }] = await Promise.all([
-      import("@/models/dict"),
-      import("@/models/compile"),
-    ]);
-    const [meta, groups] = await Promise.all([readMetaMap(kv), readGroups(kv)]);
-    void groups;
-    return meta;
+    if (!kv) return { meta: {}, corrupt: false };
+    const { readMetaMapSafe } = await import("@/models/dict");
+    const meta = await readMetaMapSafe(kv);
+    return { meta: meta ?? {}, corrupt: meta === null };
   })();
-  const modelSynced = cfg && c.env.OMNI_KEYS
+  const modelSynced = c.env.OMNI_KEYS
     ? await (await import("@/models/compile")).readSynced(c.env.OMNI_KEYS as unknown as import("@/models/dict").DictKv)
     : false;
   return c.json({
     modelSynced,
-    modelMeta,
+    modelMeta: metaState.meta,
+    modelMetaCorrupt: metaState.corrupt,
     providers: [
       ...builtInProviders.filter(Boolean),
       ...customProvidersList.filter(Boolean),
@@ -1204,20 +1203,31 @@ adminRouter.post("/providers/:id/fetch-models", async (c) => {
       if (!mut.modelStates) mut.modelStates = {};
 
       if (mut.customProviders[id]) {
-        mut.customProviders[id].models = [...upstreamModels];
+        // Custom providers own their list: upstream is authoritative, plus any
+        // admin-added model the listing did not return (never silently drop it).
+        const adminAdded = (mut.customProviders[id].models || []).filter((m) => !upstreamSet.has(m));
+        mut.customProviders[id].models = Array.from(new Set([...upstreamModels, ...adminAdded]));
         delete mut.customModels[id];
         delete mut.removedModels[id];
       } else {
         const obsoleteStatic = staticCatalog.filter((m) => !upstreamSet.has(m));
-        if (obsoleteStatic.length > 0) {
-          mut.removedModels[id] = obsoleteStatic;
+        // Models the admin removed stay removed until an explicit Add Model,
+        // so re-syncing must not resurrect them.
+        // `obsoleteStatic` is exactly the static ids upstream no longer lists, so
+        // carry the prior list over and append it: removed ids stay removed.
+        const nextRemoved = Array.from(new Set([...(mut.removedModels[id] || []), ...obsoleteStatic]));
+        if (nextRemoved.length > 0) {
+          mut.removedModels[id] = Array.from(new Set(nextRemoved));
         } else {
           delete mut.removedModels[id];
         }
 
+        // Union with the existing custom models: an admin-added model that the
+        // upstream listing does not return is kept (it may not be listed yet).
         const extraUpstream = upstreamModels.filter((m) => !staticSet.has(m));
-        if (extraUpstream.length > 0) {
-          mut.customModels[id] = extraUpstream;
+        const merged = Array.from(new Set([...(mut.customModels[id] || []), ...extraUpstream]));
+        if (merged.length > 0) {
+          mut.customModels[id] = merged;
         } else {
           delete mut.customModels[id];
         }
@@ -1291,14 +1301,11 @@ adminRouter.post("/providers/:id/test-models", async (c) => {
   };
   const cfg = await getAdminConfig(c.env);
   const prov = cfg.customProviders[id] || PROVIDER_REGISTRY[id];
-  const activeCustomModels = cfg.customModels[id] || [];
-  const registryModels =
-    prov?.models && prov.models.length > 0 ? prov.models : getStaticCatalog(id) || [];
-  const removedModels = cfg.removedModels?.[id] || [];
 
-  const discovered = Array.from(new Set([...registryModels, ...activeCustomModels])).filter(
-    (m) => !removedModels.includes(m)
-  );
+  // Same list `enabledTargets` compiles: registry + static catalog + custom
+  // models, minus `removedModels` and models disabled via `modelStates`. Using
+  // the static catalog is what lets `cloudflare-ai` (empty registry) be tested.
+  const discovered = providerModelList(cfg, id);
 
   // Every model in the batch is tested (no 12-model cap); the result order is
   // "as each model finishes", so a slow model never blocks the badges of the
@@ -1471,20 +1478,13 @@ adminRouter.get("/models", async (c) => {
   const q = (c.req.query("q") || "").toLowerCase();
   const cfg = await getAdminConfig(c.env);
   const allModels: Array<{ id: string; provider: string; enabled: boolean }> = [];
-  for (const [pid, p] of Object.entries(PROVIDER_REGISTRY)) {
+  // Built-in providers first, then custom ones: `providerModelList` already
+  // subtracts `removedModels` and disabled `modelStates`; the provider flag is
+  // the only remaining gate.
+  for (const pid of Object.keys(PROVIDER_REGISTRY)) {
+    if (cfg.customProviders?.[pid]) continue;
     const enabled = cfg.providerStates[pid]?.enabled ?? true;
-    const removed = new Set(cfg.removedModels?.[pid] || []);
-    const baseList = p.models && p.models.length > 0 ? p.models : getStaticCatalog(pid) || [];
-    for (const m of baseList) {
-      if (removed.has(m)) continue;
-      allModels.push({
-        id: m,
-        provider: pid,
-        enabled: enabled && (cfg.modelStates[pid + "/" + m]?.enabled ?? true),
-      });
-    }
-    for (const m of cfg.customModels[pid] || []) {
-      if (removed.has(m)) continue;
+    for (const m of providerModelList(cfg, pid)) {
       allModels.push({
         id: m,
         provider: pid,
@@ -1492,14 +1492,13 @@ adminRouter.get("/models", async (c) => {
       });
     }
   }
-  for (const [pid, cp] of Object.entries(cfg.customProviders)) {
-    const removed = new Set(cfg.removedModels?.[pid] || []);
-    for (const m of cp.models || []) {
-      if (removed.has(m)) continue;
+  for (const pid of Object.keys(cfg.customProviders || {})) {
+    const enabled = cfg.providerStates[pid]?.enabled ?? true;
+    for (const m of providerModelList(cfg, pid)) {
       allModels.push({
         id: m,
         provider: pid,
-        enabled: (cfg.providerStates[pid]?.enabled ?? true) && (cfg.modelStates[pid + "/" + m]?.enabled ?? true),
+        enabled: enabled && (cfg.modelStates[pid + "/" + m]?.enabled ?? true),
       });
     }
   }
@@ -1512,7 +1511,7 @@ adminRouter.get("/models", async (c) => {
 adminRouter.post("/models", async (c) => {
   const body = (await c.req.json()) as { provider: string; model: string };
   const model = body.model?.trim();
-  const provider = body.provider?.trim();
+  const provider = normalizeProviderId(body.provider?.trim() || "");
   if (!model || !provider) {
     return c.json({ error: { message: "provider and model are required", type: "validation" } }, 400);
   }
@@ -1521,11 +1520,25 @@ adminRouter.post("/models", async (c) => {
     if (cfg.removedModels[provider]) {
       cfg.removedModels[provider] = cfg.removedModels[provider].filter((m) => m !== model);
     }
-    cfg.customModels[provider] = Array.from(new Set([...(cfg.customModels[provider] || []), model]));
+    if (cfg.customProviders[provider]) {
+      const list = cfg.customProviders[provider].models;
+      if (!list.includes(model)) list.push(model);
+    } else {
+      cfg.customModels[provider] = Array.from(new Set([...(cfg.customModels[provider] || []), model]));
+    }
     const mk = provider + "/" + model;
     if (cfg.modelStates[mk]) delete cfg.modelStates[mk];
   });
-  return c.json({ ok: true, provider, model, customModels: cfg.customModels });
+  // Same write path as the provider-scoped add: classify the id and compile its
+  // `model:meta` / `model:route:*` rows so the model is immediately routable.
+  const compiled = await compileProviderModels(c.env, cfg, provider, { useDict: true });
+  return c.json({
+    ok: true,
+    provider,
+    model,
+    customModels: cfg.customModels,
+    ...(compiled ? { compiled: { routes: compiled.routesWritten, lists: compiled.listsWritten } } : {}),
+  });
 });
 
 adminRouter.post("/models/toggle", async (c) => {
@@ -1547,6 +1560,50 @@ adminRouter.post("/models/toggle", async (c) => {
     void (await removeCompiledModels(c.env, [target]));
   }
   return c.json({ ok: true, provider, model, enabled: cfg.modelStates[mk].enabled });
+});
+
+/**
+ * Batch counterpart of `/models/toggle` (used by "Disable failed models"): one
+ * config write and one compile/remove pass for the whole list, instead of
+ * N requests × (config read-modify-write + compile).
+ */
+adminRouter.post("/models/toggle-batch", async (c) => {
+  const body = (await c.req.json()) as { provider: string; models?: string[]; enabled?: boolean };
+  const provider = normalizeProviderId(body.provider?.trim() || "");
+  const models = Array.from(
+    new Set(
+      (Array.isArray(body.models) ? body.models : [])
+        .map((m) => (typeof m === "string" ? m.trim() : ""))
+        .filter(Boolean),
+    ),
+  );
+  if (!provider || models.length === 0) {
+    return c.json({ error: { message: "provider and models are required", type: "validation" } }, 400);
+  }
+  // A single `enabled` flag applies to all; otherwise each model is flipped.
+  const cfg = await mutateAdminConfig(c.env, (cfg) => {
+    for (const model of models) {
+      const mk = `${provider}/${model}`;
+      const current = cfg.modelStates[mk]?.enabled ?? true;
+      cfg.modelStates[mk] = { enabled: typeof body.enabled === "boolean" ? body.enabled : !current };
+    }
+  });
+  const states = Object.fromEntries(models.map((model) => [model, cfg.modelStates[`${provider}/${model}`].enabled]));
+  const disabledNow = models.filter((model) => !states[model]);
+  // At most one compile pass (adds the now-enabled rows) and one remove pass
+  // (drops the now-disabled rows), regardless of how many models are toggled.
+  const compiled = await compileProviderModels(c.env, cfg, provider, { useDict: false });
+  await removeCompiledModels(
+    c.env,
+    disabledNow.map((modelId) => ({ providerId: provider, modelId })),
+  );
+  return c.json({
+    ok: true,
+    provider,
+    disabled: disabledNow,
+    models: models.map((model) => ({ model, enabled: states[model] })),
+    ...(compiled ? { compiled: { routes: compiled.routesWritten, lists: compiled.listsWritten } } : {}),
+  });
 });
 
 // ---------------------------------------------------------------------------

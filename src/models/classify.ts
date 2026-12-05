@@ -71,7 +71,12 @@ export interface ClassifyInput {
   /** Other classified models, used only to inherit caps/ctx from a family. */
   family?: Array<{ canon: string; kind: number; caps: number; ctx: number; src: number }>;
   /** Context length reported by the provider's own model discovery. */
+  /** Provider-reported window, still a default-grade source. */
   discoveredCtx?: number;
+  /** Provider-reported window (an alias of `discoveredCtx`). */
+  discoveredProviderCtx?: number;
+  /** Window from the model's own catalog/docs (known, not a guess). */
+  catalogCtx?: number;
 }
 
 const isEmpty = (meta: Partial<Pick<ModelMeta, "kind" | "caps" | "ctx">>) =>
@@ -151,11 +156,18 @@ export function classifyModel(input: ClassifyInput): ModelMeta {
     capSrc = Math.min(capSrc, SRC.DICT);
   }
 
-  if ((!ctx || ctx <= 0) && input.discoveredCtx && input.discoveredCtx > 0) {
+  const providerCtx = input.discoveredCtx ?? input.discoveredProviderCtx ?? 0;
+  if ((!ctx || ctx <= 0) && providerCtx > 0) {
     // Provider-reported context length: better than nothing, but still a
     // default-grade source (spec 4.2). It does not downgrade a family match.
-    ctx = input.discoveredCtx;
+    ctx = providerCtx;
     capSrc = Math.max(capSrc, SRC.DEFAULT);
+  }
+  // A static catalog window is known, not guessed: it outlives the "unknown
+  // (default)" grade the provider-reported ctx gets.
+  if ((!ctx || ctx <= 0) && input.catalogCtx && input.catalogCtx > 0) {
+    ctx = input.catalogCtx;
+    if (capSrc > SRC.FAMILY) capSrc = SRC.FAMILY;
   }
 
   // The stored `src` is the weakest source that participated.

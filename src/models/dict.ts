@@ -59,15 +59,34 @@ export interface DictKv {
 
 export type MetaMap = Record<string, MetaTuple>;
 
-/** Reads the whole `model:meta` map (1 read). Tolerates a malformed value. */
+/**
+ * Reads the whole `model:meta` map (1 read).
+ *
+ * A malformed value must never look like "no models": recompiling from an empty
+ * map rewrites every entry (and, for a model with the same canonical id, could
+ * reset an override). It raises instead so the caller skips the write cycle.
+ */
 export async function readMetaMap(kv: DictKv): Promise<MetaMap> {
+  const raw = await kv.get(DICT_META_KEY);
+  if (!raw) return {};
+  let parsed: unknown;
   try {
-    const raw = await kv.get(DICT_META_KEY);
-    if (!raw) return {};
-    const parsed: unknown = JSON.parse(raw);
-    return parsed && typeof parsed === "object" ? (parsed as MetaMap) : {};
+    parsed = JSON.parse(raw);
   } catch {
-    return {};
+    throw new Error("model:meta is not valid JSON");
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw new Error("model:meta is not an object map");
+  }
+  return parsed as MetaMap;
+}
+
+/** Safe variant: `null` when the stored meta is corrupt (never an empty map). */
+export async function readMetaMapSafe(kv: DictKv): Promise<MetaMap | null> {
+  try {
+    return await readMetaMap(kv);
+  } catch {
+    return null;
   }
 }
 
@@ -293,6 +312,10 @@ export interface DictFetchResult {
   resolved: number;
   unknown: string[];
   error?: string;
+  /** Canonical ids found in the dictionary. */
+  validated?: string[];
+  /** Canonical ids still missing from the dictionary (after this attempt). */
+  pending?: string[];
 }
 
 export interface ResolveDictOptions {
@@ -380,11 +403,19 @@ export async function resolveFromDict(
   }
 
   const entries: Record<string, DictEntry> = {};
+  // Validation is separate from the stored entry: the write path may retry the
+  // same canonical id for several providers, and a canon that has no context
+  // window here is worth one more lookup when a provider reports it itself.
+  const validated = new Set<string>();
+  const pending = new Set<string>();
   for (const model of unknown) {
     const entry = dictEntryFromText(text, model, options.providerIds);
+    const canon = canonicalId(model, options.providerIds);
     if (entry) {
-      const canon = canonicalId(model, options.providerIds);
       if (canon) entries[canon] = entry;
+      if (canon) validated.add(canon);
+    } else if (canon) {
+      pending.add(canon);
     }
   }
 
@@ -401,6 +432,8 @@ export async function resolveFromDict(
       status: "ok",
       resolved: Object.keys(entries).length,
       unknown,
+      validated: Array.from(validated),
+      pending: Array.from(pending),
     },
     entries,
   };

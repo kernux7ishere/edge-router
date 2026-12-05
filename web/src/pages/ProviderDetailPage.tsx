@@ -26,6 +26,7 @@ import OAuthModal from "@web/components/providers/OAuthModal";
 import AddApiKeyModal from "@web/components/providers/AddApiKeyModal";
 import EditConnectionModal, { type EditableConnection } from "@web/components/providers/EditConnectionModal";
 import { CAP_BITS, KIND_BITS, canonLookupKey, capsList, ctxLabel, decodeMeta, kindName } from "@web/lib/modelMeta";
+import { disableCandidates, isTestableMeta, setCapBit, testableModels, unknownCaps } from "@web/lib/modelTesting";
 
 export default function ProviderDetailPage({
   providerId,
@@ -496,8 +497,17 @@ export default function ProviderDetailPage({
     }
   };
 
-  const handleTestModels = async (modelsToTest?: string[]) => {
+  const handleTestModels = async (requested?: string[]) => {
     if (!provider) return;
+    // Test Models sends a chat completion: never send an embedding/decision/
+    // image row (rows without meta stay testable).
+    const modelsToTest = requested
+      ? testableModels(requested, provider.id, metaFor)
+      : undefined;
+    if (requested?.length && modelsToTest && modelsToTest.length === 0) {
+      notify("info", t("providers.kindNotTested"));
+      return;
+    }
     const singleModel = modelsToTest?.length === 1 ? modelsToTest[0] : null;
     if (singleModel) setTestingModelId(singleModel);
     else setTesting(true);
@@ -521,8 +531,9 @@ export default function ProviderDetailPage({
         }
       };
       const pending: string[] = [];
-      if (modelsToTest) {
-        // Explicit selection: pass it in one call; the server returns the rest.
+      if (requested) {
+        // Explicit selection (chat rows only): pass it in one call; the server
+        // returns the rest as `skipped`, which is drained below.
         await apiFetchNdjson<Item>(endpoint, { method: "POST", body: JSON.stringify({ models: modelsToTest }) }, onItem);
       } else {
         // "Test all": the first call discovers the list and returns the remainder.
@@ -560,6 +571,11 @@ export default function ProviderDetailPage({
   const failedModelsForDisable = useMemo(() => {
     const qualifying: ModelTestResult[] = [];
     const transient: ModelTestResult[] = [];
+    // A chat probe failing says nothing about a valid embedding/decision row:
+    // only chat (or unclassified) rows may be disabled from a failed test.
+    const disabledable = new Set(
+      provider ? disableCandidates(Object.values(testResults), provider.id, metaFor).map((r) => r.model) : [],
+    );
     for (const result of Object.values(testResults)) {
       if (result.success) continue;
       const isClientError = result.classification === "model_not_supported" || result.status === 400;
@@ -571,10 +587,12 @@ export default function ProviderDetailPage({
         result.status === 408 ||
         result.status >= 500;
       if (isTransient) transient.push(result);
-      else if (isExplicitlyPermanent || isClientError) qualifying.push(result);
+      else if ((isExplicitlyPermanent || isClientError) && disabledable.has(result.model)) {
+        qualifying.push(result);
+      }
     }
     return { qualifying, transient };
-  }, [testResults]);
+  }, [testResults, provider?.id, config?.modelMeta]);
 
   const handleDisableFailedModels = async () => {
     if (!provider) return;
@@ -582,23 +600,30 @@ export default function ProviderDetailPage({
     if (qualifying.length === 0) return;
     setDisablingFailed(true);
     try {
-      for (const result of qualifying) {
-        // Same canonical `provider/model` key the row toggle writes, so the
-        // disabled state lands on the entry GET /admin/config reads back.
-        await apiFetch("/api/admin/models/toggle", {
+      // One batch call (backend compiles/removes per model): only the models it
+      // reports as disabled have their failure badge cleared.
+      const res = await apiFetch<{ ok: boolean; disabled?: string[]; error?: string }>(
+        "/api/admin/models/toggle-batch",
+        {
           method: "POST",
-          body: JSON.stringify({ provider: provider.id, model: result.model, enabled: false }),
-        });
-      }
+          body: JSON.stringify({
+            provider: provider.id,
+            models: qualifying.map((r) => r.model),
+            enabled: false,
+          }),
+        },
+      );
+      if (!res || res.ok === false) throw new Error(res?.error || "Failed to disable models");
+      const disabled = res.disabled ?? [];
       await loadAll();
       // Drop the stale failure badges for the rows that are now disabled.
       setTestResults((prev) => {
         const next = { ...prev };
-        for (const result of qualifying) delete next[result.model];
+        for (const model of disabled) delete next[model];
         return next;
       });
       setDisableFailedOpen(false);
-      notify("success", `Disabled ${qualifying.length} model(s)`);
+      notify("success", `Disabled ${disabled.length} model(s)`);
     } catch (err: any) {
       notify("error", err.message || "Failed to disable models");
     } finally {
@@ -736,19 +761,39 @@ export default function ProviderDetailPage({
     try {
       let cursor: number | null = 0;
       let processed = 0;
-      for (let guard = 0; guard < 200 && cursor !== null; guard++) {
-        const page: { ok: boolean; processed: number; nextCursor: number | null } = await apiFetch(
-          "/api/admin/models/sync",
-          {
-            method: "POST",
-            body: JSON.stringify({ provider: provider.id, cursor }),
-          },
-        );
+      // A hard stop keeps a stuck cursor from looping forever (Free CPU budget).
+      const limit = 200;
+      let pages = 0;
+      for (; pages < limit && cursor !== null; pages++) {
+        // `processed` is the number of model rows compiled by the sync call.
+        const page: {
+          ok: boolean;
+          processed: number;
+          nextCursor: number | null;
+          error?: string;
+          routesWritten?: number;
+          compiled?: number;
+        } = await apiFetch("/api/admin/models/sync", {
+          method: "POST",
+          body: JSON.stringify({ provider: provider.id, cursor }),
+        });
+        if (page.ok === false) throw new Error(page.error || "Route sync failed");
         processed += page.processed || 0;
         setSyncingRoutes(processed);
-        cursor = page.nextCursor;
+        cursor = page.nextCursor ?? null;
       }
-      notify("success", `Synced ${processed} model route(s)`);
+      if (cursor !== null) {
+        // Stopped at the iteration guard with work left: not a success.
+        notify(
+          "warning",
+          t("providers.syncRoutesPartial", {
+            count: processed,
+            remaining: Number.isFinite(cursor) ? String(cursor) : "?",
+          }),
+        );
+      } else {
+        notify("success", `Synced ${processed} model(s)`);
+      }
       await loadAll();
     } catch (err: any) {
       notify("error", err.message || "Route sync failed");
@@ -1891,8 +1936,14 @@ export default function ProviderDetailPage({
                 const tr = testResults[m];
                 const isCopied = copiedModel === m;
                 const isRowTesting = testingModelId === m;
-                const fullModelId = m.startsWith(`${provider.id}/`) ? m : `${provider.id}/${m}`;
-                const meta = metaFor(provider.id, m);
+
+                // The badge reads `model:meta`, which only exists once a row has
+                // been classified. An explicit override sets `src = 0`, so when
+                // nothing is found the modal opens in "not routable" (nothing
+                // auto-applies) instead of showing a misleading "default".
+                const meta = metaFor(provider.id, m) ?? { kind: KIND_BITS.none, caps: 0, ctx: 0, src: 5 };
+                // Rows without meta (unclassified) stay testable.
+                const testable = isTestableMeta(metaFor(provider.id, m));
 
                 return (
                   <div
@@ -1904,7 +1955,9 @@ export default function ProviderDetailPage({
                     <div className="min-w-0 flex-1">
                       <div className="flex items-center gap-2 flex-wrap">
                         <code className="text-xs sm:text-sm font-mono text-text-main break-all sm:truncate">
-                          {fullModelId}
+                          {/* The page is already the provider: do not repeat
+                              `cloudflare-ai/@cf/...` (copy still copies it). */}
+                          {m}
                         </code>
                         {!isKnown && (
                           <Badge variant="info" size="sm">
@@ -1942,10 +1995,12 @@ export default function ProviderDetailPage({
                               className={`rounded px-1 ${
                                 meta.src === 0
                                   ? "bg-amber-500/15 text-amber-600 dark:text-amber-400"
-                                  : "bg-surface-3 text-text-muted"
+                                  : meta.src === 5
+                                    ? "bg-surface-3 text-text-muted italic"
+                                    : "bg-surface-3 text-text-muted"
                               }`}
                             >
-                              {["override", "dict", "family", "regex", "default"][meta.src] ?? "?"}
+                              {["override", "dict", "family", "regex", "default", "unclassified"][meta.src] ?? "?"}
                             </span>
                           </button>
                         )}
@@ -1977,9 +2032,9 @@ export default function ProviderDetailPage({
                       <button
                         type="button"
                         onClick={() => handleTestModels([m])}
-                        disabled={testing || isRowTesting}
-                        className="p-1.5 rounded-lg text-text-muted hover:text-primary hover:bg-surface-2 transition-colors cursor-pointer disabled:opacity-50"
-                        title="Test model"
+                        disabled={testing || isRowTesting || !testable}
+                        className="p-1.5 rounded-lg text-text-muted hover:text-primary hover:bg-surface-2 transition-colors cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
+                        title={testable ? "Test model" : t("providers.kindNotTested")}
                       >
                         <span
                           className={`material-symbols-outlined text-[16px] ${
@@ -2152,6 +2207,8 @@ export default function ProviderDetailPage({
                   ["tools", CAP_BITS.tools],
                   ["vision", CAP_BITS.vision],
                   ["reasoning", CAP_BITS.reasoning],
+                  ["coding", CAP_BITS.coding],
+                  ["structured_output", CAP_BITS.structured_output],
                 ] as const
               ).map(([label, bit]) => (
                 <label key={label} className="flex items-center gap-1.5 text-xs cursor-pointer">
@@ -2160,17 +2217,24 @@ export default function ProviderDetailPage({
                     className="accent-[var(--color-primary)]"
                     checked={(overrideTarget.caps & bit) !== 0}
                     onChange={(e) =>
-                      setOverrideTarget((cur) =>
-                        cur
-                          ? { ...cur, caps: e.target.checked ? cur.caps | bit : cur.caps & ~bit }
-                          : cur,
-                      )
+                      // Toggling a known bit keeps every unknown bit intact.
+                      setOverrideTarget((cur) => (cur ? { ...cur, caps: setCapBit(cur.caps, bit, e.target.checked) } : cur))
                     }
                   />
-                  {label}
+                  {label === "structured_output" ? t("providers.structuredOutput") : label}
                 </label>
               ))}
             </div>
+              {(() => {
+                const known =
+                  CAP_BITS.tools | CAP_BITS.vision | CAP_BITS.reasoning | CAP_BITS.coding | CAP_BITS.structured_output;
+                const extra = unknownCaps(overrideTarget.caps, known);
+                if (!extra) return null;
+                // Unknown bits are not editable here; they are preserved on save.
+                return (
+                  <p className="text-[11px] text-text-muted">{t("providers.unknownCaps", { bits: String(extra) })}</p>
+                );
+              })()}
 
             <Input
               label={t("providers.overrideCtx")}
