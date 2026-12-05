@@ -722,6 +722,11 @@ export default function ProviderDetailPage({
   };
 
   const modelMeta = config?.modelMeta || {};
+  /**
+   * Test Models sends a chat completion; a provider entry whose kind cannot be
+   * exercised by it is shown as "not tested" instead of a fake failure.
+   */
+  const supportsKind = (p: ProviderItem, kind: number) => kind === KIND_BITS.chat;
   const metaFor = (providerIdForKey: string, modelId: string) =>
     decodeMeta(modelMeta[canonLookupKey(providerIdForKey, modelId)]);
 
@@ -1921,6 +1926,14 @@ export default function ProviderDetailPage({
                             className="inline-flex items-center gap-1 rounded-full border border-border-subtle bg-surface-2 px-2 py-0.5 text-[10px] font-mono text-text-muted hover:border-primary/40 hover:text-primary cursor-pointer"
                           >
                             <span className="font-semibold text-text-main">{kindName(meta.kind)}</span>
+                            {!supportsKind(provider, meta.kind) && (
+                              <span
+                                className="rounded px-1 bg-surface-3 text-text-muted"
+                                title={t("providers.kindNotTested")}
+                              >
+                                not tested
+                              </span>
+                            )}
                             <span>· ctx {ctxLabel(meta.ctx)}</span>
                             {capsList(meta.caps).length > 0 && (
                               <span>· {capsList(meta.caps).join(",")}</span>
