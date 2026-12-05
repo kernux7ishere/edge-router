@@ -101,12 +101,65 @@ describe("QA round 2-6 remaining items", () => {
       expect(res.headers.get("content-type")).toContain("ndjson");
 
       const lines = (await res.text()).split("\n").filter(Boolean).map((line) => JSON.parse(line));
-      expect(lines[0]).toEqual({ type: "start", total: 15 });
+      // 15 models fit one invocation; nothing is deferred.
+      expect(lines[0]).toEqual({ type: "start", total: 15, skipped: 0 });
       const results = lines.filter((l) => l.type === "result").map((l) => l.result.model);
       expect(results.sort()).toEqual([...models].sort());
-      expect(lines[lines.length - 1]).toEqual({ type: "done" });
+      expect(lines[lines.length - 1]).toEqual({ type: "done", skipped: [] });
       // Every model was actually tested.
       expect(new Set(calls).size).toBe(15);
+    });
+
+    it("caps one invocation at 40 models and returns the rest as skipped (Bug 26)", async () => {
+      const env = createMockEnv();
+      const models = Array.from({ length: 95 }, (_, i) => `m-${i}`);
+      await seedProvider(env, models);
+
+      const calls: string[] = [];
+      vi.stubGlobal(
+        "fetch",
+        vi.fn(async (_url: string | URL | Request, init?: RequestInit) => {
+          calls.push(JSON.parse(String(init?.body)).model);
+          return new Response(JSON.stringify({ ok: true }), { status: 200, headers: { "Content-Type": "application/json" } });
+        }),
+      );
+
+      // Page 1: no models -> the provider's list, capped at 40.
+      const page1 = await app.request("/api/admin/providers/bay/test-models", { method: "POST", headers: auth, body: "{}" }, env);
+      const lines1 = (await page1.text()).split("\n").filter(Boolean).map((l) => JSON.parse(l));
+      const start1 = lines1[0] as { total: number; skipped: number };
+      expect(start1.total).toBe(40);
+      expect(start1.skipped).toBe(55);
+      expect(calls.length).toBe(40);
+      const done1 = lines1[lines1.length - 1] as { skipped: string[] };
+      expect(done1.skipped).toEqual(models.slice(40));
+      // A 485-model provider needs ceil(485/40) = 13 calls, under the 50-subrequest cap.
+      expect(start1.total + done1.skipped.length).toBe(95);
+
+      // Page 2: the caller passes the remainder back, again capped at 40.
+      calls.length = 0;
+      const page2 = await app.request(
+        "/api/admin/providers/bay/test-models",
+        { method: "POST", headers: auth, body: JSON.stringify({ models: done1.skipped }) },
+        env,
+      );
+      const lines2 = (await page2.text()).split("\n").filter(Boolean).map((l) => JSON.parse(l));
+      expect((lines2[0] as { total: number }).total).toBe(40);
+      expect((lines2[lines2.length - 1] as { skipped: string[] }).skipped).toEqual(models.slice(80));
+      expect(calls.length).toBe(40);
+    });
+
+    it("the cap is 40 whatever the requested list (subrequest budget)", async () => {
+      const env = createMockEnv();
+      await seedProvider(env, Array.from({ length: 60 }, (_, i) => `x-${i}`));
+      vi.stubGlobal("fetch", vi.fn(async () => new Response("{}", { status: 200 })));
+      const res = await app.request(
+        "/api/admin/providers/bay/test-models",
+        { method: "POST", headers: auth, body: JSON.stringify({ models: Array.from({ length: 60 }, (_, i) => `x-${i}`) }) },
+        env,
+      );
+      const lines = (await res.text()).split("\n").filter(Boolean).map((l) => JSON.parse(l));
+      expect(lines.filter((l) => l.type === "result").length).toBe(40);
     });
   });
 

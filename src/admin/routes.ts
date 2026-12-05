@@ -1275,6 +1275,13 @@ adminRouter.post("/providers/:id/fetch-models", async (c) => {
   });
 });
 
+/**
+ * Test Models budget: a Worker invocation has a 50-subrequest cap and each
+ * tested model costs one fetch (plus retries), so a call tests at most this
+ * many models and returns the remainder as `skipped`.
+ */
+const TEST_MODELS_PER_INVOCATION = 40;
+
 adminRouter.post("/providers/:id/test-models", async (c) => {
   const id = normalizeProviderId(c.req.param("id"));
   const body = (await c.req.json().catch(() => ({}))) as {
@@ -1296,12 +1303,19 @@ adminRouter.post("/providers/:id/test-models", async (c) => {
   // Every model in the batch is tested (no 12-model cap); the result order is
   // "as each model finishes", so a slow model never blocks the badges of the
   // ones after it.
-  const targetModels =
+  const requestedModels =
     Array.isArray(body.models) && body.models.length > 0 ? body.models : discovered;
 
-  if (targetModels.length === 0) {
+  if (requestedModels.length === 0) {
     return c.json({ ok: false, results: [], message: "No models registered to test" });
   }
+
+  // One Worker invocation may issue ~50 subrequests (upstream fetches); a test
+  // is one fetch, plus retries. Test at most 40 per call and tell the caller
+  // what is left, so a 485-model provider is walked in ~13 calls instead of
+  // dying after the first 50 with fake "other_error" results.
+  const targetModels = requestedModels.slice(0, TEST_MODELS_PER_INVOCATION);
+  const skipped = requestedModels.slice(targetModels.length);
 
   const explicitKey = body.apiKey?.trim() || "";
   const providerCredentials = explicitKey
@@ -1377,7 +1391,7 @@ adminRouter.post("/providers/:id/test-models", async (c) => {
   const stream = new ReadableStream<Uint8Array>({
     async start(controller) {
       const send = (payload: unknown) => controller.enqueue(encoder.encode(`${JSON.stringify(payload)}\n`));
-      send({ type: "start", total: targetModels.length });
+      send({ type: "start", total: targetModels.length, skipped: skipped.length });
       let next = 0;
       const worker = async () => {
         for (;;) {
@@ -1405,7 +1419,7 @@ adminRouter.post("/providers/:id/test-models", async (c) => {
       };
       try {
         await Promise.all(Array.from({ length: concurrency }, () => worker()));
-        send({ type: "done" });
+        send({ type: "done", skipped });
       } catch (err: unknown) {
         send({ type: "error", error: err instanceof Error ? err.message : String(err) });
       } finally {

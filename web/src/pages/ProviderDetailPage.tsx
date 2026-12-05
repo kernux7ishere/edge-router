@@ -501,31 +501,50 @@ export default function ProviderDetailPage({
     const singleModel = modelsToTest?.length === 1 ? modelsToTest[0] : null;
     if (singleModel) setTestingModelId(singleModel);
     else setTesting(true);
-    let total = 0;
     let okCount = 0;
+    let tested = 0;
+    let expected = modelsToTest?.length ?? 0;
     try {
-      // The endpoint streams one result per line, so each row's badge appears
-      // the moment its model finishes instead of after the whole batch.
-      await apiFetchNdjson<{ type: string; total?: number; result?: ModelTestResult; error?: string }>(
-        `/api/admin/providers/${encodeURIComponent(provider.id)}/test-models`,
-        {
-          method: "POST",
-          body: JSON.stringify(modelsToTest ? { models: modelsToTest } : {}),
-        },
-        (item) => {
-          if (item.type === "start") {
-            total = item.total ?? 0;
-            return;
-          }
-          if (item.type === "result" && item.result) {
-            const result = item.result;
-            total = Math.max(total, 1);
-            if (result.success) okCount += 1;
-            setTestResults((prev) => ({ ...prev, [result.model]: result }));
-          }
-        },
-      );
-      notify("success", `Tested ${total} model(s): ${okCount} passed`);
+      // A Worker invocation reaches only ~50 subrequests: the endpoint tests
+      // ≤40 models per call and returns the rest as `skipped`, so walk the
+      // queue here and show "tested X of N". Each call streams one result per
+      // line, so a row's badge appears the moment its model finishes.
+      const endpoint = `/api/admin/providers/${encodeURIComponent(provider.id)}/test-models`;
+      type Item = { type: string; total?: number; skipped?: string[]; result?: ModelTestResult };
+      const onItem = (item: Item) => {
+        if (item.type === "done" && item.skipped?.length) pending.push(...item.skipped);
+        if (item.type === "result" && item.result) {
+          const result = item.result;
+          tested += 1;
+          if (result.success) okCount += 1;
+          setTestResults((prev) => ({ ...prev, [result.model]: result }));
+        }
+      };
+      const pending: string[] = [];
+      if (modelsToTest) {
+        // Explicit selection: pass it in one call; the server returns the rest.
+        await apiFetchNdjson<Item>(endpoint, { method: "POST", body: JSON.stringify({ models: modelsToTest }) }, onItem);
+      } else {
+        // "Test all": the first call discovers the list and returns the remainder.
+        await apiFetchNdjson<Item>(endpoint, { method: "POST", body: JSON.stringify({}) }, (item) => {
+          if (item.type === "start") expected = (item.total ?? 0) + (item.skipped?.length ?? 0);
+          onItem(item);
+        });
+      }
+      // Keep draining what the server handed back, 40 at a time (its own cap).
+      while (pending.length > 0) {
+        const batch = pending.splice(0, 40);
+        await apiFetchNdjson<Item>(
+          endpoint,
+          { method: "POST", body: JSON.stringify({ models: batch }) },
+          (item) => {
+            if (item.type === "start") expected += item.skipped?.length ?? 0;
+            onItem(item);
+          },
+        );
+      }
+      const testedLabel = expected > tested ? `${tested} of ${expected}` : String(tested);
+      notify("success", `Tested ${testedLabel} model(s): ${okCount} passed`);
     } catch (err: any) {
       notify("error", err.message || "Model test failed");
     } finally {
