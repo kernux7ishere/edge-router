@@ -13,6 +13,7 @@ import { executeResponsesUpstream } from "./responses";
 import { aggregateOpenAISseToJson } from "./sseAggregate";
 import type { ChatCompletionRequest } from "@/types/openai";
 import type { EnvBindings } from "@/types/provider";
+import { EGRESS_HEADER, egressFetchWithFallback, tagEgressHeaders } from "@/routing/egress";
 
 /** `Object.entries`-like iteration that skips inherited members (e.g. `toString`). */
 export function ownEntries<T>(table: Record<string, T> | undefined): Array<[string, T]> {
@@ -157,12 +158,12 @@ export async function executeOpenAICompatible(
     }
     const compatReasoningEffort = geminiCompatReasoningEffort(cleanModel, request.reasoning_effort);
 
-    const res = await (() => {
-      const init: RequestInit = {
+    const geminiInit = (() => {
+      const headers: Record<string, string> = { "Content-Type": "application/json" };
+      if (useOpenAICompat) headers.Authorization = `Bearer ${token}`;
+      return {
         method: "POST",
-        headers: useOpenAICompat
-          ? { "Content-Type": "application/json", Authorization: `Bearer ${token}` }
-          : { "Content-Type": "application/json" },
+        headers,
         body: JSON.stringify(
           useOpenAICompat
             ? {
@@ -180,8 +181,22 @@ export async function executeOpenAICompatible(
         ),
         signal,
       };
-      return proxiedFetch(url, init, proxyUrl, upstreamProxyUrl);
     })();
+
+    // Gemini is geo-restricted: it is the only provider routed through the
+    // pass-through egress Durable Object (US West). A manual relay/proxy still
+    // wins, so operators are not locked out of their own egress.
+    let res: Response;
+    if (proxyUrl || upstreamProxyUrl) {
+      res = tagEgressHeaders(
+        await proxiedFetch(url, geminiInit, proxyUrl, upstreamProxyUrl),
+        "direct",
+        providerId,
+      );
+    } else {
+      const routed = await egressFetchWithFallback(env, providerId, url, geminiInit);
+      res = tagEgressHeaders(routed.response, routed.egress, providerId);
+    }
 
     if (!res.ok) {
       const errText = await res.text();
@@ -199,25 +214,29 @@ export async function executeOpenAICompatible(
     if (!isStream) {
       const geminiJson = await res.json();
       const openAiJson = useOpenAICompat ? geminiJson : formatGeminiToOpenAI(geminiJson, modelName);
-      return new Response(JSON.stringify(openAiJson), {
-        headers: { "Content-Type": "application/json" },
-      });
+      // Keep the diagnostic egress header so callers can see the path used.
+      const headers: Record<string, string> = { "Content-Type": "application/json" };
+      const egressTag = res.headers.get(EGRESS_HEADER);
+      if (egressTag) headers[EGRESS_HEADER] = egressTag;
+      return new Response(JSON.stringify(openAiJson), { headers });
     }
 
     if (useOpenAICompat) {
-      return new Response(res.body, {
-        headers: {
-          "Content-Type": "text/event-stream",
-          "Cache-Control": "no-cache",
-          Connection: "keep-alive",
-        },
-      });
+      const headers: Record<string, string> = {
+        "Content-Type": "text/event-stream",
+        "Cache-Control": "no-cache",
+        Connection: "keep-alive",
+      };
+      const egressTag = res.headers.get(EGRESS_HEADER);
+      if (egressTag) headers[EGRESS_HEADER] = egressTag;
+      return new Response(res.body, { headers });
     }
 
     const { readable, writable } = new TransformStream();
     const writer = writable.getWriter();
     const encoder = new TextEncoder();
     const decoder = new TextDecoder();
+    const geminiEgressTag = res.headers.get(EGRESS_HEADER);
 
     const reader = res.body?.getReader();
     if (!reader) return new Response("Missing response body", { status: 500 });
@@ -267,6 +286,7 @@ export async function executeOpenAICompatible(
         "Content-Type": "text/event-stream",
         "Cache-Control": "no-cache",
         Connection: "keep-alive",
+        ...(geminiEgressTag ? { [EGRESS_HEADER]: geminiEgressTag } : {}),
       },
     });
   }

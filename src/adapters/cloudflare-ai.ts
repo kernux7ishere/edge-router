@@ -12,9 +12,22 @@ export async function executeCloudflareAI(
     throw new Error("Cloudflare Workers AI binding (env.AI) is not configured on this Worker.");
   }
 
-  let cfModel = modelName.replace(/^cloudflare-ai\//, "");
-  if (!cfModel.startsWith("@cf/")) {
-    cfModel = "@cf/meta/llama-3.3-70b-instruct-fp8-fast";
+  // A bare id (`llama-3.3-70b-instruct-fp8-fast`) is a Workers AI model too.
+  // Anything else is an unknown model, not a reason to silently bill another
+  // one — callers must see which model they actually asked for.
+  const rawModel = modelName.replace(/^cloudflare-ai\//, "");
+  const cfModel = rawModel.startsWith("@cf/") ? rawModel : `@cf/meta/${rawModel}`;
+  if (!/^@cf\/[a-z0-9-]+\/[A-Za-z0-9._:/-]+$/.test(cfModel)) {
+    return new Response(
+      JSON.stringify({
+        error: {
+          message: `Unknown Workers AI model '${modelName}'. Use an @cf/<publisher>/<model> id listed by /v1/models.`,
+          type: "invalid_request_error",
+          code: "unknown_model",
+        },
+      }),
+      { status: 400, headers: { "Content-Type": "application/json" } }
+    );
   }
 
   const messages = request.messages.map((m) => ({
@@ -138,14 +151,24 @@ export async function executeCloudflareAI(
       headers: { "Content-Type": "application/json" },
     });
   } catch (error: any) {
+    const detail = String(error?.message || error);
+    // The binding reports a retired id as a plain AiError; callers should not
+    // have to read binding internals to learn the model is gone.
+    const removed = /no such model|not found|deprecated|unknown model|does not exist/i.test(detail);
     return new Response(
       JSON.stringify({
         error: {
-          message: `Workers AI error (${cfModel}): ${error.message || error}`,
+          message: `Workers AI error (${cfModel}): ${detail}`,
           type: "workers_ai_error",
+          ...(removed
+            ? {
+                code: "model_unavailable",
+                hint: "This Workers AI model was removed or is no longer served; pick another id from /v1/models.",
+              }
+            : {}),
         },
       }),
-      { status: 500, headers: { "Content-Type": "application/json" } }
+      { status: removed ? 404 : 500, headers: { "Content-Type": "application/json" } }
     );
   }
 }

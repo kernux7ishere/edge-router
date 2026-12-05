@@ -276,7 +276,14 @@ export interface ComboConfig {
   id: string;
   name: string;
   description?: string;
-  strategy: "priority" | "round-robin" | "p2c" | "lowest-cost" | "random";
+  strategy:
+    | "priority"
+    | "round-robin"
+    | "p2c"
+    | "lowest-cost"
+    | "random"
+    /** Latency-aware: lowest measured TTFT first, priority order until data exists. */
+    | "auto-combo";
   targets: ComboTarget[];
   enabled: boolean;
   createdAt?: string;

@@ -121,11 +121,24 @@ export interface ComboRule {
   }>;
 }
 
+/** Durable Object namespace shape used by the pass-through egress DO. */
+export interface DurableObjectNamespaceLike {
+  getByName(
+    name: string,
+    options?: { locationHint?: string },
+  ): { fetch(input: string | Request, init?: RequestInit): Promise<Response> };
+}
+
 export interface EnvBindings {
   // Cloudflare bindings
   ASSETS?: Fetcher;
-  /** Optional serverless egress Worker that tunnels Antigravity through a proxy. */
-  AGY_EGRESS?: Fetcher;
+  /**
+   * Geo-aware pass-through egress Durable Object (class `EgressDO` in
+   * src/index.ts). Only geo-restricted providers are sent through it.
+   */
+  EGRESS?: DurableObjectNamespaceLike;
+  /** Cloudflare runtime context; `exports.EgressDO` is the same namespace in dev. */
+  ctx?: { exports?: { EgressDO?: DurableObjectNamespaceLike }; waitUntil(p: Promise<unknown>): void };
   /** Sticky HTTP/SOCKS5 proxies for Antigravity, comma or newline separated. */
   AGY_PROXY_URLS?: string;
   /** Set to "true" to refuse direct Antigravity egress when no proxy is set. */

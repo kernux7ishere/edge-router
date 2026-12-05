@@ -24,6 +24,7 @@ const ROUTING_STRATEGIES = [
   { value: "lkgp", label: "Last Known Good Provider (LKGP)" },
   { value: "session-affinity", label: "Session Affinity" },
   { value: "random", label: "Random" },
+  { value: "auto-combo", label: "Auto (latency-aware: lowest TTFT first)" },
 ];
 
 // Mirrors SEARCH_PROVIDER_ORDER in src/config/searchProviders.ts: only engines

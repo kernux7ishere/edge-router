@@ -9,9 +9,8 @@ import {
 import { listAllAvailableModels } from "@/config/modelRegistry";
 import { resolveCandidates } from "@/routing/cascade";
 import { routeFromPath } from "../web/src/lib/appRoutes";
-import type { ComboConfig } from "../web/src/lib/api";
 import { isKnownModelValue, buildKnownModelIndex } from "../web/src/lib/modelValidation";
-import type { AdminConfig } from "@/admin/store";
+import type { AdminConfig, ComboConfig } from "@/admin/store";
 import type { EnvBindings } from "@/types/provider";
 
 function createMockEnv(): EnvBindings {

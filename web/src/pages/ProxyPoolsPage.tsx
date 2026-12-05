@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import { apiFetch, type ProxyPool, type ProxyPoolEntry } from "@web/lib/api";
 import { useI18n } from "@web/i18n";
 import { useToast } from "@web/lib/toast";
@@ -44,31 +44,6 @@ export default function ProxyPoolsPage() {
   const [filter, setFilter] = useState<"all" | "active" | "disabled">("all");
   const [probeResults, setProbeResults] = useState<Record<string, ProbeResult>>({});
   const [probing, setProbing] = useState<string | null>(null);
-  const [deployOpen, setDeployOpen] = useState(false);
-  const deployRef = useRef<HTMLDivElement | null>(null);
-  const deployButtonRef = useRef<HTMLButtonElement | null>(null);
-
-  // Standard dropdown behaviour: Escape and outside clicks close the menu, and
-  // focus returns to the trigger when it closes from the keyboard.
-  useEffect(() => {
-    if (!deployOpen) return;
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === "Escape") {
-        setDeployOpen(false);
-        deployButtonRef.current?.focus();
-      }
-    };
-    const onPointerDown = (event: PointerEvent) => {
-      if (!deployRef.current?.contains(event.target as Node)) setDeployOpen(false);
-    };
-    document.addEventListener("keydown", onKeyDown);
-    document.addEventListener("pointerdown", onPointerDown);
-    return () => {
-      document.removeEventListener("keydown", onKeyDown);
-      document.removeEventListener("pointerdown", onPointerDown);
-    };
-  }, [deployOpen]);
-
   const load = useCallback(async () => {
     setLoading(true);
     try {
@@ -230,58 +205,6 @@ export default function ProxyPoolsPage() {
           <p className="text-sm text-text-muted mt-1">{t("page.proxyPools.desc")}</p>
         </div>
         <div className="flex flex-wrap items-center gap-2">
-          <div className="relative isolate" ref={deployRef}>
-            <Button
-              id="deploy-relay-trigger"
-              ref={deployButtonRef}
-              variant="secondary"
-              icon="cloud_upload"
-              iconRight="expand_more"
-              aria-haspopup="menu"
-              aria-expanded={deployOpen}
-              onClick={() => setDeployOpen((open) => !open)}
-            >
-              Deploy Relay
-            </Button>
-            {deployOpen && (
-              <div
-                role="menu"
-                aria-labelledby="deploy-relay-trigger"
-                // Start-aligned to the trigger on mobile (the button wraps to the
-                // left edge of the action row) and end-aligned on desktop (the
-                // button sits at the end of the row). A bare `right-0` pushed the
-                // menu off-screen on narrow screens.
-                className="absolute left-0 top-[calc(100%+0.5rem)] z-30 w-[min(20rem,calc(100vw-2rem))] rounded-xl border border-border-subtle bg-surface shadow-xl md:left-auto md:right-0"
-              >
-                <a
-                  role="menuitem"
-                  className="block rounded-t-xl px-3 py-2.5 hover:bg-surface-2"
-                  href="https://github.com/kernux7ishere/edge-router/blob/main/relay/README.md"
-                  target="_blank"
-                  rel="noreferrer"
-                >
-                  <span className="block text-sm font-medium text-text-main break-words">Node.js / Docker VPS</span>
-                  <span className="mt-0.5 block text-xs text-text-muted">
-                    Required for HTTP and SOCKS5 proxy pools
-                  </span>
-                </a>
-                <div className="border-t border-border-subtle px-3 py-2.5">
-                  <span className="block text-sm font-medium text-text-main">Cloudflare Worker</span>
-                  <span className="mt-0.5 block text-xs text-text-muted">
-                    Direct relay only; cannot dial HTTP/SOCKS5
-                  </span>
-                  <a
-                    className="mt-1.5 inline-block text-xs font-medium text-primary underline underline-offset-2"
-                    href="https://github.com/kernux7ishere/edge-router/blob/main/relay/README.md#option-b--cloudflare-worker-with-smart-placement-experimental"
-                    target="_blank"
-                    rel="noreferrer"
-                  >
-                    Open deployment guide
-                  </a>
-                </div>
-              </div>
-            )}
-          </div>
           <Button
             variant="secondary"
             icon="playlist_add"
@@ -300,7 +223,6 @@ export default function ProxyPoolsPage() {
           layer anchored under its trigger, and it is taller than the page gap,
           so reserve its height while open (all widths) to keep the Proxy Relay
           card title/subtitle and URL input visible instead of covered. */}
-      <div className={deployOpen ? "h-28 md:h-32" : undefined} aria-hidden="true" />
       <Card title="Proxy Relay" subtitle="Relay URL for all providers and connections assigned to a pool" icon="hub">
         <div className="flex flex-col md:flex-row gap-3 md:items-end">
           <Input

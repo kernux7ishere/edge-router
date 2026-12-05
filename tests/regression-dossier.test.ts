@@ -130,7 +130,7 @@ describe("Model Subsystem & Gateway Regression Suite", () => {
   it("discoverModels declares discoverySupported: false for cloudflare-ai", async () => {
     const cfRes = await discoverModels("cloudflare-ai");
     expect(cfRes.discoverySupported).toBe(false);
-    expect(cfRes.models.length).toBe(12);
+    expect(cfRes.models.length).toBe(getStaticCatalog("cloudflare-ai").length);
   });
 
   it("DEFAULT_COMBOS lives solely in store.ts and not in constants.ts", () => {
@@ -184,7 +184,9 @@ describe("Model Subsystem & Gateway Regression Suite", () => {
 
   it("modelRegistry centralizes static catalogs and lists available models", () => {
     const cfModels = getStaticCatalog("cloudflare-ai");
-    expect(cfModels.length).toBe(12);
+    // Exact size is pinned by tests/cloudflare-catalog.test.ts (checked against
+    // the Workers AI docs); here only the shape matters.
+    expect(cfModels.length).toBeGreaterThan(0);
     expect(cfModels).toContain("@cf/meta/llama-3.3-70b-instruct-fp8-fast");
 
     const agyModels = getStaticCatalog("antigravity");

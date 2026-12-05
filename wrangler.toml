@@ -37,10 +37,10 @@ CACHE_TTL_SECONDS = "3600"
 # HEAVY_FALLBACK_URL = ""
 QUOTA_MAX_REQUESTS = "1000"
 QUOTA_WINDOW_SECONDS = "60"
-# Antigravity sticky proxies (comma/newline separated). Prefer a Proxy Pool
-# assignment instead; this is the fallback for simple deployments.
+# Antigravity sticky proxy list. Each entry is a bare http:// or socks5:// URL;
+# it needs a relay that can dial it (a Proxy Pool with a relay URL / Egress
+# Relay in the dashboard). Refuse direct Antigravity egress without a proxy:
 # AGY_PROXY_URLS = "http://user:pass@203.0.113.10:8080"
-# Refuse direct Cloudflare egress when no Antigravity proxy is configured.
 # AGY_REQUIRE_PROXY = "false"
 
 [observability]
@@ -52,15 +52,21 @@ binding = "OMNI_KEYS"
 [[kv_namespaces]]
 binding = "OMNI_CACHE"
 
-# Serverless Antigravity egress (see workers/agy-egress). The Worker dials the
-# sticky proxy itself, so no VPS relay is needed.
+# Geo-aware pass-through egress (see src/routing/egress.ts).
 #
-# Cloudflare rejects a deploy when the named Worker does not exist, so this is
-# commented out until you actually use it. Enable it together with the proxy:
-#   1. npx wrangler deploy -c workers/agy-egress/wrangler.toml
-#   2. uncomment the two lines below
-#   3. npx wrangler secret put AGY_PROXY_URLS
-#   4. npx wrangler deploy
-# [[services]]
-# binding = "AGY_EGRESS"
-# service = "agy-egress"
+# One self-contained Worker: no [[services]] sub-workers (those needed separate
+# deploys and failed with [code: 10143] when missing, and consumed a second
+# request quota). Gemini is the only geo-restricted provider; it is routed
+# through EgressDO pinned to `wnam` (US West). Everything else stays direct.
+[[durable_objects.bindings]]
+name = "EGRESS"
+class_name = "EgressDO"
+
+# SQLite-backed DOs are available on the Workers Free plan.
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["EgressDO"]
+
+# Let Cloudflare place the main Worker near the upstreams it talks to.
+[placement]
+mode = "smart"

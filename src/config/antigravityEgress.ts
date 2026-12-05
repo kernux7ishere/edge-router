@@ -2,14 +2,11 @@ import type { EnvBindings } from "@/types/provider";
 import { encodeRelayProxy, proxiedFetch } from "./upstreamProxy";
 import { stickyIndex } from "./sticky";
 
-/** Header understood by the `agy-egress` Worker (base64url proxy URL). */
-export const AGY_PROXY_HEADER = "x-agy-proxy";
-
 export interface AntigravityEgress {
   env: EnvBindings;
   /** Legacy relay URL (the relay dials the proxy itself). */
   relayUrl?: string;
-  /** Upstream HTTP/SOCKS5 proxy the `agy-egress` Worker should dial. */
+  /** Upstream HTTP/SOCKS5 proxy a relay (Proxy Pool / Egress Relay) dials. */
   upstreamProxyUrl?: string;
 }
 
@@ -55,8 +52,7 @@ export function resolveAntigravityEgress(
  *
  * Precedence:
  *   1. A manual relay URL (legacy Egress Proxy / Proxy Pool) wins.
- *   2. `AGY_EGRESS` service binding + upstream proxy (the serverless tunnel).
- *   3. Plain `fetch` (direct Cloudflare egress, highest ban risk).
+ *   2. Plain `fetch` (direct egress; highest ban risk, only when no relay).
  */
 export function antigravityFetch(
   targetUrl: string,
@@ -70,18 +66,16 @@ export function antigravityFetch(
   }
 
   if (upstreamProxyUrl) {
-    if (!env.AGY_EGRESS) {
-      return Promise.reject(
-        new Error(
-          "Antigravity proxy is configured but the AGY_EGRESS binding is missing. " +
-            "Deploy workers/agy-egress and uncomment the [[services]] binding in " +
-            "edge-router/wrangler.toml."
-        )
-      );
-    }
-    const headers = new Headers(init.headers || {});
-    headers.set(AGY_PROXY_HEADER, encodeRelayProxy(upstreamProxyUrl));
-    return env.AGY_EGRESS.fetch(targetUrl, { ...init, headers });
+    // A bare HTTP/SOCKS5 proxy needs a relay that can dial it; the separate
+    // egress Worker was removed so the gateway deploys as a single Worker and
+    // the relay is the only component that can reach such a proxy. Refuse
+    // instead of silently egressing from a Cloudflare IP (highest ban risk).
+    return Promise.reject(
+      new Error(
+        "Antigravity has an upstream proxy configured but no relay can dial it. " +
+          "Assign a Proxy Pool with a relay URL (Egress Relay), or clear AGY_PROXY_URLS."
+      )
+    );
   }
 
   return fetch(targetUrl, init);

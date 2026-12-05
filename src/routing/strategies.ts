@@ -1,4 +1,5 @@
 import type { RoutingStrategy } from "@/types/provider";
+import { getTtft } from "./latency";
 
 export interface TargetCandidate {
   provider: string;
@@ -45,6 +46,20 @@ export function applyRoutingStrategy(
       const hasPriority = candidates.some((c) => c.priority !== undefined);
       if (hasPriority) return [...candidates].sort((a, b) => (a.priority ?? 999) - (b.priority ?? 999));
       return [...candidates];
+    }
+    case "auto-combo":
+    case "latency": {
+      // Lowest measured TTFT first; providers without data keep their
+      // configured priority (and therefore their relative order), so a cold
+      // isolate behaves exactly like "priority".
+      return [...candidates].sort((a, b) => {
+        const la = getTtft(a.provider);
+        const lb = getTtft(b.provider);
+        if (la !== undefined && lb !== undefined && la !== lb) return la - lb;
+        if (la !== undefined && lb === undefined) return -1;
+        if (la === undefined && lb !== undefined) return 1;
+        return (a.priority ?? 999) - (b.priority ?? 999);
+      });
     }
     case "round-robin": {
       const offset = roundRobinIndex % candidates.length;

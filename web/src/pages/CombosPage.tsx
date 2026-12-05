@@ -25,6 +25,7 @@ const STRATEGY_OPTIONS = [
   { value: "p2c", label: "Power of Two Choices (P2C)" },
   { value: "lowest-cost", label: "Lowest Cost" },
   { value: "random", label: "Random" },
+  { value: "auto-combo", label: "Auto (latency-aware: lowest TTFT first)" },
 ];
 
 export default function CombosPage() {

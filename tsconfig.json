@@ -12,7 +12,8 @@
     "isolatedModules": true,
     "resolveJsonModule": true,
     "paths": {
-      "@/*": ["./src/*"]
+      "@/*": ["./src/*"],
+      "@web/*": ["./web/src/*"]
     }
   },
   "include": ["src/**/*", "tests/**/*", "workers/**/*"]

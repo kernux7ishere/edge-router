@@ -122,7 +122,14 @@ export interface ComboConfig {
   id: string;
   name: string;
   description?: string;
-  strategy: "priority" | "round-robin" | "p2c" | "lowest-cost" | "random";
+  strategy:
+    | "priority"
+    | "round-robin"
+    | "p2c"
+    | "lowest-cost"
+    | "random"
+    /** Latency-aware: lowest measured TTFT first (priority order until data exists). */
+    | "auto-combo";
   targets: ComboTarget[];
   enabled: boolean;
   createdAt?: string;
@@ -148,7 +155,7 @@ export interface GatewaySettings {
   /**
    * Global relay URL used to dial HTTP/SOCKS5 proxy pools.
    * Cloudflare Workers cannot dial those proxies directly, so requests go
-   * through this relay (relay/server.mjs) which performs the upstream dial.
+   * through a relay deployment which performs the upstream dial.
    */
   proxyRelayUrl?: string;
 }
@@ -250,7 +257,7 @@ const STATIC_COMBO_DEFINITIONS: Record<string, ComboConfig> = {
     strategy: "priority",
     targets: [
       { provider: "groq", model: "llama-3.1-8b-instant", priority: 1 },
-      { provider: "cloudflare-ai", model: "@cf/meta/llama-3.1-8b-instruct", priority: 2 },
+      { provider: "cloudflare-ai", model: "@cf/meta/llama-3.3-70b-instruct-fp8-fast", priority: 2 },
       { provider: "gemini", model: "gemini-3.8-flash", priority: 3 },
     ],
     enabled: true,
@@ -282,7 +289,7 @@ const KEYLESS_COMBO_DEFINITIONS: Record<string, ComboConfig> = {
     description: "Minimum latency routing with fast lightweight models",
     strategy: "priority",
     targets: [
-      { provider: "cloudflare-ai", model: "@cf/meta/llama-3.1-8b-instruct", priority: 1 },
+      { provider: "cloudflare-ai", model: "@cf/meta/llama-3.3-70b-instruct-fp8-fast", priority: 1 },
       { provider: "pollinations", model: "openai", priority: 2 },
       { provider: "openrouter", model: "meta-llama/llama-3.3-70b-instruct:free", priority: 3 },
     ],

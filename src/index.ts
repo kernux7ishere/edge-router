@@ -806,4 +806,9 @@ app.all("*", async (c) => {
   return c.text("EdgeRouter API", 200);
 });
 
-export default app;
+// Workers entrypoint: the Hono app (with `request()` for tests) plus the
+// EgressDO class the `EGRESS` binding in wrangler.toml points at.
+const worker = Object.assign(app, { fetch: app.fetch });
+
+export default worker;
+export { EgressDO } from "./routing/egress";

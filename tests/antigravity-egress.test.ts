@@ -1,32 +1,36 @@
-import { describe, expect, it, vi } from "vitest";
-import {
-  AGY_PROXY_HEADER,
-  antigravityFetch,
-  resolveAntigravityEgress,
-  selectAntigravityProxy,
-} from "@/config/antigravityEgress";
-import { encodeRelayProxy } from "@/config/upstreamProxy";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { antigravityFetch, resolveAntigravityEgress, selectAntigravityProxy } from "@/config/antigravityEgress";
+import { RELAY_PROXY_HEADER, encodeRelayProxy } from "@/config/upstreamProxy";
 import { executeAntigravityRequest } from "@/adapters/antigravity";
 import { getValidAntigravityAccessToken, exchangeAntigravityCode, refreshAntigravityToken } from "@/oauth/antigravity";
 import type { EnvBindings } from "@/types/provider";
-import { parseProxyUrl } from "../workers/agy-egress/http";
 
-interface EgressCall {
+interface RelayCall {
   url: string;
+  /** URL the relay was asked to fetch (unwrapped from ?url=). */
+  target: string;
   headers: Headers;
   body: string;
 }
 
-function stubEgress(
-  responseFactory: (url: string) => Response
-): { fetcher: Fetcher; calls: EgressCall[] } {
-  const calls: EgressCall[] = [];
-  const fetcher = {
-    fetch: vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+/**
+ * Stubs the global `fetch` used by the relay path (`proxiedFetch`) and records
+ * what the relay forwarded to the upstream.
+ */
+function stubEgress(responseFactory: (url: string) => Response): { calls: RelayCall[] } {
+  const calls: RelayCall[] = [];
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const body = init?.body;
       const url = String(input);
+      let target = url;
+      try {
+        target = new URL(url).searchParams.get("url") || url;
+      } catch {}
       calls.push({
         url,
+        target,
         headers: new Headers(init?.headers || {}),
         body:
           typeof body === "string"
@@ -36,9 +40,9 @@ function stubEgress(
               : "",
       });
       return responseFactory(url);
-    }),
-  } as unknown as Fetcher;
-  return { fetcher, calls };
+    })
+  );
+  return { calls };
 }
 
 function jsonResponse(payload: unknown): Response {
@@ -49,6 +53,7 @@ function jsonResponse(payload: unknown): Response {
 }
 
 const PROXY = "http://user:pass@203.0.113.10:8080";
+const RELAY = "https://relay.test/?url={url}";
 
 describe("Antigravity egress selection", () => {
   it("assigns the same proxy to the same account", () => {
@@ -66,64 +71,59 @@ describe("Antigravity egress selection", () => {
 });
 
 describe("antigravityFetch", () => {
-  it("routes through the AGY_EGRESS binding and passes the proxy header", async () => {
-    const { fetcher, calls } = stubEgress(() => jsonResponse({ ok: true }));
-    const env = { AGY_EGRESS: fetcher } as EnvBindings;
-
-    await antigravityFetch("https://daily-cloudcode-pa.googleapis.com/x", {}, {
-      env,
-      upstreamProxyUrl: PROXY,
-    });
-
-    expect(calls).toHaveLength(1);
-    expect(calls[0].url).toBe("https://daily-cloudcode-pa.googleapis.com/x");
-    expect(calls[0].headers.get(AGY_PROXY_HEADER)).toBe(encodeRelayProxy(PROXY));
+  afterEach(() => {
+    vi.unstubAllGlobals();
   });
 
-  it("prefers a manual relay over the service binding", async () => {
-    const { fetcher, calls } = stubEgress(() => jsonResponse({ ok: true }));
-    const env = { AGY_EGRESS: fetcher } as EnvBindings;
-    const relayCalls: string[] = [];
-    vi.stubGlobal(
-      "fetch",
-      vi.fn(async (input: RequestInfo | URL) => {
-        relayCalls.push(String(input));
-        return jsonResponse({ ok: true });
-      })
-    );
+  it("sends a bare upstream proxy through the configured relay", async () => {
+    const { calls } = stubEgress(() => jsonResponse({ ok: true }));
 
     await antigravityFetch("https://daily-cloudcode-pa.googleapis.com/x", {}, {
-      env,
+      env: {} as EnvBindings,
       relayUrl: "https://relay.test/?url={url}",
       upstreamProxyUrl: PROXY,
     });
 
-    expect(calls).toHaveLength(0);
-    expect(relayCalls).toHaveLength(1);
-    expect(relayCalls[0]).toContain("https://relay.test/?url=");
-    vi.unstubAllGlobals();
+    expect(calls).toHaveLength(1);
+    expect(calls[0].url).toBe("https://relay.test/?url=https%3A%2F%2Fdaily-cloudcode-pa.googleapis.com%2Fx");
+    // The relay dials the upstream proxy: its URL travels in a header.
+    expect(calls[0].headers.get(RELAY_PROXY_HEADER)).toBe(encodeRelayProxy(PROXY));
   });
 
-  it("fails closed when a proxy is set but the binding is missing", async () => {
+  it("uses a direct relay when no upstream proxy is set", async () => {
+    const { calls } = stubEgress(() => jsonResponse({ ok: true }));
+
+    await antigravityFetch("https://oauth2.googleapis.com/token", {}, {
+      env: {} as EnvBindings,
+      relayUrl: "https://relay.test/?url={url}",
+    });
+
+    expect(calls).toHaveLength(1);
+    expect(calls[0].headers.get(RELAY_PROXY_HEADER)).toBeNull();
+  });
+
+  it("fails closed when a bare proxy is configured but no relay can dial it", async () => {
+    const { calls } = stubEgress(() => jsonResponse({ ok: true }));
     await expect(
       antigravityFetch("https://daily-cloudcode-pa.googleapis.com/x", {}, {
         env: {} as EnvBindings,
         upstreamProxyUrl: PROXY,
       })
-    ).rejects.toThrow(/AGY_EGRESS/);
+    ).rejects.toThrow(/no relay can dial it/);
+    expect(calls).toHaveLength(0);
   });
 });
 
 describe("Antigravity request fingerprint", () => {
   it("adds userAgent, requestId, sessionId and the Antigravity identity", async () => {
-    const { fetcher, calls } = stubEgress(() =>
+    const { calls } = stubEgress(() =>
       jsonResponse({
         response: {
           candidates: [{ content: { parts: [{ text: "ok" }] } }],
         },
       })
     );
-    const env = { AGY_EGRESS: fetcher } as EnvBindings;
+    const env = {} as EnvBindings;
 
     const res = await executeAntigravityRequest(
       {
@@ -138,15 +138,15 @@ describe("Antigravity request fingerprint", () => {
       "gemini-3.8-flash",
       undefined,
       undefined,
-      { env, upstreamProxyUrl: PROXY }
+      { env, relayUrl: RELAY, upstreamProxyUrl: PROXY }
     );
 
     expect(res.status).toBe(200);
     expect(calls).toHaveLength(1);
-    expect(calls[0].url).toBe(
+    expect(calls[0].target).toBe(
       "https://daily-cloudcode-pa.googleapis.com/v1internal:generateContent"
     );
-    expect(calls[0].headers.get(AGY_PROXY_HEADER)).toBe(encodeRelayProxy(PROXY));
+    expect(calls[0].headers.get(RELAY_PROXY_HEADER)).toBe(encodeRelayProxy(PROXY));
 
     const envelope = JSON.parse(calls[0].body);
     expect(envelope.model).toBe("gemini-3.8-flash");
@@ -162,23 +162,23 @@ describe("Antigravity request fingerprint", () => {
 });
 
 describe("Antigravity token refresh egress", () => {  it("refreshes the token through the same egress path", async () => {
-    const { fetcher, calls } = stubEgress(() =>
+    const { calls } = stubEgress(() =>
       jsonResponse({ access_token: "new-token", expires_in: 3600 })
     );
-    const env = { AGY_EGRESS: fetcher } as EnvBindings;
+    const env = {} as EnvBindings;
 
     const result = await refreshAntigravityToken(
       "refresh-token",
       "client-id",
       "client-secret",
-      { env, upstreamProxyUrl: PROXY }
+      { env: {} as EnvBindings, relayUrl: RELAY, upstreamProxyUrl: PROXY }
     );
 
     expect(result.access_token).toBe("new-token");
     expect(calls).toHaveLength(1);
-    expect(calls[0].url).toBe("https://oauth2.googleapis.com/token");
+    expect(calls[0].target).toBe("https://oauth2.googleapis.com/token");
     expect(calls[0].body).toContain("grant_type=refresh_token");
-    expect(calls[0].headers.get(AGY_PROXY_HEADER)).toBe(encodeRelayProxy(PROXY));
+    expect(calls[0].headers.get(RELAY_PROXY_HEADER)).toBe(encodeRelayProxy(PROXY));
   });
 });
 
@@ -199,36 +199,22 @@ describe("Antigravity admin egress resolution", () => {
     );
   });
 
-  it("refreshes and discovers projects through the sticky proxy without an explicit egress", async () => {
-    const { fetcher, calls } = stubEgress((url) =>
-      url.includes("loadCodeAssist")
-        ? jsonResponse({ cloudaicompanionProject: "real-project" })
-        : jsonResponse({ access_token: "tok", expires_in: 3600 })
-    );
+  it("fails closed when a sticky proxy is configured without a relay", async () => {
     const env = {
-      AGY_EGRESS: fetcher,
       AGY_PROXY_URLS: PROXY,
-      ANTIGRAVITY_CLIENT_ID: "client-id",
-      ANTIGRAVITY_CLIENT_SECRET: "client-secret",
     } as unknown as EnvBindings;
-
-    const result = await getValidAntigravityAccessToken(env, { apiKey: "refresh-token" });
-
-    expect(result).toEqual({ accessToken: "tok", projectId: "real-project" });
-    expect(calls.map((call) => call.url)).toEqual([
-      "https://oauth2.googleapis.com/token",
-      "https://cloudcode-pa.googleapis.com/v1internal:loadCodeAssist",
-    ]);
-    for (const call of calls) {
-      expect(call.headers.get(AGY_PROXY_HEADER)).toBe(encodeRelayProxy(PROXY));
-    }
+    // Admin calls resolve the sticky proxy themselves; a bare HTTP/SOCKS5 proxy
+    // needs a relay, and the gateway no longer ships an egress Worker.
+    await expect(getValidAntigravityAccessToken(env, { apiKey: "refresh-token" })).rejects.toThrow(
+      /no relay can dial it/
+    );
   });
 });
 
 describe("Antigravity code exchange egress", () => {
   it("exchanges the code, discovers the project and reads the email through one proxy", async () => {
-    const { fetcher, calls } = stubEgress((url) => {
-      if (url.includes("/token")) {
+    const { calls } = stubEgress((url) => {
+      if (url.includes("/token") || url.includes("oauth2.googleapis.com")) {
         return jsonResponse({ access_token: "at", refresh_token: "rt", expires_in: 3600 });
       }
       if (url.includes("loadCodeAssist")) {
@@ -239,20 +225,20 @@ describe("Antigravity code exchange egress", () => {
       }
       return jsonResponse({});
     });
-    const env = { AGY_EGRESS: fetcher } as EnvBindings;
+    const env = {} as EnvBindings;
 
     const tokens = await exchangeAntigravityCode(
       "auth-code",
       "http://127.0.0.1:443/callback",
       "client-id",
       "client-secret",
-      { env, upstreamProxyUrl: PROXY }
+      { env: {} as EnvBindings, relayUrl: RELAY, upstreamProxyUrl: PROXY }
     );
 
     expect(tokens.refresh_token).toBe("rt");
     expect(tokens.project_id).toBe("proj");
     expect(tokens.email).toBe("user@example.com");
-    expect(calls.map((call) => call.url)).toEqual([
+    expect(calls.map((call) => call.target)).toEqual([
       "https://oauth2.googleapis.com/token",
       "https://cloudcode-pa.googleapis.com/v1internal:loadCodeAssist",
       "https://www.googleapis.com/oauth2/v1/userinfo",
@@ -262,28 +248,7 @@ describe("Antigravity code exchange egress", () => {
       `redirect_uri=${encodeURIComponent("http://127.0.0.1:443/callback")}`
     );
     for (const call of calls) {
-      expect(call.headers.get(AGY_PROXY_HEADER)).toBe(encodeRelayProxy(PROXY));
+      expect(call.headers.get(RELAY_PROXY_HEADER)).toBe(encodeRelayProxy(PROXY));
     }
-  });
-});
-
-describe("agy-egress proxy parsing", () => {
-  it("parses http and socks5 proxies", () => {
-    expect(parseProxyUrl("http://user:pass@203.0.113.10:8080")).toMatchObject({
-      protocol: "http",
-      hostname: "203.0.113.10",
-      port: 8080,
-      username: "user",
-      password: "pass",
-    });
-    expect(parseProxyUrl("socks5h://203.0.113.20:1080")).toMatchObject({
-      protocol: "socks5h",
-      hostname: "203.0.113.20",
-      port: 1080,
-    });
-  });
-
-  it("rejects https proxies because Workers cannot nest TLS", () => {
-    expect(() => parseProxyUrl("https://proxy.example.com:443")).toThrow(/HTTPS proxies/);
   });
 });

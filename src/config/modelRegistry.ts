@@ -33,19 +33,39 @@ export interface ModelEntry {
 }
 
 export const STATIC_PROVIDER_CATALOGS: Record<string, string[]> = {
+  // Verified against https://developers.cloudflare.com/workers-ai/models/ on
+  // 2026-12-05. Removed entries (llama-3.1-70b-instruct, llama-3-8b-instruct,
+  // qwen2.5-72b-instruct, mistral-7b-instruct-v0.2, gemma-7b-it, gemma-2b-it,
+  // llama-3.1-8b-instruct) answer an AiError from the binding, so they must not
+  // be offered. `melotts` + `whisper` there are deprecated (see the audio
+  // adapter); they keep working until their retirement date.
   "cloudflare-ai": [
+    // Text generation
     "@cf/meta/llama-3.3-70b-instruct-fp8-fast",
-    "@cf/meta/llama-3.1-70b-instruct",
-    "@cf/meta/llama-3.1-8b-instruct",
-    "@cf/meta/llama-3-8b-instruct",
+    "@cf/meta/llama-4-scout-17b-16e-instruct",
     "@cf/qwen/qwen2.5-coder-32b-instruct",
-    "@cf/qwen/qwen2.5-72b-instruct",
-    "@cf/deepseek-ai/deepseek-r1-distill-qwen-32b",
-    "@cf/mistral/mistral-7b-instruct-v0.2",
-    "@cf/google/gemma-7b-it",
-    "@cf/google/gemma-2b-it",
+    "@cf/qwen/qwen3.8-27b",
+    "@cf/openai/gpt-oss-120b",
+    "@cf/openai/gpt-oss-20b",
+    "@cf/mistralai/mistral-small-3.1-24b-instruct",
+    "@cf/deepseek-ai/deepseek-v4.1-flash-1017",
+    // Decision / safety
+    "@cf/cloudflare/clef-omni",
+    "@cf/cloudflare/clairic",
+    "@cf/meta/llama-guard-3-8b",
+    // Embeddings + rerank
     "@cf/baai/bge-large-en-v1.5",
     "@cf/baai/bge-small-en-v1.5",
+    "@cf/baai/bge-m3",
+    "@cf/qwen/qwen3-embedding-0.6b",
+    "@cf/baai/bge-reranker-base",
+    // Speech + image
+    "@cf/openai/whisper",
+    "@cf/openai/whisper-large-v3-turbo",
+    "@cf/deepgram/nova-3",
+    "@cf/deepgram/aura-1",
+    "@cf/black-forest-labs/flux-1-schnell",
+    "@cf/black-forest-labs/flux-2-klein-4b",
   ],
   antigravity: [
     "gemini-4-hydrogen-high",
