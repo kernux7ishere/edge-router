@@ -37,6 +37,13 @@ import { adminRouter } from "./admin/routes";
 import { handleRoutedRequest } from "./models/readPath";
 import { buildModelsBody, buildModelsBodyForKinds, parseListKinds } from "./models/routeCache";
 import { readSynced } from "./models/compile";
+import {
+  DECISION_MODEL,
+  decisionBindingInput,
+  decisionInputTokens,
+  validateDecisionRequest,
+} from "./decisions/decide";
+import { recordUsage } from "./routing/costTracker";
 import { fromBase64, getStoredProviderIcon } from "./admin/providerIcons";
 import { APP_VERSION, APP_COMMIT_SHA, APP_BUILD_TIME } from "./config/version";
 import { BUILD_COMMIT_FULL } from "./config/buildInfo";
@@ -514,6 +521,66 @@ app.post("/v1/web/fetch", async (c) => {
     return c.json(result.response);
   } catch (err: unknown) {
     return c.json({ error: { message: err instanceof Error ? err.message : String(err) } }, 500);
+  }
+});
+
+// POST /v1/decide — decision models (clef-omni) via the native Workers AI
+// binding. No cascade: the model exists on this provider only.
+app.post("/v1/decide", async (c) => {
+  if (!c.env.AI) {
+    return c.json(
+      { error: { message: "Cloudflare Workers AI binding (env.AI) is not configured on this Worker.", type: "workers_ai_unavailable" } },
+      502,
+    );
+  }
+  let parsed: unknown;
+  try {
+    parsed = await c.req.json();
+  } catch {
+    return c.json({ error: { message: "Invalid JSON body", type: "invalid_request_error" } }, 400);
+  }
+  const checked = validateDecisionRequest((parsed ?? {}) as Record<string, unknown>);
+  if (!checked.ok) {
+    return c.json({ error: { message: checked.error.message, type: "invalid_request_error", code: checked.error.code } }, 400);
+  }
+  const request = checked.request;
+  const principal = c.get("principal");
+  if (principal && !isModelAllowed(principal, request.model)) return forbidden(request.model);
+
+  try {
+    const startedAt = Date.now();
+    const result = await c.env.AI.run(DECISION_MODEL as any, decisionBindingInput(request) as any);
+    const promptTokens = decisionInputTokens(result);
+    if (principal && promptTokens > 0) {
+      // Same bookkeeping path as chat (`recordUsage` prices the provider); the
+      // decision model bills input only.
+      const usage = recordUsage(c.env, principal, "cloudflare-ai", promptTokens, 0);
+      try {
+        c.executionCtx.waitUntil(usage);
+      } catch {
+        await usage; // no ExecutionContext outside a Worker invocation (tests)
+      }
+    }
+    return c.json(
+      { object: "decision", model: request.model, decision: result, latency_ms: Date.now() - startedAt },
+      200,
+      { "X-EdgeRouter-Model": request.model },
+    );
+  } catch (err: unknown) {
+    const detail = err instanceof Error ? err.message : String(err);
+    const badInput = /Bad input|required properties|invalid/i.test(detail);
+    return c.json(
+      {
+        error: {
+          message: badInput
+            ? `Workers AI rejected the decision payload: ${detail}`
+            : `Workers AI decision call failed: ${detail}`,
+          type: badInput ? "invalid_request_error" : "workers_ai_error",
+          code: badInput ? "decision_input_invalid" : "decision_failed",
+        },
+      },
+      badInput ? 400 : 502,
+    );
   }
 });
 

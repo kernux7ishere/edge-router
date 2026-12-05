@@ -126,7 +126,7 @@ async function planChatRoute(c: Context<{ Bindings: EnvBindings; Variables: Vari
     return null;
   }
   if (!routeSupportsEndpoint(route, path)) {
-    return errorBody(400, `Model '${model}' is not supported on this endpoint.`, "model_not_supported_on_endpoint");
+    return errorBody(400, unsupportedMessage(model, route.k, path), "model_not_supported_on_endpoint");
   }
   const contentLength = Number(c.req.header("content-length") || 0);
   const targets = pickTargets(route, { contentLength: Number.isFinite(contentLength) ? contentLength : 0 });
@@ -142,6 +142,39 @@ async function planChatRoute(c: Context<{ Bindings: EnvBindings; Variables: Vari
  * `kind` bitmask check (a rerank/embedding model must not be called as chat).
  */
 export const KIND_GATED_SURFACES = new Set(["/v1/messages", "/v1/responses"]);
+
+/** The endpoint a model of this kind should be called on, if any. */
+function endpointForKind(kind: number): string | null {
+  if (kind & KIND.CHAT) return "/v1/chat/completions";
+  if (kind & KIND.DECISION) return "/v1/decide";
+  if (kind & KIND.EMBEDDING) return "/v1/embeddings";
+  if (kind & KIND.RERANK) return "/v1/rerank";
+  if (kind & KIND.IMAGE) return "/v1/images/generations";
+  if (kind & KIND.STT) return "/v1/audio/transcriptions";
+  if (kind & KIND.TTS) return "/v1/audio/speech";
+  return null;
+}
+
+/** Names the model's kind and the endpoint that serves it (Feature 8). */
+function unsupportedMessage(model: string, kind: number, path: string): string {
+  const kindName =
+    kind === KIND.NONE
+      ? "not routable"
+      : [
+          kind & KIND.CHAT ? "chat" : null,
+          kind & KIND.DECISION ? "decision" : null,
+          kind & KIND.EMBEDDING ? "embedding" : null,
+          kind & KIND.RERANK ? "rerank" : null,
+          kind & KIND.IMAGE ? "image" : null,
+          kind & KIND.STT ? "speech-to-text" : null,
+          kind & KIND.TTS ? "text-to-speech" : null,
+        ]
+          .filter(Boolean)
+          .join(", ") || "unknown";
+  const target = endpointForKind(kind);
+  const where = target && target !== path ? ` Use POST ${target} instead.` : "";
+  return `Model '${model}' has kind "${kindName}" and cannot be called on ${path}.${where}`;
+}
 
 interface TargetContext {
   providerId: string;
