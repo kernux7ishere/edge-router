@@ -27,11 +27,16 @@ export default function AuthGate({
     }
     setLoading(true);
     setError("");
-    const ok = await onAuthenticated(trimmed);
-    if (!ok) {
-      setError(t("auth.invalid"));
+    try {
+      const ok = await onAuthenticated(trimmed);
+      if (!ok) setError(t("auth.invalid"));
+    } catch (err) {
+      // A throw (timeout from the API layer, storage error) must not leave the
+      // submit button spinning forever.
+      setError(err instanceof Error ? err.message : t("auth.invalid"));
+    } finally {
+      setLoading(false);
     }
-    setLoading(false);
   };
 
   return (

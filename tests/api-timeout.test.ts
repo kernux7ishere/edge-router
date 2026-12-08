@@ -178,3 +178,56 @@ describe("dashboard boot never gets stuck on the spinner", () => {
     act(() => root.unmount());
   }, 15_000);
 });
+
+describe("NDJSON stream watchdog", () => {
+  beforeEach(() => vi.resetModules());
+  afterEach(() => {
+    vi.restoreAllMocks();
+    vi.unstubAllGlobals();
+    vi.useRealTimers();
+  });
+
+  it("delivers lines as they arrive", async () => {
+    const api = await loadApi();
+    const body = new ReadableStream<Uint8Array>({
+      start(c) {
+        const enc = new TextEncoder();
+        c.enqueue(enc.encode('{"type":"start","total":1}\n'));
+        c.enqueue(enc.encode('{"type":"result","result":{"model":"m"}}\n'));
+        c.close();
+      },
+    });
+    vi.stubGlobal("fetch", vi.fn(async () => new Response(body, { status: 200, headers: { "Content-Type": "application/x-ndjson" } })));
+    const seen: unknown[] = [];
+    await api.apiFetchNdjson("/api/admin/providers/x/test-models", { method: "POST" }, (item) => seen.push(item));
+    expect(seen).toHaveLength(2);
+  });
+
+  it("aborts when the stream goes silent (idle gap, not total time)", async () => {
+    const api = await loadApi();
+    // First line, then silence: the reader never resolves again.
+    let pulls = 0;
+    const body = new ReadableStream<Uint8Array>({
+      pull(c) {
+        pulls += 1;
+        if (pulls === 1) c.enqueue(new TextEncoder().encode('{"type":"start"}\n'));
+        // else: hang, as a dead worker would
+      },
+    });
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (_u: RequestInfo | URL, init?: RequestInit) => {
+        init?.signal?.addEventListener("abort", () => {});
+        return new Response(body, { status: 200, headers: { "Content-Type": "application/x-ndjson" } });
+      }),
+    );
+    vi.useFakeTimers();
+    const seen: unknown[] = [];
+    const pending = api.apiFetchNdjson("/x", { method: "POST" }, (i) => seen.push(i));
+    const assertion = expect(pending).rejects.toMatchObject({ status: api.API_TIMEOUT_STATUS });
+    await vi.advanceTimersByTimeAsync(api.API_STREAM_IDLE_TIMEOUT_MS + 100);
+    await assertion;
+    expect((await pending.catch((e: unknown) => String((e as Error).message)))).toContain("stalled");
+    expect(seen).toHaveLength(1);
+  });
+});

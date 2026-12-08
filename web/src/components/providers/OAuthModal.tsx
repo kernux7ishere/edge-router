@@ -92,6 +92,13 @@ export default function OAuthModal({
       setFlowType(res.flowType);
 
       if (res.flowType === "device_code") {
+        // No code = nothing can poll: show the error instead of a "waiting"
+        // spinner that never advances (the poll effect bails on empty code).
+        if (!res.deviceCode) {
+          setStep("error");
+          setError("The server did not return a device code. Try again.");
+          return;
+        }
         setDeviceCode(res.deviceCode);
         setUserCode(res.userCode || "");
         setVerificationUri(res.verificationUriComplete || res.verificationUri || "");

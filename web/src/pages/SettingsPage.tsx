@@ -75,7 +75,11 @@ export default function SettingsPage() {
     results: Array<{ title: string; url: string; content: string }>;
   } | null>(null);
 
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const [loadingSettings, setLoadingSettings] = useState(true);
+
   const loadAll = async () => {
+    setLoadError(null);
     try {
       const [tokRes, setRes, searchRes] = await Promise.all([
         apiFetch<{ hasCustomToken: boolean; preview: string | null }>("/api/admin/settings/auth-token"),
@@ -90,7 +94,11 @@ export default function SettingsPage() {
       setTestQuery("");
       setSearchResults(null);
     } catch (err: any) {
+      // Without this the routing card's skeleton pulses forever.
+      setLoadError(err?.message || "Failed to load settings");
       notify("error", err.message || "Failed to load settings");
+    } finally {
+      setLoadingSettings(false);
     }
   };
 
@@ -272,11 +280,20 @@ export default function SettingsPage() {
             </p>
           </div>
         ) : (
-          <div className="grid grid-cols-1 md:grid-cols-2 gap-3" aria-busy="true">
-            {[0, 1, 2].map((i) => (
-              <div key={i} className="h-10 rounded-lg bg-surface-2 animate-pulse" />
-            ))}
-          </div>
+          loadError && !loadingSettings ? (
+            <div className="flex flex-col items-start gap-2 text-sm text-text-muted">
+              <p className="text-red-500">{loadError}</p>
+              <Button size="sm" icon="refresh" onClick={() => { setLoadingSettings(true); void loadAll(); }}>
+                {t("common.retry")}
+              </Button>
+            </div>
+          ) : (
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-3" aria-busy="true">
+              {[0, 1, 2].map((i) => (
+                <div key={i} className="h-10 rounded-lg bg-surface-2 animate-pulse" />
+              ))}
+            </div>
+          )
         )}
       </Card>
 

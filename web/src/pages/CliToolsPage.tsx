@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { apiFetch, type AdminConfigResponse, type ComboConfig, type ApiKeyItem } from "@web/lib/api";
 import { useI18n } from "@web/i18n";
 import { useToast } from "@web/lib/toast";
@@ -242,20 +242,32 @@ export default function CliToolsPage() {
   const [customKey, setCustomKey] = useState(CUSTOM_KEY_VALUE);
   const [selectedModel, setSelectedModel] = useState("omni-free");
   const [copied, setCopied] = useState(false);
+  /** The key/model pickers are empty until this succeeds: show why. */
+  const [dataError, setDataError] = useState<string | null>(null);
+  const [dataLoading, setDataLoading] = useState(true);
+
+  const loadData = useCallback(async () => {
+    setDataError(null);
+    try {
+      const [vkRes, comboRes, cfgRes] = await Promise.all([
+        apiFetch<{ keys: ApiKeyItem[] }>("/api/admin/virtual-keys"),
+        apiFetch<{ combos: ComboConfig[] }>("/api/admin/combos"),
+        apiFetch<AdminConfigResponse>("/api/admin/config"),
+      ]);
+      setKeyItems(vkRes.keys || []);
+      setCombos(comboRes.combos || []);
+      setProviders(cfgRes.providers || []);
+    } catch (err) {
+      // Swallowing this used to leave the dropdowns silently empty.
+      setDataError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setDataLoading(false);
+    }
+  }, []);
 
   useEffect(() => {
-    Promise.all([
-      apiFetch<{ keys: ApiKeyItem[] }>("/api/admin/virtual-keys"),
-      apiFetch<{ combos: ComboConfig[] }>("/api/admin/combos"),
-      apiFetch<AdminConfigResponse>("/api/admin/config"),
-    ])
-      .then(([vkRes, comboRes, cfgRes]) => {
-        setKeyItems(vkRes.keys || []);
-        setCombos(comboRes.combos || []);
-        setProviders(cfgRes.providers || []);
-      })
-      .catch(() => {});
-  }, []);
+    void loadData();
+  }, [loadData]);
 
   const selectedKey = useMemo(
     () => keyItems.find((k) => k.id === selectedKeyId) || null,
@@ -317,6 +329,26 @@ export default function CliToolsPage() {
 
   return (
     <div className="flex flex-col gap-6">
+      {dataError && (
+        <div className="flex flex-col items-start gap-2 rounded-xl border border-red-500/40 bg-red-500/10 px-3 py-2 text-xs">
+          <p className="text-red-600 dark:text-red-400">
+            Could not load keys/models: {dataError}
+          </p>
+          <button
+            type="button"
+            onClick={() => {
+              setDataLoading(true);
+              void loadData();
+            }}
+            className="rounded-lg border border-border-subtle px-2 py-1 text-text-main cursor-pointer"
+          >
+            {t("common.retry")}
+          </button>
+        </div>
+      )}
+      {dataLoading && !dataError && (
+        <p className="text-xs text-text-muted">{t("common.loading")}</p>
+      )}
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
         {CLI_TOOLS.map((tool) => (
           <Card

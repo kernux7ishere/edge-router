@@ -33,9 +33,10 @@ export const API_TIMEOUT_MS = 8_000;
 
 /**
  * The NDJSON "Test Models" stream legitimately runs for minutes (40 models ×
- * retries). It still needs a ceiling, so a dead stream cannot hang the tab.
+ * retries), so its ceiling is the *gap between lines*, not the total time: a
+ * stream that produces no line for this long is dead.
  */
-export const API_STREAM_TIMEOUT_MS = 15 * 60_000;
+export const API_STREAM_IDLE_TIMEOUT_MS = 60_000;
 
 /** `fetch` failure code used when the timeout fired (status 0, never a HTTP code). */
 export const API_TIMEOUT_STATUS = 0;
@@ -53,9 +54,10 @@ export async function fetchWithTimeout(
   path: string,
   init: RequestInit = {},
   timeoutMs: number = API_TIMEOUT_MS,
+  controller?: AbortController,
 ): Promise<Response> {
-  const disable = init.signal === null;
-  const signal = disable ? undefined : (init.signal ?? AbortSignal.timeout(timeoutMs));
+  const disable = init.signal === null && !controller;
+  const signal = disable ? undefined : (controller?.signal ?? init.signal ?? AbortSignal.timeout(timeoutMs));
   try {
     return await fetch(path, { ...init, signal });
   } catch (err) {
@@ -109,7 +111,9 @@ export async function apiFetchNdjson<T = any>(
 ): Promise<void> {
   const { tokenOverride, headers, ...rest } = options;
   const token = tokenOverride ?? getStoredToken();
-  // A stream is not a short request: use the long ceiling, not the 8 s one.
+  // A stream is not a short request: wait for the first line (headers can take
+  // a while on a 40-model batch), then watch the gap between lines.
+  const controller = new AbortController();
   const res = await fetchWithTimeout(path, {
     ...rest,
     headers: {
@@ -118,7 +122,7 @@ export async function apiFetchNdjson<T = any>(
       ...(token ? { Authorization: `Bearer ${token}` } : {}),
       ...(headers || {}),
     },
-  }, API_STREAM_TIMEOUT_MS);
+  }, API_STREAM_IDLE_TIMEOUT_MS, controller);
   if (!res.ok) {
     if (res.status === 401 && !tokenOverride && onUnauthorizedHandler) {
       onUnauthorizedHandler();
@@ -138,7 +142,22 @@ export async function apiFetchNdjson<T = any>(
   const decoder = new TextDecoder();
   let buffer = "";
   for (;;) {
-    const { value, done } = await reader.read();
+    // Idle watchdog: no line for API_STREAM_IDLE_TIMEOUT_MS aborts the stream,
+    // so a dead worker cannot pin the button for the whole batch.
+    let idleTimer: ReturnType<typeof setTimeout> | undefined;
+    const idle = new Promise<never>((_resolve, reject) => {
+      idleTimer = setTimeout(() => {
+        controller.abort();
+        reject(new ApiError(`Test stream stalled for ${API_STREAM_IDLE_TIMEOUT_MS / 1000}s`, API_TIMEOUT_STATUS));
+      }, API_STREAM_IDLE_TIMEOUT_MS);
+    });
+    let chunk: ReadableStreamReadResult<Uint8Array>;
+    try {
+      chunk = await Promise.race([reader.read(), idle]);
+    } finally {
+      if (idleTimer) clearTimeout(idleTimer);
+    }
+    const { value, done } = chunk;
     if (done) break;
     buffer += decoder.decode(value, { stream: true });
     let newline = buffer.indexOf("\n");
