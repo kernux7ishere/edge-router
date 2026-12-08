@@ -519,9 +519,12 @@ function chatFragments(allList: string): string[] {
   }
   if (!Array.isArray(entries)) return [];
   // `kind` is a bitmask: chat|decision etc. must still appear in the chat list.
-  return entries.filter(
-    (frag): frag is string => typeof frag === "string" && (fragmentKind(frag) & KIND.CHAT) !== 0
-  );
+  // String entries are the stored shape (read without parsing); a plain-object
+  // entry (older/mock stores) is normalized to the canonical fragment text so
+  // the derived list always has one shape.
+  return entries
+    .map((entry) => (typeof entry === "string" ? entry : JSON.stringify(entry)))
+    .filter((frag) => (fragmentKind(frag) & KIND.CHAT) !== 0);
 }
 
 /** The `kind` field of a stored fragment (0 when absent). */

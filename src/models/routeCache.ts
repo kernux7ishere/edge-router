@@ -203,9 +203,92 @@ export async function buildModelsBody(
   now: number = Date.now(),
 ): Promise<string> {
   const fragments = (await getModelList(kv, endpoint, ctx, now)).trim();
-  // The stored value is already a JSON array of fragment objects, so it is
-  // spliced in verbatim: no parse, no re-serialize.
-  return `{"object":"list","data":${fragments === "" ? "[]" : fragments}}`;
+  if (fragments === "" || fragments === "[]") return `{"object":"list","data":[]}`;
+  // The stored value is an array of fragment objects: splice it in verbatim
+  // (no API-boundary re-serialize), after adding the derived `kinds` field a
+  // client needs to see multi-capability models from a single list.
+  return withKinds(`{"object":"list","data":${fragments}}`);
+}
+
+/**
+ * Endpoint names for a `kind` bitmask, in API terms ("chat", "embeddings", …)
+ * so a client can tell that a model answers several endpoints. A decision
+ * model also answers chat (bitmask union), which is reported as both.
+ */
+export function kindsOf(bitmask: number): string[] {
+  const out: string[] = [];
+  if (bitmask & KIND.CHAT) out.push("chat");
+  if (bitmask & KIND.EMBEDDING) out.push("embeddings");
+  if (bitmask & KIND.IMAGE) out.push("images");
+  if (bitmask & KIND.STT) out.push("transcriptions");
+  if (bitmask & KIND.TTS) out.push("speech");
+  if (bitmask & KIND.DECISION) out.push("decisions");
+  if (bitmask & KIND.RERANK) out.push("rerank");
+  return out;
+}
+
+/**
+ * Adds `"kinds":[…]"` to every entry that carries a numeric `kind` and does not
+ * already have it.
+ *
+ * The stored list is an array of *strings*, each a serialized fragment, so
+ * `"kind":` never appears at the array level. Both shapes are handled: the
+ * stored (string) entries are rewritten in place, and a body that already holds
+ * plain objects (the legacy catalog) is left untouched. Only the fragment text
+ * is edited — the payload is never parsed and re-serialized.
+ */
+function withKinds(body: string): string {
+  try {
+    return withKindsUnsafe(body);
+  } catch {
+    // Never break a list on a diagnostic field: answer it as stored.
+    return body;
+  }
+}
+
+function withKindsUnsafe(body: string): string {
+  // The stored entries are JSON *strings*, so `"kind"` is escaped (`\"kind\"`)
+  // in the serialized body: parse before deciding anything.
+  let entries: unknown;
+  try {
+    entries = JSON.parse(body);
+  } catch {
+    return body;
+  }
+  let list: unknown[];
+  let wrapList = false;
+  if (Array.isArray(entries)) list = entries;
+  else if (entries && typeof entries === "object" && Array.isArray((entries as { data?: unknown }).data)) {
+    list = (entries as { data: unknown[] }).data;
+    wrapList = true;
+  } else return body;
+  let changed = false;
+  // Each entry keeps the shape it arrived in: a stored string stays a string,
+  // and a plain object (older/mock stores) stays an object.
+  const annotateObject = (value: Record<string, unknown>): Record<string, unknown> | null => {
+    if (typeof value.kind !== "number" || Array.isArray(value.kinds)) return null;
+    const kinds = kindsOf(value.kind);
+    return kinds.length === 0 ? null : { ...value, kinds };
+  };
+  const out = list.map((entry) => {
+    if (typeof entry === "string") {
+      if (!entry.includes('"kind":') || entry.includes('"kinds":')) return entry;
+      const match = /"kind":\s*(\d+)/.exec(entry);
+      if (!match) return entry;
+      const kinds = kindsOf(Number(match[1]));
+      if (kinds.length === 0) return entry;
+      changed = true;
+      return entry.replace(/"kind":\s*\d+/, (field) => `${field},"kinds":${JSON.stringify(kinds)}`);
+    }
+    if (entry && typeof entry === "object") {
+      const annotated = annotateObject(entry as Record<string, unknown>);
+      if (annotated) changed = true;
+      return annotated ?? entry;
+    }
+    return entry;
+  });
+  if (!changed) return body;
+  return wrapList ? JSON.stringify({ ...(entries as object), data: out }) : JSON.stringify(out);
 }
 
 /** Merged `/v1/models` body for one or more kinds (ids deduplicated). */
@@ -452,7 +535,17 @@ export async function getModelList(
   if (inFlight) return inFlight;
   const task = (async () => {
     try {
-      const raw = await kv.get(`${LIST_PREFIX}${endpoint}`);
+      let raw = await kv.get(`${LIST_PREFIX}${endpoint}`);
+      if (raw === null && endpoint === "chat") {
+        // `chat` is never written by a compile (write budget): it is derived
+        // from the `all` list. Without this a `?kind=chat` request fell through
+        // to the legacy catalog, which answers a different shape and set.
+        const all = await kv.get(`${LIST_PREFIX}all`);
+        if (all !== null) {
+          const { deriveChatList } = await import("./compile");
+          raw = deriveChatList(normalizeStoredList(all));
+        }
+      }
       const body = normalizeStoredList(raw);
       listCache.set(endpoint, { body, expires: Date.now() + LIST_TTL_MS });
       return body;

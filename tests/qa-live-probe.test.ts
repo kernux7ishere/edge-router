@@ -197,3 +197,26 @@ describe("live probe reproduction — routed pass-through", () => {
     expect(seen).toEqual(["ai"]);
   });
 });
+
+describe("live probe reproduction — model entries carry kinds", () => {
+  it("a compiled list entry shows every endpoint it answers", async () => {
+    const { env, data } = createMockEnv();
+    const kv = { get: env.OMNI_KEYS!.get as any, put: async (k: string, v: string) => void data.set(k, v) } as DictKv;
+    // chat|decision: one model answering two endpoints.
+    data.set("model:list:all", JSON.stringify([
+      JSON.stringify({ id: "clef-omni", object: "model", kind: 33, caps: 0 }),
+      JSON.stringify({ id: "flux-1-schnell", object: "model", kind: 4, caps: 0 }),
+    ]));
+    data.set("model:synced", "1");
+    invalidateCache();
+    const res = await app.request("/v1/models?kind=chat", { headers: master }, env);
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as { data: string[] };
+    const entries = body.data.map((entry) => JSON.parse(entry));
+    const model = entries.find((entry) => entry.id === "clef-omni");
+    // The stored fragments are JSON strings, so the escaped form must be
+    // handled — this is what a plain `includes('"kind":')` got wrong.
+    expect(model.kinds).toEqual(["chat", "decisions"]);
+    void kv;
+  });
+});

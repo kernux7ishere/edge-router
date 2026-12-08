@@ -349,9 +349,24 @@ app.get("/v1/models", async (c) => {
       ctxWaiter = undefined;
     }
     // Compiled lists are authoritative only after a built-in Sync (`model:synced`).
+    // `chat` has no stored key of its own (it is derived from `all`), so the
+    // gate derives it exactly like the list reader does — otherwise a store
+    // written before the derivation existed fell through to the legacy
+    // catalog, which answers a different set and shape.
     const synced = await readSynced(kv);
-    const raw = synced ? await kv.get(`model:list:${kinds[0]}`) : null;
-    if (raw !== null) {
+    let stored: string | null = null;
+    if (synced) {
+      stored = await kv.get(`model:list:${kinds[0]}`);
+      if (stored === null && kinds[0] === "chat") {
+        const all = await kv.get("model:list:all");
+        if (all !== null) {
+          const { deriveChatList } = await import("./models/compile");
+          const { normalizeStoredList } = await import("./models/routeCache");
+          stored = deriveChatList(normalizeStoredList(all));
+        }
+      }
+    }
+    if (stored !== null) {
       // Singular/plural aliases (`?kind=embedding` vs `embeddings`) resolve to
       // the same list; singletons merge several lists (frequency order so the
       // shared models survive the per-list cap).
