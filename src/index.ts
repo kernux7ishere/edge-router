@@ -6,6 +6,7 @@ import {
   formatOpenAIToAnthropic,
   createOpenAIToAnthropicTransformStream,
 } from "./adapters/anthropic";
+import { aggregateOpenAISseToJson } from "./adapters/sseAggregate";
 import {
   startProviderOAuth,
   exchangeProviderOAuth,
@@ -264,12 +265,45 @@ app.use("/api/mcp/*", async (c, next) => {
   return next();
 });
 
+/**
+ * `/api/v1/vscode/<token>/<rest>` → `/v1/<rest>`.
+ *
+ * `c.req.path` already carries the `/v1` prefix on some dispatches (Hono hands
+ * the route `vscode/<token>/v1/models`, so the rebuilt URL is `…/v1/…`), and a
+ * bare origin on `path: "…"` dispatches in tests. Working on the last two
+ * segments keeps every form (`/v1/v1/models` becomes `/v1/models`).
+ */
+function vscodeAliasPath(c: { req: { path: string; url: string } }): string {
+  const path = c.req.path || new URL(c.req.url).pathname;
+  const parts = path.replace(/^\/+/, "").split("/");
+  const marker = parts.lastIndexOf("vscode");
+  const rest = marker === -1 ? parts : parts.slice(marker + 2);
+  return `/${["v1", ...rest.filter((part) => part && part !== "v1")].join("/")}`;
+}
+
 // VS Code token alias: /api/v1/vscode/:token/* -> /v1/...
 app.all("/api/v1/vscode/:token/*", async (c) => {
-  const path = c.req.path.replace(/^\/api\/v1\/vscode\/[^/]+/, "/v1");
+  const path = vscodeAliasPath(c);
   const url = new URL(c.req.url);
   url.pathname = path;
+  // P1-A8: the `:token` segment is part of the path only, so it is rewritten
+  // away. Turn it into `Authorization: Bearer <token>` (never logged) for the
+  // forwarded request — unless the caller already sent its own Authorization,
+  // which always wins. A client with neither reaches /v1/* unauthenticated and
+  // gets the usual 401 there.
+  const pathToken = (() => {
+    try {
+      // `c.req.path` is decoded already; the raw URL is still `…/vscode/…`.
+      const raw = new URL(c.req.url).pathname.match(/^\/api\/(?:v1\/)?vscode\/([^/]+)/)?.[1];
+      return decodeURIComponent(c.req.param("token") || raw || "");
+    } catch {
+      return "";
+    }
+  })();
   const newReq = new Request(url.toString(), c.req.raw);
+  if (pathToken && !newReq.headers.has("Authorization")) {
+    newReq.headers.set("Authorization", `Bearer ${pathToken}`);
+  }
   return app.fetch(newReq, c.env, safeExecutionCtx(c) as any);
 });
 
@@ -556,7 +590,25 @@ app.post("/v1/messages", async (c) => {
         headers: { "Content-Type": "text/event-stream", "Cache-Control": "no-cache" },
       });
     }
-    const data = (await response.json()) as Record<string, unknown>;
+    // P2-R4: the non-stream answer is not always JSON (an upstream error page,
+    // a provider that streamed anyway). Parse only when it is, keep SSE intact
+    // (aggregate it), and pass a non-JSON body through with its real status
+    // instead of masking it as a 500.
+    const type = response.headers.get("content-type") || "";
+    if (type.includes("text/event-stream")) {
+      const aggregate = await aggregateOpenAISseToJson(response, body.model);
+      return new Response(aggregate.body, { status: aggregate.status, headers: aggregate.headers });
+    }
+    const raw = await response.text();
+    let data: Record<string, unknown> = {};
+    try {
+      data = raw ? (JSON.parse(raw) as Record<string, unknown>) : {};
+    } catch {
+      return new Response(raw, {
+        status: response.status,
+        headers: { "Content-Type": type || "text/plain; charset=utf-8" },
+      });
+    }
     if (response.ok) {
       return c.json(formatOpenAIToAnthropic(data as any), 200);
     }

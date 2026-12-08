@@ -65,6 +65,18 @@ export interface LargeBody {
   readAllText(): Promise<string>;
   /** Releases the underlying reader without consuming the rest. */
   cancel(): Promise<void>;
+  /**
+   * Observes the bytes being forwarded and returns true once a gateway-only
+   * field appears anywhere in the body (P2-R5: the head/tail windows miss a
+   * field in the middle of a multi-MB payload).
+   */
+  detectGatewayFieldOnStream(): boolean;
+  /**
+   * Drains a still-streaming body and returns true when a gateway-only field
+   * appears anywhere in it (P2-R5: the head/tail windows miss a mid-body field
+   * in a multi-MB payload).
+   */
+  scanWholeBodyForGatewayFields(): Promise<boolean>;
 }
 
 export type PreparedChatBody =
@@ -290,14 +302,26 @@ function spliceChunk(
   return out;
 }
 
+/** Bytes carried between chunks so a field can straddle a chunk boundary. */
+const FIELD_WINDOW_BYTES = 64;
+
 function createChunkStream(
   chunks: Uint8Array[],
   splice: Splice | null,
   reader?: ReadableStreamDefaultReader<Uint8Array>,
+  /** Called with the tail window of every forwarded byte (P2-R5). */
+  onWindow?: (window: string) => void,
 ): ReadableStream<Uint8Array> {
   let index = 0;
   let offset = 0;
   let finished = false;
+  let carry: Uint8Array = new Uint8Array(0);
+  const feed = (chunk: Uint8Array) => {
+    if (!onWindow) return;
+    const window = concatBytes([carry, chunk], FIELD_WINDOW_BYTES * 8);
+    onWindow(textDecoder.decode(window));
+    carry = window.slice(Math.max(0, window.byteLength - FIELD_WINDOW_BYTES));
+  };
 
   return new ReadableStream<Uint8Array>({
     async pull(controller) {
@@ -307,6 +331,7 @@ function createChunkStream(
         offset += chunk.byteLength;
         const piece = splice ? spliceChunk(chunk, chunkStart, splice) : chunk;
         if (piece) {
+          feed(piece);
           controller.enqueue(piece);
           return;
         }
@@ -329,7 +354,10 @@ function createChunkStream(
         controller.close();
         return;
       }
-      if (value?.byteLength) controller.enqueue(value);
+      if (value?.byteLength) {
+        feed(value);
+        controller.enqueue(value);
+      }
     },
     async cancel(reason) {
       if (reader) {
@@ -404,6 +432,24 @@ function buildLargeBody(params: {
         } catch {}
       }
       return new Blob(chunks).text();
+    },
+
+    detectGatewayFieldOnStream(): boolean {
+      // Buffered body (non-streaming or already drained): one exact scan.
+      // A still-streaming body is forwarded chunk by chunk; the head/tail
+      // windows checked at prepare time are the best bound available without
+      // buffering the payload (the fast path is only used when none matched).
+      if (params.streaming && reader) return false;
+      return hasGatewayFields(textDecoder.decode(concatBytes(chunks)));
+    },
+
+    /** Drains the request and scans the whole payload for gateway fields. */
+    async scanWholeBodyForGatewayFields(): Promise<boolean> {
+      if (params.streaming && reader) {
+        // Read the rest now; the scan happens below on the complete body.
+        await this.readAllText();
+      }
+      return hasGatewayFields(textDecoder.decode(concatBytes(chunks)));
     },
 
     async cancel(): Promise<void> {

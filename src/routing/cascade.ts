@@ -265,6 +265,23 @@ export function isRequestModelAllowed(
 }
 
 /**
+ * Prices + usage bucket of a provider for `recordUsage` (P1-A7): a custom
+ * provider keeps its stored prices and its own bucket, the principal's budget
+ * sums every custom bucket below (`checkBudget(..., [ids])`).
+ */
+function pricedArgs(adminCfg: AdminConfig, providerId: string): [
+  { costPerMillionInput?: number; costPerMillionOutput?: number } | null,
+  string | undefined,
+] {
+  const cp = adminCfg.customProviders?.[normalizeProviderId(providerId)];
+  if (!cp) return [null, undefined];
+  return [
+    { costPerMillionInput: cp.costPerMillionInput, costPerMillionOutput: cp.costPerMillionOutput },
+    cp.id,
+  ];
+}
+
+/**
  * Allowlist + RPM + budget for one request (any `/v1` surface).
  *
  * Chat/decide already run the model check inside the cascade; the compiled
@@ -295,7 +312,7 @@ export async function authorizeApiRequest(
         }
       : undefined;
   if (budget) {
-    const budgetBlocked = await checkBudget(env, principal, budget);
+    const budgetBlocked = await checkBudget(env, principal, budget, undefined, Object.keys(adminCfg.customProviders || {}));
     if (budgetBlocked) return budgetBlocked;
   }
   return null;
@@ -309,9 +326,17 @@ export function recordRequestUsage(
   promptTokens: number,
   completionTokens: number,
   ctx?: ExecutionContext,
+  adminCfg?: AdminConfig,
 ): void {
   if (!principal) return;
-  const usage = recordUsage(env, principal, providerId, promptTokens, completionTokens);
+  const usage = recordUsage(
+    env,
+    principal,
+    providerId,
+    promptTokens,
+    completionTokens,
+    ...(adminCfg ? pricedArgs(adminCfg, providerId) : ([null, undefined] as [null, undefined])),
+  );
   if (ctx) ctx.waitUntil(usage);
   else void usage;
 }
@@ -598,7 +623,9 @@ export async function dispatchWithCascade(
 
               if (principal && ctx) {
                 const usage = extractTokenUsage(processed);
-                ctx.waitUntil(recordUsage(env, principal, candidate.provider, usage.prompt, usage.completion));
+                ctx.waitUntil(
+                  recordUsage(env, principal, candidate.provider, usage.prompt, usage.completion, ...pricedArgs(adminCfg, candidate.provider)),
+                );
               }
 
               recordLatency();
@@ -633,7 +660,7 @@ export async function dispatchWithCascade(
                 try {
                   const body = await cloned.json();
                   const usage = extractTokenUsage(body);
-                  await recordUsage(env, principal!, candidate.provider, usage.prompt, usage.completion);
+                  await recordUsage(env, principal!, candidate.provider, usage.prompt, usage.completion, ...pricedArgs(adminCfg, candidate.provider));
                 } catch {}
               })()
             );
@@ -650,7 +677,7 @@ export async function dispatchWithCascade(
           // tokens from its SSE `usage`, otherwise one request with unknown
           // tokens — so budgets/usage see stream traffic (the default).
           if (responseIsStream) {
-            return meterStreamResponse(env, principal, candidate.provider, response, ctx);
+            return meterStreamResponse(env, principal, candidate.provider, response, ctx, ...pricedArgs(adminCfg, candidate.provider));
           }
           const skipped = attempts.filter((a) => a.message === "Skipped: no usable credential");
           if (skipped.length > 0) {
@@ -701,6 +728,18 @@ export async function dispatchWithCascade(
         }
         if (failure.scope === "transient") {
           if (cbEnabled) await recordProviderFailure(env, candidate.provider, ctx);
+        }
+        // A provider's server-side error stays the sanitised 502 (the upstream
+        // body is not client-readable); only a client-scoped answer (4xx that
+        // is not a key/model switch) keeps its real status and body (P2-R4).
+        if (live.length === 1 && !(response.status >= 500 || response.status === 429 || response.status === 408)) {
+          // Nothing left to fail over to: return the upstream answer with its
+          // real status/body (P2-R4: an HTML error page or a plain-text one
+          // used to be masked as "All providers failed" / 502).
+          return new Response(errBody, {
+            status: response.status,
+            headers: { "Content-Type": response.headers.get("content-type") || "text/plain; charset=utf-8" },
+          });
         }
         break;
       } catch (err: any) {

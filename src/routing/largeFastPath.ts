@@ -31,6 +31,7 @@ import { getProviderConfig } from "@/config/providers";
 import { proxiedFetch } from "@/config/upstreamProxy";
 import { isRequestModelAllowed, resolveCandidates } from "@/routing/cascade";
 import { selectCredentialForAttempt } from "@/routing/keyPool";
+import { isProviderAvailable } from "@/routing/circuitBreaker";
 import { resolveRequestProxy } from "@/routing/proxyResolver";
 import { boundedInt, withDeadline } from "@/routing/resilience";
 import { enforceBudgetAndRateLimit, estimateMaxRequestCost, virtualKeyBudget } from "@/routing/costTracker";
@@ -215,7 +216,15 @@ export async function tryLargeBodyFastPath(
 async function dispatchFastPath(opts: LargeFastPathOptions): Promise<Response | null> {
   const { env, adminCfg, principal, body } = opts;
 
-  if (body.hasGatewayFields) {
+  // P2-R5: a gateway-only field can sit between the head and tail windows; a
+  // buffered body is scanned in full before it is forwarded.
+  // The head/tail windows miss a field between them: drain the body and scan
+  // it in full before anything is forwarded (P2-R5).
+  const hasGatewayFieldsInBody =
+    body.hasGatewayFields || body.detectGatewayFieldOnStream() || (await body.scanWholeBodyForGatewayFields());
+  if (hasGatewayFieldsInBody) {
+    // The body is now fully buffered, so the normal parser (which handles these
+    // fields exactly) can take it when it is small enough; otherwise reject.
     return rejectLargeBody(
       opts,
       "This large request contains gateway-only fields that need full-body parsing. " +
@@ -356,21 +365,42 @@ async function dispatchFastPath(opts: LargeFastPathOptions): Promise<Response | 
 
   const { relayUrl, upstreamProxyUrl } = resolveRequestProxy(adminCfg, providerId, credential);
   const timeoutMs = boundedInt(env.CASCADE_TIMEOUT_MS, 45000, 5000, 120000);
-  const response = await withDeadline(
-    (signal) =>
-      proxiedFetch(
-        endpoint,
-        {
-          method: "POST",
-          headers,
-          body: body.makeBody(targetModel),
-          signal,
-        },
-        relayUrl,
-        upstreamProxyUrl,
-      ),
-    timeoutMs,
-  );
-
-  return forwardUpstreamResponse(response);
+  // P2-R3: a refused/limited key rotates to the next one (and a tripped
+  // provider is skipped before any request), like the regular cascade.
+  if (!(await isProviderAvailable(env, providerId))) {
+    return rejectLargeBody(opts, `Provider '${providerId}' is temporarily unavailable.`);
+  }
+  const tried = new Set<string>();
+  let last: Response | null = null;
+  for (let attempt = 0; attempt < 4; attempt++) {
+    const current =
+      attempt === 0
+        ? credential
+        : await selectCredentialForAttempt(env, providerId, targetModel, tried, keyStrategyFor(adminCfg, providerId));
+    if (!current) break;
+    if (attempt > 0) {
+      tried.add(credential.apiKey);
+      const nextToken = parseCredentialPayload(current.apiKey).token;
+      if (nextToken) headers.Authorization = `Bearer ${nextToken}`;
+    }
+    const response = await withDeadline(
+      (signal) =>
+        proxiedFetch(
+          endpoint,
+          { method: "POST", headers, body: body.makeBody(targetModel), signal },
+          relayUrl,
+          upstreamProxyUrl,
+        ),
+      timeoutMs,
+    );
+    if ((response.status === 401 || response.status === 403 || response.status === 429) && !response.bodyUsed) {
+      // Key-scoped failure: the next key of this provider may work.
+      last = response;
+      tried.add(current.apiKey);
+      continue;
+    }
+    return forwardUpstreamResponse(response);
+  }
+  if (last) return forwardUpstreamResponse(last);
+  return rejectLargeBody(opts, `No key is available for provider '${providerId}'.`);
 }
