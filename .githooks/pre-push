@@ -11,19 +11,25 @@ set -euo pipefail
 
 cd "$(dirname "$0")/.."
 
-if ! command -v npx > /dev/null 2>&1; then
-  echo "[pre-push] npx not found; skipping the typecheck gate." >&2
-  exit 0
+# Use the project's own compiler: `npx tsc` may resolve an unrelated package
+# named tsc when the local bin directory is not on PATH.
+TSC="./node_modules/.bin/tsc"
+if [ ! -x "$TSC" ]; then
+  TSC="$(command -v tsc || true)"
+fi
+if [ -z "$TSC" ] || [ ! -x "$TSC" ]; then
+  echo "[pre-push] no local TypeScript found; install dependencies first." >&2
+  exit 1
 fi
 
 echo "[pre-push] typechecking HEAD before pushing..." >&2
-if ! npx tsc --noEmit; then
+if ! "$TSC" --noEmit; then
   echo "[pre-push] blocked: the worker typecheck fails, so Workers Builds would fail too." >&2
   exit 1
 fi
 
 # The dashboard is a second tsconfig; it is checked by `npm run build` too.
-if [ -f tsconfig.web.json ] && ! npx tsc -p tsconfig.web.json --noEmit; then
+if [ -f tsconfig.web.json ] && ! "$TSC" -p tsconfig.web.json --noEmit; then
   echo "[pre-push] blocked: the dashboard typecheck fails." >&2
   exit 1
 fi
