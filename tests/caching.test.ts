@@ -1,6 +1,5 @@
 import { beforeEach, describe, expect, it } from "vitest";
 import {
-  buildDefaultCombos,
   invalidateCache,
   mutateAdminConfig,
   setStoredProviderCredentials,
@@ -63,11 +62,23 @@ describe("model catalog memoization", () => {
     expect(listAllAvailableModels(base).some((m) => m.modelId === "gemini-custom-zzz")).toBe(false);
   });
 
-  it("buildDefaultCombos returns identical shape on repeat calls", () => {
-    const a = buildDefaultCombos();
-    const b = buildDefaultCombos();
-    expect(Object.keys(a).sort()).toEqual(Object.keys(b).sort());
-    expect(a["omni-free"]).toBeDefined();
+  it("mergeCombos-equivalent read returns only user-saved combos (no defaults)", async () => {
+    const { env } = createMockEnv();
+    invalidateCache();
+    const userCombo = {
+      id: "my-combo",
+      name: "My Combo",
+      strategy: "priority" as const,
+      targets: [{ provider: "gemini", model: "gemini-3.8-flash", priority: 1 }],
+      enabled: true,
+    };
+    await mutateAdminConfig(env, (cfg) => {
+      cfg.combos = { "my-combo": userCombo };
+    });
+    invalidateCache();
+    const cfg = await getAdminConfig(env);
+    expect(Object.keys(cfg.combos)).toEqual(["my-combo"]);
+    expect(cfg.combos["my-combo"]).toMatchObject({ name: "My Combo", enabled: true });
   });
 });
 

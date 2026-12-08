@@ -1060,7 +1060,8 @@ adminRouter.post("/providers", async (c) => {
       models: body.models || [],
       freeTier: body.freeTier ?? false,
       costPerMillionInput: body.costPerMillionInput ?? 0,
-      costPerMillionOutput: body.costPerMillionOutput ?? 0,      supportsStreaming: body.supportsStreaming ?? true,
+      costPerMillionOutput: body.costPerMillionOutput ?? 0,
+      supportsStreaming: body.supportsStreaming ?? true,
       supportsTools: body.supportsTools ?? false,
       supportsVision: body.supportsVision ?? false,
       ...(body.iconUrl?.trim() ? { iconUrl: body.iconUrl.trim() } : {}),
@@ -1087,9 +1088,24 @@ adminRouter.post("/providers", async (c) => {
     // Ignore icon errors — the provider is already saved.
   }
 
+  // P1-A7: a custom provider is not in the built-in price table, so its stored
+  // prices are what `estimateCost` charges. Without them every request it serves
+  // records $0 and budgets never trip: say so explicitly instead of failing.
+  const pricingWarning =
+    (cfg.customProviders[id]?.costPerMillionInput ?? 0) === 0 &&
+    (cfg.customProviders[id]?.costPerMillionOutput ?? 0) === 0;
+
   return c.json({
     ok: true,
     id,
+    pricingWarning,
+    ...(pricingWarning
+      ? {
+          message:
+            `Provider "${id}" was saved with no price (costPerMillionInput/Output = 0): its usage records $0 and ` +
+            `USD budgets will not trip. Set its per-million prices to enable cost tracking.`,
+        }
+      : {}),
     provider: { ...cfg.customProviders[id], apiKeys: apiKeys.map(maskSecret), iconUpdatedAt },
   });
 });
@@ -2810,7 +2826,6 @@ adminRouter.post("/combos", async (c) => {
       createdAt: existing?.createdAt || new Date().toISOString(),
       updatedAt: new Date().toISOString(),
     };
-    cfg._deletedDefaultCombos = cfg._deletedDefaultCombos.filter((d) => d !== id);
   });
   return c.json({ ok: true, combo: cfg.combos[id] });
 });
@@ -3143,6 +3158,15 @@ const GATEWAY_STRATEGIES = new Set([
   "auto-combo",
 ]);
 
+/** Mirrors the `OutputStyle` union in src/types/provider.ts. */
+const GATEWAY_OUTPUT_STYLES = new Set([
+  "none",
+  "concise",
+  "yagni",
+  "ponytail",
+  "action-first",
+]);
+
 adminRouter.patch("/settings", async (c) => {
   const parsed = await readBodyStrict(c);
   if (!parsed.ok) return parsed.response;
@@ -3152,6 +3176,20 @@ adminRouter.patch("/settings", async (c) => {
     if (!GATEWAY_STRATEGIES.has(strategy)) {
       return c.json(
         { error: { message: `defaultRoutingStrategy must be one of: ${[...GATEWAY_STRATEGIES].join(", ")}.`, type: "validation" } },
+        400,
+      );
+    }
+  }
+  if (body.defaultOutputStyle !== undefined) {
+    const style = String(body.defaultOutputStyle ?? "").trim();
+    if (!GATEWAY_OUTPUT_STYLES.has(style)) {
+      return c.json(
+        {
+          error: {
+            message: `defaultOutputStyle must be one of: ${[...GATEWAY_OUTPUT_STYLES].join(", ")}.`,
+            type: "validation",
+          },
+        },
         400,
       );
     }
@@ -3180,7 +3218,7 @@ adminRouter.patch("/settings", async (c) => {
     cfg.gatewaySettings = {
       ...(cfg.gatewaySettings || {}),
       ...(body.defaultRoutingStrategy !== undefined ? { defaultRoutingStrategy: String(body.defaultRoutingStrategy).trim() } : {}),
-      ...(body.defaultOutputStyle !== undefined ? { defaultOutputStyle: body.defaultOutputStyle } : {}),
+      ...(body.defaultOutputStyle !== undefined ? { defaultOutputStyle: String(body.defaultOutputStyle).trim() } : {}),
       ...(typeof body.enableModalityBridge === "boolean" ? { enableModalityBridge: body.enableModalityBridge } : {}),
       ...(typeof body.enableContextCompression === "boolean"
         ? { enableContextCompression: body.enableContextCompression }

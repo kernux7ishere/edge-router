@@ -5,6 +5,7 @@ import {
   invalidateCache,
   setStoredProviderCredentials,
   type AdminConfig,
+  type ComboConfig,
   type VirtualApiKey,
 } from "@/admin/store";
 import { resolveCandidates } from "@/routing/cascade";
@@ -13,6 +14,7 @@ import type { EnvBindings } from "@/types/provider";
 interface MockKvOptions {
   authToken?: string;
   virtualKeys?: Record<string, VirtualApiKey>;
+  combos?: Record<string, ComboConfig>;
 }
 
 function createTestEnv(
@@ -23,9 +25,8 @@ function createTestEnv(
 
   if (kvOptions !== null) {
     const initialConfig: Partial<AdminConfig> = {
-      version: 3,
+      version: 4,
       _seq: 1,
-      _deletedDefaultCombos: [],
       providerStates: {},
       customProviders: {},
       modelStates: {},
@@ -33,7 +34,7 @@ function createTestEnv(
       removedModels: {},
       searchConfig: { activeProvider: "auto" },
       virtualKeys: kvOptions.virtualKeys ?? {},
-      combos: {},
+      combos: kvOptions.combos ?? {},
       ...(kvOptions.authToken !== undefined ? { authToken: kvOptions.authToken } : {}),
     };
     kvStore["admin:config"] = JSON.stringify(initialConfig);
@@ -438,7 +439,7 @@ describe("Auth Precedence & Fail-Closed Security (KV vs Worker env.AUTH_TOKEN)",
             "Content-Type": "application/json",
           },
           body: JSON.stringify({
-            model: "omni-free",
+            model: "removed-combo",
             messages: [{ role: "user", content: "hi" }],
           }),
         },
@@ -622,12 +623,20 @@ describe("Auth Precedence & Fail-Closed Security (KV vs Worker env.AUTH_TOKEN)",
     });
 
     it("allows combo visibility and blocks non-listed models when restricted to a combo", async () => {
+      const userCombo: ComboConfig = {
+        id: "my-combo",
+        name: "My Combo",
+        description: "saved user combo",
+        strategy: "priority",
+        targets: [{ provider: "gemini", model: "gemini-3.8-flash", priority: 1 }],
+        enabled: true,
+      };
       const comboOnlyKey: VirtualApiKey = {
         id: "sk-vr-comboonly0000000000005",
         name: "Combo Only",
         createdAt: "2026-11-28T00:00:00.000Z",
         restricted: true,
-        allowedModels: ["omni-free"],
+        allowedModels: ["my-combo"],
         totalRequests: 0,
         enabled: true,
       };
@@ -635,6 +644,7 @@ describe("Auth Precedence & Fail-Closed Security (KV vs Worker env.AUTH_TOKEN)",
         {
           authToken: "master-token-123",
           virtualKeys: { [comboOnlyKey.id]: comboOnlyKey },
+          combos: { "my-combo": userCombo },
         },
         undefined
       );
@@ -645,15 +655,46 @@ describe("Auth Precedence & Fail-Closed Security (KV vs Worker env.AUTH_TOKEN)",
         { headers: { Authorization: `Bearer ${comboOnlyKey.id}` } },
         env
       );
+      expect(modelsRes.status).toBe(200);
       const modelsJson = (await modelsRes.json()) as {
         data: Array<{ id: string; owned_by: string }>;
       };
-      // Default combos are generated from the provider catalog, which only
-      // contains routed providers; an empty catalog (no model configured at
-      // all) yields no combo entries.
-      for (const entry of modelsJson.data) {
-        expect(entry.owned_by).toBe("edgerouter-combos");
-      }
+      // A user-saved combo is the only entry this key may see, and no built-in
+      // default combo can appear next to it any more.
+      expect(modelsJson.data).toEqual([
+        expect.objectContaining({ id: "my-combo", owned_by: "edgerouter-combos" }),
+      ]);
+    });
+
+    it("does not crash when a restricted key's allowlist points at a deleted combo id", async () => {
+      // The combo was removed from KV (there are no default combos to fall back
+      // to), but the virtual key still lists it: the filtered list just omits it.
+      const staleKey: VirtualApiKey = {
+        id: "sk-vr-stalecombo000000000007",
+        name: "Stale Combo",
+        createdAt: "2026-11-28T00:00:00.000Z",
+        restricted: true,
+        allowedModels: ["removed-combo"],
+        totalRequests: 0,
+        enabled: true,
+      };
+      const { env } = createTestEnv(
+        {
+          authToken: "master-token-123",
+          virtualKeys: { [staleKey.id]: staleKey },
+        },
+        undefined
+      );
+      await withCredentials(env);
+
+      const modelsRes = await app.request(
+        "/v1/models",
+        { headers: { Authorization: `Bearer ${staleKey.id}` } },
+        env
+      );
+      expect(modelsRes.status).toBe(200);
+      const modelsJson = (await modelsRes.json()) as { data: Array<{ id: string }> };
+      expect(modelsJson.data).toEqual([]);
     });
 
     it("only lists models from configured providers for an unrestricted key", async () => {

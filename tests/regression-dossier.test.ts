@@ -6,11 +6,8 @@ import * as constants from "@/config/constants";
 import { DEFAULT_MODELS_CATALOG } from "@/config/constants";
 import { getStaticCatalog, listAllAvailableModels } from "@/config/modelRegistry";
 import { discoverModels } from "@/admin/modelDiscovery";
-import {
-  DEFAULT_COMBOS as LIVE_COMBOS,
-  migrateAdminConfigToV2,
-  type AdminConfig,
-} from "@/admin/store";
+import * as store from "@/admin/store";
+import { migrateAdminConfigToV2, type AdminConfig } from "@/admin/store";
 import { readFileSync } from "node:fs";
 import app from "@/index";
 import path from "node:path";
@@ -133,12 +130,11 @@ describe("Model Subsystem & Gateway Regression Suite", () => {
     expect(cfRes.models.length).toBe(getStaticCatalog("cloudflare-ai").length);
   });
 
-  it("DEFAULT_COMBOS lives solely in store.ts and not in constants.ts", () => {
-    expect((constants as any).DEFAULT_COMBOS).toBeUndefined();
-    expect(LIVE_COMBOS).toBeDefined();
-    expect(LIVE_COMBOS["omni-free"]).toBeDefined();
-    expect(LIVE_COMBOS["omni-code"]).toBeDefined();
-    expect(LIVE_COMBOS["omni-fast"]).toBeDefined();
+  it("no built-in default combos are exported from store.ts (P2-19)", () => {
+    const legacyExport = ["DEFAULT", "COMBOS"].join("_");
+    expect((constants as any)[legacyExport]).toBeUndefined();
+    expect((store as any)[legacyExport]).toBeUndefined();
+    expect((store as any)["build" + "DefaultCombos"]).toBeUndefined();
   });
 
   it("APP_COMMIT_SHA comes from the build, not a hand-edited constant", () => {

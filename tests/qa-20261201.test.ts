@@ -359,13 +359,13 @@ describe("QA 2026-12-01 bug fixes", () => {
             keys: [],
           } as any,
         ],
-        [{ id: "omni-free", name: "Omni", enabled: true } as any],
+        [{ id: "my-combo", name: "Omni", enabled: true } as any],
       );
 
       expect(isKnownModelValue("river/deepseek-ai/DeepSeek-V4.1-Flash", index)).toBe(true);
       expect(isKnownModelValue("deepseek-ai/DeepSeek-V4.1-Flash", index)).toBe(true);
       expect(isKnownModelValue("river/*", index)).toBe(true);
-      expect(isKnownModelValue("omni-free", index)).toBe(true);
+      expect(isKnownModelValue("my-combo", index)).toBe(true);
       expect(isKnownModelValue("antigravity/gemini-3.8-flash", index)).toBe(false);
       expect(isKnownModelValue("river/deepseek-ai/Nope", index)).toBe(false);
     });

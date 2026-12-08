@@ -200,7 +200,7 @@ describe("QA round 2-6 remaining items", () => {
         keys: [],
       }) as unknown as ProviderItem;
 
-    const combos = [{ id: "omni-free", name: "Omni", enabled: true } as unknown as ComboConfig];
+    const combos = [{ id: "my-combo", name: "Omni", enabled: true } as unknown as ComboConfig];
 
     it("uses canonical provider/model ids with no truncation", () => {
       const providers = [
@@ -210,7 +210,7 @@ describe("QA round 2-6 remaining items", () => {
       ];
       const options = listCliModelOptions(providers, combos);
       const values = options.map((o) => o.value);
-      expect(values).toContain("omni-free");
+      expect(values).toContain("my-combo");
       expect(values).toContain("river/deepseek-ai/DeepSeek-V4.1-Flash");
       expect(values).toContain("cloudflare-ai/@cf/meta/llama-3.1-8b-instruct");
       // 40 groq models are all present (the old picker capped at 8/provider).

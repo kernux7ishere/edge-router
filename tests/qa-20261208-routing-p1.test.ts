@@ -439,7 +439,7 @@ describe("S10 reasoning-model detection for provider tests", () => {
     for (const id of ["o1", "o3-mini", "o4-mini", "gpt-5", "openai/gpt-5-mini", "azure/o1-preview"]) {
       expect(isReasoningModelId(id)).toBe(true);
     }
-    for (const id of ["openai", "openai/gpt-oss-20b", "opus-4", "ollama/llama3", "omni-free", "sonnet-o3-like"]) {
+    for (const id of ["openai", "openai/gpt-oss-20b", "opus-4", "ollama/llama3", "my-combo", "sonnet-o3-like"]) {
       expect(isReasoningModelId(id)).toBe(false);
     }
   });

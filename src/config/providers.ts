@@ -58,8 +58,8 @@ function def(s: CompatSeed): ProviderConfig {
     ...(s.modelProtocols ? { modelProtocols: s.modelProtocols } : {}),
     models: s.models ?? [],
     freeTier: s.freeTier ?? false,
-    costPerMillionInput: s.costIn ?? 0,
-    costPerMillionOutput: s.costOut ?? 0,
+    costPerMillionInput: s.costIn ?? PROVIDER_PRICING[s.id]?.input ?? 0,
+    costPerMillionOutput: s.costOut ?? PROVIDER_PRICING[s.id]?.output ?? 0,
     supportsStreaming: true,
     supportsTools: s.tools ?? true,
     supportsVision: s.vision ?? false,
@@ -76,6 +76,93 @@ function def(s: CompatSeed): ProviderConfig {
 const CLAUDE_API_HEADERS = {
   "anthropic-version": "2023-06-01",
   "anthropic-beta": "claude-code-20250219,interleaved-thinking-2025-05-14",
+};
+
+/**
+ * P1-A7 — provider-level price used by `estimateCost` (USD per 1M tokens).
+ *
+ * A provider is billed by ONE price pair, so each pair below is the *lowest
+ * paid* rate among the models we actually list (normally a Flash/OSS/small
+ * model): budgets then trip on the first paid token and never over-bill a
+ * downgrade, while an upgrade is only under-estimated.
+ *
+ * Sources checked 2026-12-08 (public pricing pages):
+ *  - DeepSeek   https://api-docs.deepseek.com/quick_start/pricing
+ *               deepseek-flash peak $0.30 / $1.20 (off-peak halves it);
+ *               deepseek-v4-pro $1.32 / $3.96. Pair = deepseek-flash peak.
+ *  - Alibaba    https://help.aliyun.com/zh/model-studio/models
+ *               `qwen-max` rate no longer published there (only qwen4-max /
+ *               qwen3.7-plus / qwen3.8-flash) → price unknown, see below.
+ *  - Mistral    https://docs.mistral.ai/getting-started/models/compare/
+ *               codestral-latest (codestral-2508) $0.30 / $0.90; the
+ *               mistral-small-latest card does not publish a rate.
+ *  - Gemini     https://ai.google.dev/gemini-api/docs/pricing (→ aistudio)
+ *               gemini-3.8-flash $0.75 / $3.75 (intro, → $1.50 / $7.50 on
+ *               2027-01-01); gemini-2.5-flash $0.30 / $2.50.
+ *  - Antigravity https://cloud.google.com/vertex-ai/generative-ai/pricing
+ *               (the OAuth backend is Google Code Assist; the models are the
+ *               Gemini ones): gemini-3.8-flash $0.75 / $3.75, same intro rate.
+ *  - Groq       https://console.groq.com/docs/models
+ *               openai/gpt-oss-20b $0.17 / $0.36 (lowest paid listed model).
+ *  - Cerebras   https://cerebras.ai/pricing (Developer tier; per-model rates
+ *               are rendered client-side and were not readable, so 0 below).
+ *  - Nvidia NIM https://build.nvidia.com (no pricing page; API is free with
+ *               an NGC key) → 0.
+ *  - OpenRouter https://openrouter.ai/api/v1/models (the public models API
+ *               behind https://openrouter.ai/models): the listed `:free`
+ *               variants are $0; the paid deepseek-v4.1-flash is $0.05 / $0.48.
+ *  - SambaNova  https://docs.sambanova.ai/docs/models/models-overview — the
+ *               pricing table did not show rates during this check → 0.
+ *  - Pollinations https://gen.pollinations.ai (keyless, no billing) → 0.
+ *  - Ollama Cloud https://ollama.com/pricing deepseek-v4.1-flash
+ *               $0.30 / $1.20 (the only listed model we also list here).
+ *  - Hugging Face https://router.huggingface.co/v1/models (Inference
+ *               Providers pass provider prices through, see
+ *               https://huggingface.co/docs/inference-providers/pricing):
+ *               DeepSeek-V4.1-Flash $0.05 / $0.48 (lowest live provider).
+ *  - Cloudflare https://developers.cloudflare.com/workers-ai/platform/pricing/
+ *               @cf/openai/gpt-oss-20b $0.20 / $0.30 (lowest listed LLM).
+ *  - Kilo       https://api.kilo.ai/api/gateway/models (the catalog behind the
+ *               gateway): kilo-auto/free and the `:free` models are $0;
+ *               kilo-auto/frontier / balanced do not publish a rate.
+ *  - kimi / glm coding plans: subscription-billed, no per-token rate → 0.
+ */
+const PROVIDER_PRICING: Record<string, { input: number; output: number }> = {
+  // deepseek-flash (DeepSeek-V4.1-Flash-1017) peak, source in the block above.
+  deepseek: { input: 0.3, output: 1.2 },
+  // price unknown — verify https://help.aliyun.com/zh/model-studio/models
+  alibaba: { input: 0, output: 0 },
+  // codestral-latest (codestral-2508).
+  mistral: { input: 0.3, output: 0.9 },
+  // gemini-3.8-flash introductory rate.
+  gemini: { input: 0.75, output: 3.75 },
+  // gemini-3.8-flash introductory rate, same as gemini.
+  antigravity: { input: 0.75, output: 3.75 },
+  // openai/gpt-oss-20b.
+  groq: { input: 0.17, output: 0.36 },
+  // price unknown — verify https://cerebras.ai/pricing
+  cerebras: { input: 0, output: 0 },
+  // free with an NGC API key.
+  nvidia: { input: 0, output: 0 },
+  // lowest paid listed model (deepseek-v4.1-flash); the `:free` ones are $0.
+  openrouter: { input: 0.05, output: 0.48 },
+  // price unknown — verify https://docs.sambanova.ai/docs/models/models-overview
+  sambanova: { input: 0, output: 0 },
+  // keyless, not billed.
+  pollinations: { input: 0, output: 0 },
+  // deepseek-v4.1-flash.
+  ollama: { input: 0.3, output: 1.2 },
+  // DeepSeek-V4.1-Flash.
+  huggingface: { input: 0.05, output: 0.48 },
+  // @cf/openai/gpt-oss-20b.
+  "cloudflare-ai": { input: 0.2, output: 0.3 },
+  // only free models are listed (kilo-auto/free, `:free`).
+  "kilo-gateway": { input: 0, output: 0 },
+  // subscription plans (Coding Plan / Kimi Code), no per-token rate.
+  kimi: { input: 0, output: 0 },
+  glm: { input: 0, output: 0 },
+  // GitHub Copilot: subscription, per-token rate not public.
+  github: { input: 0, output: 0 },
 };
 
 /**
@@ -275,8 +362,7 @@ export const PROVIDER_REGISTRY: Record<string, ProviderConfig> = {
     id: "deepseek",
     name: "DeepSeek API",
     baseUrl: "https://api.deepseek.com/v1",
-    costIn: 0.14,
-    costOut: 0.28,
+    // Price lives in PROVIDER_PRICING above (P1-A7).
     models: ["deepseek-chat", "deepseek-reasoner", "deepseek-flash", "deepseek-v4-pro"],
   }),
   alibaba: def({
@@ -284,8 +370,7 @@ export const PROVIDER_REGISTRY: Record<string, ProviderConfig> = {
     name: "Alibaba Cloud (DashScope / Qwen)",
     baseUrl: "https://dashscope-intl.aliyuncs.com/compatible-mode/v1",
     freeTier: true,
-    costIn: 0.2,
-    costOut: 0.6,
+    // Price lives in PROVIDER_PRICING above (P1-A7).
     vision: true,
     models: [
       "qwen-max",
@@ -300,8 +385,7 @@ export const PROVIDER_REGISTRY: Record<string, ProviderConfig> = {
     name: "Mistral AI",
     baseUrl: "https://api.mistral.ai/v1",
     freeTier: true,
-    costIn: 0.2,
-    costOut: 0.6,
+    // Price lives in PROVIDER_PRICING above (P1-A7).
     models: ["mistral-small-latest", "codestral-latest"],
   }),
   "kilo-gateway": def({
@@ -333,6 +417,11 @@ export const PROVIDER_REGISTRY: Record<string, ProviderConfig> = {
 
 export const CUSTOM_PROVIDER_REGISTRY: Record<string, ProviderConfig> = {};
 
+/** A price as `estimateCost` accepts it: finite and >= 0, otherwise 0. */
+function normalizePrice(value: unknown): number {
+  return typeof value === "number" && Number.isFinite(value) && value > 0 ? value : 0;
+}
+
 export function registerCustomProvider(id: string, cfg: Partial<ProviderConfig> & { baseUrl: string }): void {
   CUSTOM_PROVIDER_REGISTRY[id] = {
     id,
@@ -349,8 +438,10 @@ export function registerCustomProvider(id: string, cfg: Partial<ProviderConfig> 
     ...(cfg.headers ? { headers: cfg.headers } : {}),
     models: cfg.models || [],
     freeTier: cfg.freeTier ?? true,
-    costPerMillionInput: cfg.costPerMillionInput ?? 0,
-    costPerMillionOutput: cfg.costPerMillionOutput ?? 0,
+    // Stored prices are what `estimateCost` charges (P1-A7); anything that is
+    // not a finite, non-negative number counts as unknown (0).
+    costPerMillionInput: normalizePrice(cfg.costPerMillionInput),
+    costPerMillionOutput: normalizePrice(cfg.costPerMillionOutput),
     supportsStreaming: cfg.supportsStreaming ?? true,
     supportsTools: cfg.supportsTools ?? true,
     supportsVision: cfg.supportsVision ?? false,

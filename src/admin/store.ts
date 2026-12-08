@@ -1,7 +1,7 @@
 import type { EnvBindings } from "@/types/provider";
 import { ANTIGRAVITY_PUBLIC_CONFIG } from "@/config/constants";
 import { normalizeProviderId } from "@/config/providerAliases";
-import { getStaticCatalog, listAllAvailableModels } from "@/config/modelRegistry";
+import { getStaticCatalog } from "@/config/modelRegistry";
 import { PROVIDER_REGISTRY } from "@/config/providers";
 
 export interface ProviderCredential {
@@ -195,14 +195,6 @@ export interface AdminConfig {
   version: number;
   /** Monotonic counter incremented on every save — used for optimistic-concurrency retry. */
   _seq: number;
-  /** IDs of built-in default combos deliberately deleted by the admin — prevents resurrection on merge. */
-  _deletedDefaultCombos: string[];
-  /**
-   * Set when the admin's default combos were generated with keyless-only steps.
-   * Those values are stored as real combos, so they are refreshed once on the
-   * next config read to the keyless-aware definition (see mergeCombos).
-   */
-  _keylessCombosMigrated?: boolean;
   providerStates: Record<string, { enabled: boolean }>;
   /** Per-provider runtime settings (e.g. key rotation strategy). */
   providerSettings?: Record<string, ProviderSettings>;
@@ -229,253 +221,10 @@ export interface AdminConfig {
   authToken?: string;
 }
 
-// ---------------------------------------------------------------------------
-// Built-in default combos
-// ---------------------------------------------------------------------------
-
-/**
- * Default combos offered in "unrestricted" mode (all steps routable). Editable
- * combos stored in the config are never rewritten; these are only defaults.
- */
-const STATIC_COMBO_DEFINITIONS: Record<string, ComboConfig> = {
-  "omni-code": {
-    id: "omni-code",
-    name: "Omni Code Specialist",
-    description: "Smart routing for coding and software engineering tasks",
-    strategy: "priority",
-    targets: [
-      { provider: "gemini", model: "gemini-3.8-flash", priority: 1 },
-      { provider: "groq", model: "qwen-2.5-coder-32b", priority: 2 },
-      { provider: "cloudflare-ai", model: "@cf/qwen/qwen2.5-coder-32b-instruct", priority: 3 },
-    ],
-    enabled: true,
-  },
-  "omni-fast": {
-    id: "omni-fast",
-    name: "Omni Ultra Fast",
-    description: "Minimum latency routing with fast lightweight models",
-    strategy: "priority",
-    targets: [
-      { provider: "groq", model: "llama-3.1-8b-instant", priority: 1 },
-      { provider: "cloudflare-ai", model: "@cf/meta/llama-3.3-70b-instruct-fp8-fast", priority: 2 },
-      { provider: "gemini", model: "gemini-3.8-flash", priority: 3 },
-    ],
-    enabled: true,
-  },
-};
-
-/**
- * Same combos restricted to steps that need no API key (Workers AI binding,
- * OpenRouter/Pollinations free tiers, etc.). Used for the generic model
- * catalog, which is built without the admin config and cannot know which
- * providers actually have credentials; such steps must not be dead ends.
- */
-const KEYLESS_COMBO_DEFINITIONS: Record<string, ComboConfig> = {
-  "omni-code": {
-    id: "omni-code",
-    name: "Omni Code Specialist",
-    description: "Smart routing for coding and software engineering tasks",
-    strategy: "priority",
-    targets: [
-      { provider: "cloudflare-ai", model: "@cf/qwen/qwen2.5-coder-32b-instruct", priority: 1 },
-      { provider: "openrouter", model: "deepseek/deepseek-r1:free", priority: 2 },
-      { provider: "pollinations", model: "openai/gpt-oss-20b", priority: 3 },
-    ],
-    enabled: true,
-  },
-  "omni-fast": {
-    id: "omni-fast",
-    name: "Omni Ultra Fast",
-    description: "Minimum latency routing with fast lightweight models",
-    strategy: "priority",
-    targets: [
-      { provider: "cloudflare-ai", model: "@cf/meta/llama-3.3-70b-instruct-fp8-fast", priority: 1 },
-      { provider: "pollinations", model: "openai", priority: 2 },
-      { provider: "openrouter", model: "meta-llama/llama-3.3-70b-instruct:free", priority: 3 },
-    ],
-    enabled: true,
-  },
-};
-
-/** Providers that need no API key; their steps always have a usable credential. */
-export const KEYLESS_COMBO_PROVIDERS = new Set([
-  "cloudflare-ai",
-  "pollinations",
-  "openrouter",
-]);
-
-const PROVIDER_PRIORITY_FREE = [
-  "antigravity",
-  "gemini",
-  "cloudflare-ai",
-  "groq",
-  "cerebras",
-  "sambanova",
-  "openrouter",
-  "pollinations",
-];
-
-const PROVIDER_PRIORITY_TOOLS = [
-  "gemini",
-  "antigravity",
-  "alibaba",
-  "deepseek",
-  "groq",
-  "cerebras",
-  "cloudflare-ai",
-  "openrouter",
-];
-
-// O(1) priority lookups instead of `indexOf` inside sort comparators.
-const PROVIDER_PRIORITY_FREE_INDEX = new Map(PROVIDER_PRIORITY_FREE.map((id, i) => [id, i]));
-const PROVIDER_PRIORITY_TOOLS_INDEX = new Map(PROVIDER_PRIORITY_TOOLS.map((id, i) => [id, i]));
-
-/**
- * Signature of every AdminConfig field that affects the derived model list /
- * default combos. Used to memoize `listAllAvailableModels` and
- * `buildDefaultCombos`, which otherwise rebuilds the whole provider /
- * 500+ model catalog on every config cache miss (and every request after the
- * 5s TTL, plus every admin write).
- */
-function deriveModelConfigSignature(cfg?: Partial<AdminConfig>): string {
-  if (!cfg) return "";
-  return [
-    JSON.stringify(cfg.providerStates ?? {}),
-    JSON.stringify(cfg.customModels ?? {}),
-    JSON.stringify(cfg.modelStates ?? {}),
-    JSON.stringify(cfg.removedModels ?? {}),
-    JSON.stringify(cfg.customProviders ?? {}),
-  ].join("|");
-}
-
-
-const defaultCombosCache = new Map<string, Record<string, ComboConfig>>();
-// Identity front-cache for the shared request config (see store.getAdminConfigShared).
-const defaultCombosByConfig = new WeakMap<object, Record<string, ComboConfig>>();
-
-export function buildDefaultCombos(adminCfg?: Partial<AdminConfig>): Record<string, ComboConfig> {
-  // Memoize: this is called from mergeCombos() on every config cache miss and
-  // rebuilds two full sorts over the whole catalog.
-  if (adminCfg) {
-    const byIdentity = defaultCombosByConfig.get(adminCfg);
-    if (byIdentity) return byIdentity;
-  }
-  const cacheKey = deriveModelConfigSignature(adminCfg);
-  const cachedCombos = defaultCombosCache.get(cacheKey);
-  if (cachedCombos) {
-    if (adminCfg) defaultCombosByConfig.set(adminCfg, cachedCombos);
-    return cachedCombos;
-  }
-
-  const allModels = listAllAvailableModels(adminCfg as AdminConfig | undefined);
-  // Custom providers are listed with their canonical `provider/model` id, and
-  // combo targets are stored as the bare model ("provider" is a separate
-  // field), so strip the provider prefix back off here.
-  const bareModel = (providerId: string, modelId: string): string => {
-    const prefix = `${providerId}/`;
-    return modelId.startsWith(prefix) ? modelId.slice(prefix.length) : modelId;
-  };
-
-  const sortedFree = allModels
-    .filter((m) => m.pricing?.free_tier === true)
-    .sort((a, b) => {
-      const pa = PROVIDER_PRIORITY_FREE_INDEX.get(a.providerId) ?? 999;
-      const pb = PROVIDER_PRIORITY_FREE_INDEX.get(b.providerId) ?? 999;
-      return pa - pb;
-    });
-
-  const freeModels: typeof allModels = [];
-  const freeCounts: Record<string, number> = {};
-  for (const m of sortedFree) {
-    const count = freeCounts[m.providerId] || 0;
-    if (count < 2) {
-      freeModels.push(m);
-      freeCounts[m.providerId] = count + 1;
-      if (freeModels.length >= 6) break;
-    }
-  }
-
-  const freeTargets: ComboTarget[] =
-    freeModels.length > 0
-      ? freeModels.map((m, i) => ({
-          provider: m.providerId,
-          model: bareModel(m.providerId, m.modelId),
-          priority: i + 1,
-        }))
-      : [
-          { provider: "gemini", model: "gemini-3.8-flash", priority: 1 },
-          { provider: "cloudflare-ai", model: "@cf/meta/llama-3.3-70b-instruct-fp8-fast", priority: 2 },
-          { provider: "groq", model: "llama-3.3-70b-versatile", priority: 3 },
-        ];
-
-  const sortedTools = allModels
-    .filter(
-      (m) =>
-        m.capabilities?.tools === true &&
-        (m.pricing?.free_tier === true || (m.pricing?.input_per_million ?? 999) <= 1.0),
-    )
-    .sort((a, b) => {
-      const pa = PROVIDER_PRIORITY_TOOLS_INDEX.get(a.providerId) ?? 999;
-      const pb = PROVIDER_PRIORITY_TOOLS_INDEX.get(b.providerId) ?? 999;
-      return pa - pb;
-    });
-
-  const toolsModels: typeof allModels = [];
-  const toolsCounts: Record<string, number> = {};
-  for (const m of sortedTools) {
-    const count = toolsCounts[m.providerId] || 0;
-    if (count < 2) {
-      toolsModels.push(m);
-      toolsCounts[m.providerId] = count + 1;
-      if (toolsModels.length >= 6) break;
-    }
-  }
-
-  const toolsTargets: ComboTarget[] =
-    toolsModels.length > 0
-      ? toolsModels.map((m, i) => ({
-          provider: m.providerId,
-          model: bareModel(m.providerId, m.modelId),
-          priority: i + 1,
-        }))
-      : [
-          { provider: "gemini", model: "gemini-2.5-flash", priority: 1 },
-          { provider: "groq", model: "llama-3.3-70b-versatile", priority: 2 },
-        ];
-
-  const result: Record<string, ComboConfig> = {
-    "omni-free": {
-      id: "omni-free",
-      name: "Omni Free Tier",
-      description: "Automatic cascade of high-quality free-tier models",
-      strategy: "priority",
-      targets: freeTargets,
-      enabled: true,
-    },
-    "omni-best-tools": {
-      id: "omni-best-tools",
-      name: "Omni Best Tools",
-      description: "Low-cost models with native tool calling support",
-      strategy: "priority",
-      targets: toolsTargets,
-      enabled: true,
-    },
-    ...(adminCfg ? STATIC_COMBO_DEFINITIONS : KEYLESS_COMBO_DEFINITIONS),
-  };
-
-  defaultCombosCache.set(cacheKey, result);
-  if (adminCfg) defaultCombosByConfig.set(adminCfg, result);
-  return result;
-}
-
-const DEFAULT_COMBOS: Record<string, ComboConfig> = buildDefaultCombos();
-export { DEFAULT_COMBOS };
 
 const DEFAULT_ADMIN_CONFIG: AdminConfig = {
   version: 4,
   _seq: 0,
-  _deletedDefaultCombos: [],
-  _keylessCombosMigrated: false,
   providerStates: {},
   providerSettings: {},
   customProviders: {},
@@ -552,10 +301,16 @@ function cloneConfigShallow(cfg: AdminConfig): AdminConfig {
   // Cheap: these maps hold only a handful of entries, unlike the old
   // JSON.parse(JSON.stringify(cfg)) which serialized the entire config.
   const deep = <T>(value: T): T => (value == null ? value : JSON.parse(JSON.stringify(value)));
+  // Legacy default-combo flags from old KV blobs are tolerated on read but are
+  // not part of the type any more: drop them from the returned copy.
+  const { _deletedDefaultCombos: _d, _keylessCombosMigrated: _k, ...rest } = cfg as AdminConfig & {
+    _deletedDefaultCombos?: unknown;
+    _keylessCombosMigrated?: unknown;
+  };
+  void _d;
+  void _k;
   return {
-    ...cfg,
-    _deletedDefaultCombos: [...(cfg._deletedDefaultCombos ?? [])],
-    _keylessCombosMigrated: cfg._keylessCombosMigrated === true,
+    ...rest,
     providerStates: { ...(cfg.providerStates ?? {}) },
     providerSettings: { ...(cfg.providerSettings ?? {}) },
     customProviders: deep(cfg.customProviders ?? {}),
@@ -573,49 +328,16 @@ function cloneConfigShallow(cfg: AdminConfig): AdminConfig {
   };
 }
 
-function sameComboTargets(a: ComboTarget[], b: ComboTarget[]): boolean {
-  if (a.length !== b.length) return false;
-  const norm = (list: ComboTarget[]) =>
-    list.map((t) => `${t.provider}/${t.model}`).sort().join("|");
-  return norm(a) === norm(b);
-}
-
 /**
- * Default combos are regenerated from defaults on every read; those saved by
- * an older build can point at providers that need a credential the admin never
- * configured (e.g. groq/gemini in the keyless-only catalog). Such a combo is
- * refreshed to the new default only when the admin never customized it.
+ * Combos are now entirely user-authored: only what the admin saved under
+ * `combos` is served. There are no built-in defaults any more.
+ *
+ * Old KV configs may still carry `_deletedDefaultCombos` /
+ * `_keylessCombosMigrated` from previous builds; they are tolerated (ignored)
+ * on read and dropped from the type — they never crash a load.
  */
-function shouldRefreshDefaultCombo(
-  id: string,
-  next: ComboConfig | undefined,
-  current: ComboConfig | undefined
-): boolean {
-  if (!next || !current) return false;
-  if (current.enabled !== next.enabled) return false;
-  if ((current.name || "") !== (next.name || "")) return false;
-  return sameComboTargets(current.targets || [], next.targets || []);
-}
-
 function mergeCombos(p: Partial<AdminConfig>): Record<string, ComboConfig> {
-  const deleted = new Set<string>(p._deletedDefaultCombos ?? []);
-  const dynamicDefaults = buildDefaultCombos(p);
-  const base: Record<string, ComboConfig> = {};
-  for (const [id, cfg] of Object.entries(dynamicDefaults)) {
-    if (!deleted.has(id)) base[id] = cfg;
-  }
-  const stored: Record<string, ComboConfig> = { ...(p.combos ?? {}) };
-  // Defaults generated from the config-less (keyless-only) catalog were saved
-  // as real combos; when the config is available, swap untouched ones back to
-  // the keyless-aware definition so they never lead with a dead step.
-  if (p._keylessCombosMigrated) {
-    for (const [id, def] of Object.entries(KEYLESS_COMBO_DEFINITIONS)) {
-      if (shouldRefreshDefaultCombo(id, base[id], stored[id])) {
-        stored[id] = { ...base[id] };
-      }
-    }
-  }
-  return { ...base, ...stored };
+  return { ...(p.combos ?? {}) };
 }
 
 /**
@@ -969,8 +691,6 @@ async function loadAdminConfig(env: EnvBindings): Promise<AdminConfig> {
         ...DEFAULT_ADMIN_CONFIG,
         ...p,
         _seq: p._seq ?? 0,
-        _deletedDefaultCombos: p._deletedDefaultCombos ?? [],
-        _keylessCombosMigrated: p._keylessCombosMigrated === true,
         searchConfig: { ...DEFAULT_ADMIN_CONFIG.searchConfig, ...(p.searchConfig ?? {}) },
         virtualKeys: { ...(p.virtualKeys ?? {}) },
         providerStates: { ...(p.providerStates ?? {}) },
@@ -998,30 +718,9 @@ async function loadAdminConfig(env: EnvBindings): Promise<AdminConfig> {
         }
       }
 
-      // One-time refresh of default combos that were generated from the
-      // keyless-only catalog and saved before the keyless-aware defaults
-      // existed. Only untouched combos are replaced (see mergeCombos).
-      if (!merged._keylessCombosMigrated) {
-        const keylessDefaults = Object.keys(KEYLESS_COMBO_DEFINITIONS);
-        const changed = keylessDefaults.some(
-          (id) =>
-            merged.combos?.[id] &&
-            !p._deletedDefaultCombos?.includes(id) &&
-            shouldRefreshDefaultCombo(id, buildDefaultCombos(merged)[id], merged.combos[id])
-        );
-        if (changed && kv) {
-          const stored = { ...(p.combos ?? {}) };
-          const defaults = buildDefaultCombos(merged);
-          for (const id of keylessDefaults) {
-            if (stored[id] && shouldRefreshDefaultCombo(id, defaults[id], stored[id])) {
-              stored[id] = { ...defaults[id] };
-            }
-          }
-          merged.combos = stored;
-        }
-        merged._keylessCombosMigrated = true;
-        needsPersist = true;
-      }
+      // Legacy `_deletedDefaultCombos` / `_keylessCombosMigrated` flags from
+      // older builds are ignored: default combos no longer exist. They are
+      // simply left in the raw KV blob until the next write replaces it.
 
       // Never `put` on the read path: `GET /api/admin/config` (the dashboard
       // boot) must not rewrite the config, or a concurrent admin edit can be
@@ -1042,8 +741,8 @@ async function loadAdminConfig(env: EnvBindings): Promise<AdminConfig> {
 }
 
 /**
- * Migration flags produced by a read (`_keylessCombosMigrated`, version bump)
- * are written with the *next* config mutation, outside of any read.
+ * Migration flags produced by a read (version bump) are written with the *next*
+ * config mutation, outside of any read.
  */
 const pendingMigrationByEnv = new WeakMap<object, AdminConfig>();
 
@@ -1058,7 +757,6 @@ export function takePendingMigration(env: EnvBindings, cfg: AdminConfig): AdminC
   pendingMigrationByEnv.delete(env as unknown as object);
   return {
     ...cfg,
-    _keylessCombosMigrated: cfg._keylessCombosMigrated ?? pending._keylessCombosMigrated,
     version: cfg.version ?? pending.version,
   };
 }
@@ -1119,9 +817,6 @@ export async function mutateAdminConfig(
 
 export async function deleteCombo(env: EnvBindings, comboId: string): Promise<void> {
   await mutateAdminConfig(env, (cfg) => {
-    if (DEFAULT_COMBOS[comboId] !== undefined && !cfg._deletedDefaultCombos.includes(comboId)) {
-      cfg._deletedDefaultCombos.push(comboId);
-    }
     delete cfg.combos[comboId];
   });
 }

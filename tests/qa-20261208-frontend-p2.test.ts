@@ -101,12 +101,12 @@ describe("P2-12 stale allowlist entries are flagged like the Endpoint page", () 
     provider({ id: "groq", name: "Groq", models: ["llama-3.3-70b-versatile"] }),
     provider({ id: "river", name: "River", models: ["river-1"] }),
   ];
-  const combos = [combo("omni-free")];
+  const combos = [combo("my-combo")];
 
   it("uses the same unknownModelValues rule", () => {
     expect(
       unknownCliModelValues(
-        ["groq/llama-3.3-70b-versatile", "groq/gone-forever", "omni-free", "retired-combo", "river/*"],
+        ["groq/llama-3.3-70b-versatile", "groq/gone-forever", "my-combo", "retired-combo", "river/*"],
         providers,
         combos,
       ),

@@ -32,7 +32,7 @@ describe("CLI model helpers (QA P1-11 / P2-7 / P2-8 / P2-9)", () => {
       expect(isWildcardModel("*")).toBe(true);
       expect(isWildcardModel("gemini/gemini-2.5-*")).toBe(true);
       expect(isWildcardModel("river/river-1")).toBe(false);
-      expect(isWildcardModel("omni-free")).toBe(false);
+      expect(isWildcardModel("my-combo")).toBe(false);
     });
   });
 
@@ -54,7 +54,7 @@ describe("CLI model helpers (QA P1-11 / P2-7 / P2-8 / P2-9)", () => {
     const options = restrictedModelOptions({ allowedModels: ["river/*", "openai/gpt-5"] });
 
     it("never auto-selects a wildcard as the fallback (P1-11)", () => {
-      expect(pickValidModel(options, "omni-free")).toBe("openai/gpt-5");
+      expect(pickValidModel(options, "my-combo")).toBe("openai/gpt-5");
     });
 
     it("keeps a concrete current selection", () => {
@@ -65,23 +65,24 @@ describe("CLI model helpers (QA P1-11 / P2-7 / P2-8 / P2-9)", () => {
       expect(pickValidModel(options, "river/*")).toBe("river/*");
     });
 
-    it("falls back when only wildcards are allowed (P2-7)", () => {
+    it("returns '' when only wildcards are allowed (P2-7 / P2-19)", () => {
       const onlyWildcards = restrictedModelOptions({ allowedModels: ["river/*"] });
       expect(hasConcreteModel(onlyWildcards)).toBe(false);
       const picked = pickValidModel(onlyWildcards, "whatever");
-      expect(picked).toBe("omni-free");
+      expect(picked).toBe("");
       expect(hasConcreteModel(onlyWildcards)).toBe(false);
     });
 
     it("re-validates a stale model once the catalogue arrives (P2-8)", () => {
-      // Before data loads the option list is empty: the stale value stick.
-      expect(pickValidModel([], "omni-free")).toBe("omni-free");
+      // Before data loads the option list is empty: no concrete model exists,
+      // so nothing is picked (never a built-in default name).
+      expect(pickValidModel([], "my-combo")).toBe("");
       // After the catalogue loads, a model that no longer exists is replaced.
       const catalogue = listCliModelOptions(
         [provider({ id: "gemini", name: "Gemini", models: ["gemini-2.5-flash"] })],
         []
       );
-      expect(pickValidModel(catalogue, "omni-free")).toBe("gemini/gemini-2.5-flash");
+      expect(pickValidModel(catalogue, "my-combo")).toBe("gemini/gemini-2.5-flash");
     });
   });
 

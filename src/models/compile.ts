@@ -516,7 +516,10 @@ function chatFragments(allList: string): string[] {
     return [];
   }
   if (!Array.isArray(entries)) return [];
-  return entries.filter((frag): frag is string => typeof frag === "string" && fragmentKind(frag) === KIND.CHAT);
+  // `kind` is a bitmask: chat|decision etc. must still appear in the chat list.
+  return entries.filter(
+    (frag): frag is string => typeof frag === "string" && (fragmentKind(frag) & KIND.CHAT) !== 0
+  );
 }
 
 /** The `kind` field of a stored fragment (0 when absent). */

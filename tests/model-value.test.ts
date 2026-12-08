@@ -26,7 +26,7 @@ const providers = [
   provider("gemini", ["gemini-3.8-flash", "gemini-2.5-flash"]),
   provider("pollinations", ["deepseek/deepseek-v4.1-flash", "openai"]),
 ];
-const combos = [{ id: "omni-free", name: "Omni Free", enabled: true } as unknown as ComboConfig];
+const combos = [{ id: "my-combo", name: "My Combo", enabled: true } as unknown as ComboConfig];
 
 describe("splitModelValue", () => {
   it("keeps a slash-containing model name after the provider prefix", () => {
@@ -55,8 +55,15 @@ describe("splitModelValue", () => {
   });
 
   it("recognizes combos", () => {
-    expect(splitModelValue("omni-free", providers, combos).isCombo).toBe(true);
-    expect(splitModelValue("omni-free", providers, combos).isWildcard).toBe(true);
+    expect(splitModelValue("my-combo", providers, combos).isCombo).toBe(true);
+    expect(splitModelValue("my-combo", providers, combos).isWildcard).toBe(true);
+    // A wildcard behind a combo id without a matching provider keeps the combo.
+    expect(splitModelValue("my-combo/*", providers, combos)).toMatchObject({
+      providerId: "my-combo",
+      model: "*",
+      isWildcard: true,
+      isCombo: true,
+    });
   });
 
   it("treats unknown prefixes as part of the model (bare id)", () => {

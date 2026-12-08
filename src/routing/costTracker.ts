@@ -1,6 +1,7 @@
-import type { EnvBindings } from "@/types/provider";
+import type { EnvBindings, ProviderConfig } from "@/types/provider";
 import type { AuthPrincipal } from "@/admin/auth";
 import { getProviderConfig } from "@/config/providers";
+import { normalizeProviderId } from "@/config/providerAliases";
 import { meterSseUsage, type StreamUsageSummary } from "@/routing/streamUsage";
 import { withRateLimit } from "@/routing/rateLimiter";
 
@@ -98,15 +99,59 @@ function getCurrentPeriods(): { day: string; month: string } {
   return { day: periodFor("day"), month: periodFor("month") };
 }
 
+/** Exact id, then common spellings: `agy` (alias), `River`, `river-ai`. */
+function findProviderConfig(providerId: string) {
+  const raw = (providerId || "").trim();
+  if (!raw) return undefined;
+  const dashed = raw
+    .toLowerCase()
+    .replace(/[\s/.]+/g, "-")
+    .replace(/-+/g, "-")
+    .replace(/^-+|-+$/g, "");
+  for (const id of new Set([raw, normalizeProviderId(raw), dashed, normalizeProviderId(dashed)])) {
+    const cfg = getProviderConfig(id);
+    if (cfg) return cfg;
+  }
+  return undefined;
+}
+
+/** USD per 1M tokens, input and output (what `estimateCost` needs). */
+export type ProviderPricing = Pick<ProviderConfig, "costPerMillionInput" | "costPerMillionOutput">;
+
+function finitePrice(value: unknown): number {
+  return typeof value === "number" && Number.isFinite(value) && value > 0 ? value : 0;
+}
+
+/**
+ * `estimateCost` provider lookup (P1-A7):
+ *  1. an explicit price argument — an object (`{ costPerMillionInput,
+ *     costPerMillionOutput }`, e.g. a custom provider read from the stored
+ *     admin config: it is only in the registry once something registered it)
+ *     or the legacy positional `(input, output)` numbers;
+ *  2. the registry (`PROVIDER_REGISTRY` prices + custom providers registered
+ *     through `registerCustomProvider`), also under the normalized id so
+ *     `agy` / `River` charge like `antigravity` / `river`;
+ *  3. an unknown provider costs 0.
+ * The old three-argument signature keeps working unchanged.
+ */
 export function estimateCost(
   providerId: string,
   promptTokens: number,
-  completionTokens: number
+  completionTokens: number,
+  pricing?: Partial<ProviderPricing> | number | null,
+  maybeOutput?: number
 ): number {
-  const cfg = getProviderConfig(providerId);
-  if (!cfg) return 0;
-  const inputCost = (promptTokens / 1_000_000) * cfg.costPerMillionInput;
-  const outputCost = (completionTokens / 1_000_000) * cfg.costPerMillionOutput;
+  const explicit =
+    typeof pricing === "number"
+      ? { costPerMillionInput: pricing, costPerMillionOutput: maybeOutput ?? 0 }
+      : pricing;
+  const cfg = findProviderConfig(providerId);
+  const input = explicit?.costPerMillionInput ?? cfg?.costPerMillionInput ?? 0;
+  const output = explicit?.costPerMillionOutput ?? cfg?.costPerMillionOutput ?? 0;
+  const prompt = Number.isFinite(promptTokens) && promptTokens > 0 ? promptTokens : 0;
+  const completion = Number.isFinite(completionTokens) && completionTokens > 0 ? completionTokens : 0;
+  const inputCost = (prompt / 1_000_000) * finitePrice(input);
+  const outputCost = (completion / 1_000_000) * finitePrice(output);
   return inputCost + outputCost;
 }
 
@@ -119,7 +164,7 @@ export function estimateMaxRequestCost(
   promptTokens: number,
   outputTokens: number,
 ): number {
-  const cfg = getProviderConfig(providerId);
+  const cfg = findProviderConfig(providerId);
   if (!cfg) return 0;
   return estimateCost(providerId, promptTokens, outputTokens);
 }
@@ -253,10 +298,15 @@ async function writePending(
   }
 }
 
-async function addUsage(env: EnvBindings, principal: AuthPrincipal, delta: PendingUsage): Promise<void> {
+async function addUsage(
+  env: EnvBindings,
+  principal: AuthPrincipal,
+  delta: PendingUsage,
+  bucketKey?: string,
+): Promise<void> {
   const kv = env.OMNI_CACHE;
   if (!kv) return;
-  const scope = principal.kind === "virtual" ? principal.id : "master";
+  const scope = bucketKey ?? (principal.kind === "virtual" ? principal.id : "master");
   // Per-key counters shown by `GET /api/admin/virtual-keys`: batched into one
   // KV write per window (see `flushVirtualKeyCounters`).
   if (principal.kind === "virtual") addVirtualKeyUse(principal.id);
@@ -395,15 +445,24 @@ export async function recordUsage(
   principal: AuthPrincipal,
   providerId: string,
   promptTokens: number,
-  completionTokens: number
+  completionTokens: number,
+  /** Prices of a custom provider stored in the admin config (P1-A7). */
+  pricing?: Partial<ProviderPricing> | null,
+  /** Usage bucket when it differs from the principal (e.g. the custom provider id). */
+  bucketKey?: string
 ): Promise<void> {
-  const cost = estimateCost(providerId, promptTokens, completionTokens);
-  await addUsage(env, principal, {
-    promptTokens,
-    completionTokens,
-    estimatedCostUsd: cost,
-    requestCount: 1,
-  });
+  const cost = estimateCost(providerId, promptTokens, completionTokens, pricing);
+  await addUsage(
+    env,
+    principal,
+    {
+      promptTokens,
+      completionTokens,
+      estimatedCostUsd: cost,
+      requestCount: 1,
+    },
+    bucketKey,
+  );
 }
 
 /**
@@ -419,19 +478,28 @@ export async function recordStreamUsage(
   env: EnvBindings,
   principal: AuthPrincipal | null | undefined,
   providerId: string,
-  usage: StreamUsageSummary | { observed?: boolean; promptTokens?: number; completionTokens?: number } | null | undefined
+  usage: StreamUsageSummary | { observed?: boolean; promptTokens?: number; completionTokens?: number } | null | undefined,
+  /** Prices of a custom provider stored in the admin config (P1-A7). */
+  pricing?: Partial<ProviderPricing> | null,
+  /** Usage bucket when it differs from the principal (e.g. the custom provider id). */
+  bucketKey?: string
 ): Promise<void> {
   if (!principal) return;
   const observed = usage?.observed === true;
   const prompt = observed ? Math.max(0, Math.floor(Number(usage?.promptTokens) || 0)) : 0;
   const completion = observed ? Math.max(0, Math.floor(Number(usage?.completionTokens) || 0)) : 0;
-  const cost = observed ? estimateCost(providerId, prompt, completion) : 0;
-  await addUsage(env, principal, {
-    promptTokens: prompt,
-    completionTokens: completion,
-    estimatedCostUsd: cost,
-    requestCount: 1,
-  });
+  const cost = observed ? estimateCost(providerId, prompt, completion, pricing) : 0;
+  await addUsage(
+    env,
+    principal,
+    {
+      promptTokens: prompt,
+      completionTokens: completion,
+      estimatedCostUsd: cost,
+      requestCount: 1,
+    },
+    bucketKey,
+  );
 }
 
 /**
@@ -445,12 +513,16 @@ export function meterStreamResponse(
   providerId: string,
   response: Response,
   ctx?: ExecutionContext,
+  /** Prices of a custom provider stored in the admin config (P1-A7). */
+  pricing?: Partial<ProviderPricing> | null,
+  /** Usage bucket when it differs from the principal (e.g. the custom provider id). */
+  bucketKey?: string,
 ): Response {
   if (!principal) return response;
   // The write starts at the end of the stream; `waitUntil` keeps the isolate
   // alive until it lands (`recordStreamUsage` now returns the real promise).
   const record = (summary: unknown) => {
-    const done = recordStreamUsage(env, principal, providerId, summary as never);
+    const done = recordStreamUsage(env, principal, providerId, summary as never, pricing, bucketKey);
     if (ctx) ctx.waitUntil(done);
     else void done;
   };
@@ -529,7 +601,11 @@ export interface BudgetResult {
 export async function checkBudget(
   env: EnvBindings,
   principal: AuthPrincipal,
-  budget?: BudgetConfig
+  budget?: BudgetConfig,
+  /** Usage bucket to read when it differs from the principal (e.g. a priced custom provider). */
+  bucketKey?: string,
+  /** Additional buckets whose spend counts against this principal (custom providers). */
+  extraBucketKeys: string[] = []
 ): Promise<Response | null> {
   if (typeof budget?.dailyLimitUsd === "number" && budget.dailyLimitUsd === 0) {
     return zeroBudgetResponse("Daily");
@@ -537,7 +613,7 @@ export async function checkBudget(
   if (typeof budget?.monthlyLimitUsd === "number" && budget.monthlyLimitUsd === 0) {
     return zeroBudgetResponse("Monthly");
   }
-  const result = await reserveBudget(env, principal, budget);
+  const result = await reserveBudget(env, principal, budget, 0, bucketKey, extraBucketKeys);
   result.cleanup();
   return result.response;
 }
@@ -554,7 +630,9 @@ export async function reserveBudget(
   env: EnvBindings,
   principal: AuthPrincipal,
   budget?: BudgetConfig,
-  reserveUsd = 0
+  reserveUsd = 0,
+  bucketKey?: string,
+  extraBucketKeys: string[] = []
 ): Promise<BudgetResult> {
   const noop = (): BudgetResult => ({ response: null, hasReservation: false, cleanup: () => {} });
   if (!budget) return noop();
@@ -565,15 +643,30 @@ export async function reserveBudget(
   if (!kv) return noop();
 
   const periods = getCurrentPeriods();
-  const scope = principal.kind === "virtual" ? principal.id : "master";
+  const scope = bucketKey ?? (principal.kind === "virtual" ? principal.id : "master");
   const reservation = Number.isFinite(reserveUsd) && reserveUsd > 0 ? reserveUsd : 0;
 
   const exceeds = async (periodType: "day" | "month", limit: number): Promise<boolean> => {
     const stored = (await readUsageTotal(kv, scope, periodType, periods[periodType])).estimatedCostUsd;
     const pending = pendingFor(scope, periodType, periods[periodType]);
+    // `recordUsage` with an explicit bucket key adds its delta there (a custom
+    // provider's usage bucket, P1-A7): the comparing principal must see it too.
+    // Custom providers keep their own usage bucket (their `estimatedCostUsd`
+    // lives under the provider id): every one of them belonging to this
+    // principal counts against its budget.
+    const extraBuckets = [bucketKey, ...extraBucketKeys].filter(
+      (key): key is string => Boolean(key) && key !== scope,
+    );
+    const extraCost = (
+      await Promise.all(extraBuckets.map((bucket) => readUsageTotal(kv, bucket, periodType, periods[periodType])))
+    ).reduce((sum, record) => sum + record.estimatedCostUsd, 0);
+    const extraPending = extraBuckets.reduce(
+      (sum, bucket) => sum + pendingFor(bucket, periodType, periods[periodType]).estimatedCostUsd,
+      0,
+    );
     // KV lags the in-memory delta by up to the throttle window: count both,
     // plus the estimate of the request being admitted right now.
-    return stored + pending.estimatedCostUsd + reservation >= limit;
+    return stored + pending.estimatedCostUsd + extraCost + extraPending + reservation >= limit;
   };
 
   const overflow = (message: string): Response =>
