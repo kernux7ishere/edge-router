@@ -11,12 +11,21 @@ import Toggle from "@web/components/ui/Toggle";
 import Modal, { ConfirmModal } from "@web/components/ui/Modal";
 
 type ProbeResult = { okProbe: boolean; ip?: string; latencyMs?: number; error?: string };
-type PoolDraft = { id?: string; name: string; enabled: boolean; entries: ProxyPoolEntry[]; relayUrl: string };
+type DraftEntry = ProxyPoolEntry & {
+  /**
+   * A saved entry whose URL is shown masked and read-only (P2-22). It is
+   * sent back as the stored value *only* while untouched; `changeUrl` clears
+   * the field so the admin types the full new URL.
+   */
+  locked?: boolean;
+  changeUrl?: boolean;
+};
+type PoolDraft = { id?: string; name: string; enabled: boolean; entries: DraftEntry[]; relayUrl: string };
 
 const blankDraft = (): PoolDraft => ({ name: "", enabled: true, entries: [], relayUrl: "" });
 // An empty draft row is a slot for the admin to type into, never an entry: only
 // `savePool` (which drops empty URLs) turns rows into saved proxies.
-const newEntry = (): ProxyPoolEntry => ({
+const newEntry = (): DraftEntry => ({
   id: crypto.randomUUID().replace(/-/g, "").slice(0, 10),
   url: "",
   label: "",
@@ -101,14 +110,16 @@ export default function ProxyPoolsPage() {
       id: pool.id,
       name: pool.name,
       enabled: pool.enabled,
-      entries: pool.entries.map((entry) => ({ ...entry })),
+      // A saved entry shows its masked URL read-only until the admin asks to
+      // change it: the modal must never present credentials it does not have.
+      entries: pool.entries.map((entry) => ({ ...entry, locked: true, changeUrl: false })),
       relayUrl: pool.relayUrl || "",
     });
     setBatchText("");
     setModalOpen(true);
   };
 
-  const updateEntry = (id: string, patch: Partial<ProxyPoolEntry>) => {
+  const updateEntry = (id: string, patch: Partial<DraftEntry>) => {
     setDraft((current) => ({
       ...current,
       entries: current.entries.map((entry) => entry.id === id ? { ...entry, ...patch } : entry),
@@ -142,9 +153,15 @@ export default function ProxyPoolsPage() {
   };
 
   const savePool = async () => {
+    // `urlChanged` comes from the explicit "Change" action, never from the
+    // content of the field: an untouched masked URL is sent once so the
+    // server keeps the stored value, and a cleared field can never wipe it.
     const entries = draft.entries
-      .filter((entry) => entry.url.trim())
-      .map((entry) => ({ ...entry, url: entry.url.trim() }));
+      .filter((entry) => entry.locked || entry.url.trim())
+      .map((entry) => {
+        if (entry.locked) return { id: entry.id, url: entry.url, label: entry.label, enabled: entry.enabled };
+        return { id: entry.id, url: entry.url.trim(), label: entry.label, enabled: entry.enabled };
+      });
     if (!draft.name.trim()) {
       notify("error", t("proxyPools.nameRequired"));
       return;
@@ -385,7 +402,27 @@ export default function ProxyPoolsPage() {
             <p className="text-xs text-text-muted">Examples: http://user:password@host:8080 · socks5://user:password@host:1080 · socks5h://user:password@host:1080</p>
             {draft.entries.map((entry) => (
               <div key={entry.id} className="grid gap-2 rounded-xl border border-border-subtle bg-surface-2/40 p-3 md:grid-cols-[1fr_1fr_auto_auto] md:items-end">
-                <Input label="Proxy URL" placeholder="socks5h://user:password@host:1080" value={entry.url} onChange={(event: InputChangeEvent) => updateEntry(entry.id, { url: eventValue(event) })} />
+                {entry.locked ? (
+                  <div className="flex flex-col gap-1">
+                    <span className="text-xs font-medium text-text-muted">Proxy URL</span>
+                    <div className="flex items-center gap-2">
+                      <code className="min-w-0 flex-1 truncate rounded-[10px] bg-surface-2 px-3 py-2.5 text-sm text-text-muted" data-proxy-url-locked>
+                        {entry.url}
+                      </code>
+                      <Button
+                        size="sm"
+                        variant="secondary"
+                        icon="edit"
+                        onClick={() => updateEntry(entry.id, { locked: false, changeUrl: true, url: "" })}
+                      >
+                        Change
+                      </Button>
+                    </div>
+                    <span className="text-xs text-text-muted">Credentials are stored — press Change to enter a new URL.</span>
+                  </div>
+                ) : (
+                  <Input label="Proxy URL" placeholder="socks5h://user:password@host:1080" value={entry.url} onChange={(event: InputChangeEvent) => updateEntry(entry.id, { url: eventValue(event) })} />
+                )}
                 <Input label="Label (optional)" placeholder="Label" value={entry.label || ""} onChange={(event: InputChangeEvent) => updateEntry(entry.id, { label: eventValue(event) })} />
                 <Toggle checked={entry.enabled} onChange={(enabled) => updateEntry(entry.id, { enabled })} label="Enabled" size="sm" />
                 <Button size="sm" variant="ghost" icon="delete" onClick={() => removePoolEntry(entry.id)} aria-label="Remove proxy" />
