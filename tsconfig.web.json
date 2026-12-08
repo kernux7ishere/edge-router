@@ -17,5 +17,9 @@
       "@/*": ["./src/*"]
     }
   },
-  "include": ["web/src/**/*", "tests/browser-provider-detail.test.ts"]
+  "include": [
+    "web/src/**/*",
+    "tests/browser-provider-detail.test.ts",
+    "tests/api-timeout.test.ts"
+  ]
 }

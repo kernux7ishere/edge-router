@@ -19,5 +19,5 @@
     }
   },
   "include": ["src/**/*", "tests/**/*", "workers/**/*"],
-  "exclude": ["tests/browser-provider-detail.test.ts"]
+  "exclude": ["tests/browser-provider-detail.test.ts", "tests/api-timeout.test.ts"]
 }

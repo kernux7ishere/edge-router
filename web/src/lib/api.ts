@@ -28,13 +28,56 @@ export class ApiError extends Error {
   }
 }
 
+/** How long a single dashboard request may take before it is aborted. */
+export const API_TIMEOUT_MS = 8_000;
+
+/**
+ * The NDJSON "Test Models" stream legitimately runs for minutes (40 models ×
+ * retries). It still needs a ceiling, so a dead stream cannot hang the tab.
+ */
+export const API_STREAM_TIMEOUT_MS = 15 * 60_000;
+
+/** `fetch` failure code used when the timeout fired (status 0, never a HTTP code). */
+export const API_TIMEOUT_STATUS = 0;
+
+/**
+ * `fetch` with a hard timeout. Every dashboard call goes through here: on a
+ * slow mobile link a response (the `/config` payload is large) could otherwise
+ * hang forever, leaving the UI on a spinner with no way out.
+ *
+ * A timeout surfaces as an `ApiError` (status `API_TIMEOUT_STATUS`) with a
+ * readable message, exactly like an HTTP failure, so existing `catch` blocks
+ * keep working. `signal: null` disables the timeout explicitly.
+ */
+export async function fetchWithTimeout(
+  path: string,
+  init: RequestInit = {},
+  timeoutMs: number = API_TIMEOUT_MS,
+): Promise<Response> {
+  const disable = init.signal === null;
+  const signal = disable ? undefined : (init.signal ?? AbortSignal.timeout(timeoutMs));
+  try {
+    return await fetch(path, { ...init, signal });
+  } catch (err) {
+    if (isAbortError(err)) {
+      throw new ApiError(`Request timed out after ${Math.round(timeoutMs / 1000)}s (${path})`, API_TIMEOUT_STATUS);
+    }
+    throw err;
+  }
+}
+
+function isAbortError(err: unknown): boolean {
+  const name = (err as { name?: string } | null)?.name;
+  return name === "AbortError" || name === "TimeoutError";
+}
+
 export async function apiFetch<T = any>(
   path: string,
   options: RequestInit & { tokenOverride?: string } = {}
 ): Promise<T> {
   const { tokenOverride, headers, ...rest } = options;
   const token = tokenOverride ?? getStoredToken();
-  const res = await fetch(path, {
+  const res = await fetchWithTimeout(path, {
     ...rest,
     headers: {
       ...(rest.body ? { "Content-Type": "application/json" } : {}),
@@ -66,7 +109,8 @@ export async function apiFetchNdjson<T = any>(
 ): Promise<void> {
   const { tokenOverride, headers, ...rest } = options;
   const token = tokenOverride ?? getStoredToken();
-  const res = await fetch(path, {
+  // A stream is not a short request: use the long ceiling, not the 8 s one.
+  const res = await fetchWithTimeout(path, {
     ...rest,
     headers: {
       Accept: "application/x-ndjson",
@@ -74,7 +118,7 @@ export async function apiFetchNdjson<T = any>(
       ...(token ? { Authorization: `Bearer ${token}` } : {}),
       ...(headers || {}),
     },
-  });
+  }, API_STREAM_TIMEOUT_MS);
   if (!res.ok) {
     if (res.status === 401 && !tokenOverride && onUnauthorizedHandler) {
       onUnauthorizedHandler();

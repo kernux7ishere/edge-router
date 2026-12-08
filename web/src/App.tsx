@@ -9,6 +9,7 @@ import {
 import { ThemeProvider } from "@web/lib/theme";
 import { I18nProvider } from "@web/i18n";
 import { ToastProvider } from "@web/lib/toast";
+import { ApiError } from "@web/lib/api";
 import { ErrorBoundary } from "@web/components/ErrorBoundary";
 import DashboardLayout from "@web/components/layout/DashboardLayout";
 import AuthGate from "@web/components/layout/AuthGate";
@@ -33,7 +34,16 @@ function AppShell() {
   const [selectedProviderId, setSelectedProviderId] = useState<string | null>(
     initialRoute.providerId
   );
-  const [authState, setAuthState] = useState<"checking" | "authenticated" | "locked">("checking");
+  const [authState, setAuthState] = useState<
+    "checking" | "checking-error" | "authenticated" | "locked"
+  >("checking");
+  /**
+   * Set when the boot check failed for a reason other than "wrong token"
+   * (timeout, network, server error). The app must never wait on `checking`
+   * forever: a stalled `/config` on a slow link used to leave the dashboard on
+   * a spinner with no message and no way to retry.
+   */
+  const [bootError, setBootError] = useState("");
   const [hasKV, setHasKV] = useState(false);
   const [hasAI, setHasAI] = useState(false);
 
@@ -75,9 +85,24 @@ function AppShell() {
       setStoredToken(token);
       setHasKV(Boolean(cfg.hasKV));
       setHasAI(Boolean(cfg.hasAI));
+      setBootError("");
       setAuthState("authenticated");
       return true;
-    } catch {
+    } catch (err) {
+      const status = err instanceof ApiError ? err.status : 0;
+      // 401 = the token is wrong (retry by typing it). Anything else (timeout
+      // status 0, 5xx, network) is a transient problem worth retrying the same
+      // token; keep the token and show the error on the login screen.
+      const transient = status !== 401;
+      if (!transient) {
+        // A rejected master token is useless to keep: clear it and ask again.
+        setStoredToken("");
+        setBootError("");
+        setAuthState("locked");
+      } else {
+        setBootError(err instanceof Error ? err.message : String(err));
+        setAuthState("checking-error");
+      }
       return false;
     }
   }, []);
@@ -88,12 +113,22 @@ function AppShell() {
       setAuthState("locked");
       return;
     }
-    verifyToken(existing).then((ok) => {
-      if (!ok) {
-        setStoredToken("");
-        setAuthState("locked");
-      }
-    });
+    setAuthState("checking");
+    setBootError("");
+    // On 401 `verifyToken` already moved to "locked" and cleared the token; on
+    // a timeout/5xx it keeps the token so "Retry" can re-use it.
+    void verifyToken(existing);
+  }, [verifyToken]);
+
+  const retryBoot = useCallback(() => {
+    const token = getStoredToken();
+    if (!token) {
+      setAuthState("locked");
+      return;
+    }
+    setAuthState("checking");
+    setBootError("");
+    void verifyToken(token);
   }, [verifyToken]);
 
   const navigate = (page: PageId) => {
@@ -127,14 +162,51 @@ function AppShell() {
 
   if (authState === "checking") {
     return (
-      <div className="min-h-screen w-full bg-bg flex items-center justify-center text-text-muted">
+      <div className="min-h-screen w-full bg-bg flex flex-col items-center justify-center gap-3 text-text-muted">
         <span className="material-symbols-outlined text-[32px] animate-spin">progress_activity</span>
+        <p className="text-sm">Loading…</p>
+      </div>
+    );
+  }
+
+  if (authState === "checking-error") {
+    // The boot request timed out / failed: never leave a spinner forever.
+    return (
+      <div className="min-h-screen w-full bg-bg flex items-center justify-center p-4">
+        <div className="w-full max-w-md rounded-xl border border-border-subtle bg-surface p-5 space-y-3 text-center">
+          <div className="flex items-center justify-center gap-2 text-amber-500">
+            <span className="material-symbols-outlined">cloud_off</span>
+            <h1 className="text-base font-semibold">Could not reach the dashboard</h1>
+          </div>
+          <p className="text-sm text-text-muted">
+            The server took too long to answer (8s timeout). Your token is kept.
+          </p>
+          <pre className="max-h-32 overflow-auto rounded-lg bg-bg p-2 text-[11px] font-mono text-text-main whitespace-pre-wrap break-words text-left">
+            {bootError}
+          </pre>
+          <div className="flex justify-center gap-2">
+            <button
+              type="button"
+              onClick={retryBoot}
+              className="rounded-lg bg-primary px-3 py-1.5 text-sm font-medium text-white cursor-pointer"
+            >
+              Retry
+            </button>
+            <button
+              type="button"
+              onClick={handleLock}
+              className="rounded-lg border border-border-subtle px-3 py-1.5 text-sm cursor-pointer"
+            >
+              Sign in again
+            </button>
+          </div>
+        </div>
       </div>
     );
   }
 
   if (authState === "locked") {
-    return <AuthGate onAuthenticated={verifyToken} />;
+    return <AuthGate onAuthenticated={verifyToken} initialError={bootError} />;
   }
 
   return (
