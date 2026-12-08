@@ -103,10 +103,7 @@ async function handleClefOmni(c: DecisionCtx, body: Record<string, unknown>): Pr
     if (promptTokens > 0) {
       recordRequestUsage(c.env, c.get("principal"), "cloudflare-ai", promptTokens, 0, safeCtx(c));
     }
-    return Response.json(
-      { object: "decision", model: request.model, decision: result, latency_ms: Date.now() - startedAt },
-      { status: 200, headers: { "X-EdgeRouter-Model": request.model } },
-    );
+    return decisionEnvelope(request.model, result, startedAt);
   } catch (err: unknown) {
     const detail = err instanceof Error ? err.message : String(err);
     const badInput = /Bad input|required properties|invalid/i.test(detail);
@@ -118,6 +115,29 @@ async function handleClefOmni(c: DecisionCtx, body: Record<string, unknown>): Pr
       badInput ? "decision_input_invalid" : "decision_failed",
     );
   }
+}
+
+/**
+ * The canonical decision envelope:
+ * `{object: "decision", model, decision, latency_ms}`.
+ *
+ * `decision` is the upstream answer verbatim (for clef-omni that is
+ * `{answers, usage}`, see the unified-decisions brief). Clients and monitoring
+ * scripts also read `answers` at the top level, so it is mirrored there when
+ * the answer has one — the canonical fields are unchanged.
+ */
+function decisionEnvelope(model: string, decision: unknown, startedAt: number): Response {
+  const envelope: Record<string, unknown> = {
+    object: "decision",
+    model,
+    decision,
+    latency_ms: Date.now() - startedAt,
+  };
+  if (decision && typeof decision === "object" && !Array.isArray(decision)) {
+    const answers = (decision as { answers?: unknown }).answers;
+    if (answers !== undefined) envelope.answers = answers;
+  }
+  return Response.json(envelope, { status: 200, headers: { "X-EdgeRouter-Model": model } });
 }
 
 function safeCtx(c: DecisionCtx): ExecutionContext | undefined {
@@ -222,8 +242,5 @@ async function handleCompiledDecision(
   } catch {
     decision = await native.text().catch(() => null);
   }
-  return Response.json(
-    { object: "decision", model: clientModel, decision, latency_ms: Date.now() - startedAt },
-    { status: 200, headers: { "X-EdgeRouter-Model": clientModel } },
-  );
+  return decisionEnvelope(clientModel, decision, startedAt);
 }

@@ -99,7 +99,10 @@ describe("live probe reproduction — decisions envelope", () => {
     const body = (await res.json()) as any;
     expect(body.object).toBe("decision");
     expect(body).toHaveProperty("decision");
-    expect(body.answers).toBeUndefined();
+    expect(body.decision.answers).toEqual({ q: { noul: 0.9 } });
+    // Monitoring scripts also read the answers at the top level.
+    expect(body.answers).toEqual(body.decision.answers);
+    expect(typeof body.latency_ms).toBe("number");
   });
 });
 
@@ -190,7 +193,7 @@ describe("live probe reproduction — routed pass-through", () => {
     const body = (await res.json()) as any;
     expect(body.object).toBe("decision");
     expect(body).toHaveProperty("decision");
-    expect(body.answers).toBeUndefined();
+    expect(body.answers).toEqual({ q: { noul: 0.9 } });
     expect(seen).toEqual(["ai"]);
   });
 });
