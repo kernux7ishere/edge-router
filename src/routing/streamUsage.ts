@@ -128,17 +128,36 @@ export function meterSseUsage(source: Response, options: MeterSseUsageOptions): 
   if (!source.body) return source;
   const reader = source.body.getReader();
   const decoder = new TextDecoder();
-  const encoder = new TextEncoder();
   let summary: StreamUsageSummary = { observed: false, promptTokens: 0, completionTokens: 0 };
+  // A usage event can arrive in the same chunk as the terminating
+  // `data: [DONE]` (or in the chunk before `done`), and read-long polling
+  // hands the client a big chunk before it is pulled again — so the summary is
+  // reported *as soon as* usage is seen, not only when the stream ends (a
+  // stalled/disconnected stream must still be billed for what it delivered).
+  let reported = false;
+  const report = () => {
+    if (reported || !summary.observed) return;
+    reported = true;
+    try {
+      options.onEnd(summary);
+    } catch {
+      // Metering must never break the response.
+    }
+  };
   let finished = false;
 
   const finish = () => {
     if (finished) return;
     finished = true;
-    try {
-      options.onEnd(summary);
-    } catch {
-      // Metering must never break the response.
+    report();
+    if (!reported) {
+      // No usage on the stream: still one served request.
+      reported = true;
+      try {
+        options.onEnd(summary);
+      } catch {
+        // Metering must never break the response.
+      }
     }
   };
 
@@ -153,6 +172,7 @@ export function meterSseUsage(source: Response, options: MeterSseUsageOptions): 
           return;
         }
         summary = accumulateStreamText(summary, decoder.decode(value, { stream: true }));
+        report();
         controller.enqueue(value);
       } catch (err) {
         finish();
