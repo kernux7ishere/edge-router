@@ -712,7 +712,7 @@ export async function reloadAdminConfigKeys(env: EnvBindings): Promise<AdminConf
     const raw = await kv.get(KV_ADMIN_KEY);
     if (!raw) return null;
     const seq = (JSON.parse(raw) as Partial<AdminConfig>)._seq ?? 0;
-    const current = cache?.data._seq ?? 0;
+    const current = Math.max(cache?.data._seq ?? 0, ownWriteSeq.get(kv as unknown as object) ?? 0);
     if (seq <= current) return null;
     // Adopt the stored copy in place so shared references stay valid.
     return loadAdminConfig(env, { force: true });
@@ -729,12 +729,7 @@ async function loadAdminConfig(
   options: { force?: boolean } = {},
 ): Promise<AdminConfig> {
   const now = Date.now();
-  if (!options.force && cache && now - cache.ts < CACHE_TTL_MS) {
-    // A write this isolate already saw (via the mutation check) must not be
-    // shadowed by an older cached copy.
-    const known = env.OMNI_KEYS ? seenSeq.get(env.OMNI_KEYS as unknown as object) : undefined;
-    if (known === undefined || (cache.data._seq ?? 0) >= known) return cache.data;
-  }
+  if (!options.force && cache && now - cache.ts < CACHE_TTL_MS) return cache.data;
 
   const kv = env.OMNI_KEYS;
   if (!kv) {
@@ -788,6 +783,9 @@ async function loadAdminConfig(
       // migration flags are persisted by the next real write instead.
       if (needsPersist) syncPendingMigration(env, merged);
 
+      // Never adopt an older copy than the cache already holds (KV across POPs
+      // can answer with the previous version for a moment).
+      if (cache && (cache.data._seq ?? 0) > (merged._seq ?? 0)) return cache.data;
       cache = { data: merged, ts: now };
       return merged;
     }
@@ -853,12 +851,11 @@ export async function saveAdminConfig(env: EnvBindings, cfg: AdminConfig): Promi
 }
 
 /**
- * Last `_seq` this isolate observed for the admin config. When a cached read
- * returns an older value than this, the cache is treated as stale (KV is
- * eventually consistent across POPs, so a plain TTL cache misses concurrent
- * writes for up to 5 s).
+ * Last config version written by this isolate. Kept apart from the read cache
+ * (which expires after `CACHE_TTL_MS`): a stale re-read must never adopt a
+ * base older than our own last write.
  */
-const seenSeq = new WeakMap<object, number>();
+const ownWriteSeq = new WeakMap<object, number>();
 
 /** Per-environment mutex: serialises writers that share this isolate. */
 const adminConfigLocks = new WeakMap<object, Promise<void>>();
@@ -875,58 +872,77 @@ async function adminConfigLock(env: EnvBindings): Promise<() => void> {
   };
 }
 
+/** Small delay used before re-reading the stored config (KV propagation). */
+const settle = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
+
+/** The stored config and its version — the base a mutation is applied to. */
+async function readBase(env: EnvBindings): Promise<{ cfg: AdminConfig; seq: number }> {
+  const base = await loadAdminConfig(env, { force: true });
+  return { cfg: base, seq: base._seq ?? 0 };
+}
+
 export async function mutateAdminConfig(
   env: EnvBindings,
   mutator: (cfg: AdminConfig) => void,
-  maxRetries = 3
+  maxRetries = 4,
 ): Promise<AdminConfig> {
-  // Read → verify → write: the `_seq` check runs *before* the write and the
-  // first version seen in this isolate is remembered, so a concurrent writer
-  // that landed since (the isolate cache may still hold the old copy) is
-  // detected and the mutation is replayed on top of it. KV has no CAS, so a
-  // small in-isolate mutex serialises writers that share an isolate.
+  // KV has no compare-and-set, so a mutation is:
+  //   1. read the stored config and its version `_seq`;
+  //   2. apply the mutation on that copy (inside the in-isolate mutex);
+  //   3. write it, then read it back;
+  //   4. if the stored version is not ours, our write lost a race (KV is
+  //      eventually consistent, so the read-back may also return an older
+  //      copy) — wait for propagation and replay on top of the winner.
+  // The commit still returns the copy it wrote, so the caller (and every
+  // endpoint that reads next) sees its own write.
   const release = await adminConfigLock(env);
   try {
+    const kv = env.OMNI_KEYS;
+    const own = kv ? ownWriteSeq.get(kv as unknown as object) ?? 0 : 0;
     for (let attempt = 0; attempt <= maxRetries; attempt++) {
       invalidateCache();
-      const cfg = await getAdminConfig(env);
-      const seqBefore = cfg._seq;
-      cfg._seq = seqBefore + 1;
+      const { cfg, seq } = await readBase(env);
+      if (seq < own) {
+        // A stale read found an older copy than our last write: never mutate
+        // on top of it, wait for the write to propagate and try again.
+        await settle(25 * (attempt + 1));
+        continue;
+      }
+      const version = seq + 1;
+      cfg._seq = version;
       mutator(cfg);
+      await saveAdminConfig(env, cfg);
+      if (!kv) return cloneConfigShallow(cfg);
+      ownWriteSeq.set(kv as unknown as object, version);
 
-      if (env.OMNI_KEYS) {
-        const check = await env.OMNI_KEYS.get(KV_ADMIN_KEY);
-        // The authoritative sequence is the stored one: a later cached copy
-        // (another isolate's write) is rebuilt from disk by `continue`.
-        if (check) {
+      // Read-back: confirm the stored copy is the one we just wrote.
+      let confirmed = false;
+      if (attempt < maxRetries) {
+        for (let probe = 0; probe < 3 && !confirmed; probe++) {
+          if (probe > 0) await settle(50 * probe);
+          const stored = await kv.get(KV_ADMIN_KEY);
+          if (!stored) continue;
           try {
-            const onDisk = (JSON.parse(check) as Partial<AdminConfig>)._seq ?? 0;
-            seenSeq.set(env.OMNI_KEYS as unknown as object, Math.max(onDisk, seqBefore));
+            if (((JSON.parse(stored) as Partial<AdminConfig>)._seq ?? 0) >= version) confirmed = true;
           } catch {}
         }
-        if (check) {
-          try {
-            const onDisk = (JSON.parse(check) as Partial<AdminConfig>)._seq ?? 0;
-            if (onDisk !== seqBefore) {
-              seenSeq.set(env.OMNI_KEYS, onDisk);
-              continue;
-            }
-          } catch {}
+        if (!confirmed) {
+          // Our write has not surfaced yet. If another writer got there first,
+          // the next loop replays on its base; otherwise this is propagation
+          // delay and replaying on our own base is harmless (same result).
+          continue;
         }
       }
-
-      await saveAdminConfig(env, cfg);
-      // Read-your-writes: the cache now holds exactly the copy just written,
-      // and the stored `_seq` is recorded as this isolate's known value.
       return cloneConfigShallow(cfg);
     }
-    // Still contended after the retries: replay the mutation on the latest
-    // copy (never drop the caller's change silently).
+    // Still contended after the retries: replay once on the freshest copy.
     invalidateCache();
-    const cfg = await getAdminConfig(env);
-    cfg._seq = (cfg._seq ?? 0) + 1;
+    const { cfg, seq } = await readBase(env);
+    const version = Math.max(seq, own) + 1;
+    cfg._seq = version;
     mutator(cfg);
     await saveAdminConfig(env, cfg);
+    if (env.OMNI_KEYS) ownWriteSeq.set(env.OMNI_KEYS as unknown as object, version);
     return cloneConfigShallow(cfg);
   } finally {
     release();

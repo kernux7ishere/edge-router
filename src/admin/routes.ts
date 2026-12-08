@@ -2939,6 +2939,14 @@ function validateComboTargets(
   return { ok: true, targets };
 }
 
+/** Signals "the combo already exists" from inside a config mutation. */
+class ComboConflict extends Error {
+  constructor(readonly id: string) {
+    super(`combo ${id} already exists`);
+    this.name = "ComboConflict";
+  }
+}
+
 adminRouter.post("/combos", async (c) => {
   const parsed = await readBodyStrict(c);
   if (!parsed.ok) return parsed.response;
@@ -2982,8 +2990,20 @@ adminRouter.post("/combos", async (c) => {
   if (!targets.ok) {
     return c.json({ error: { message: targets.message, type: "validation", code: "invalid_target" } }, 400);
   }
+  // The existence check above reads the isolate cache; the authoritative one
+  // runs *inside* the mutation (serialised, on the freshly read config) so two
+  // creates of the same id cannot both pass and the second overwrites the
+  // first. Each start replays the check, so a retry cannot bypass it either.
+  // Written from inside the mutation; the closure keeps its declared type.
+  const conflictRef: { current: { name?: string } | null } = { current: null };
   const cfg = await mutateAdminConfig(c.env, (cfg) => {
     const existing = cfg.combos[id];
+    if (existing && body.overwrite !== true) {
+      // Abort the mutation: throwing is the only way out of the callback. The
+      // outer handler turns it into the 409 below.
+      conflictRef.current = existing;
+      throw new ComboConflict(id);
+    }
     cfg.combos[id] = {
       id,
       name: body.name?.trim() || id,
@@ -2994,7 +3014,24 @@ adminRouter.post("/combos", async (c) => {
       createdAt: existing?.createdAt || new Date().toISOString(),
       updatedAt: new Date().toISOString(),
     };
+  }).catch((err: unknown) => {
+    if (err instanceof ComboConflict) return null;
+    throw err;
   });
+  if (!cfg || conflictRef.current) {
+    const name = conflictRef.current?.name || id;
+    return c.json(
+      {
+        error: {
+          message: `A combo named "${name}" already exists (id "${id}").`,
+          type: "conflict",
+          code: "combo_exists",
+          id,
+        },
+      },
+      409,
+    );
+  }
   return c.json({ ok: true, combo: cfg.combos[id] });
 });
 
