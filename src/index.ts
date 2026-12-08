@@ -13,7 +13,7 @@ import {
   pollProviderOAuth,
 } from "./oauth/providers";
 import { applyContextCompression } from "./compression/pipeline";
-import { applyModalityBridge } from "./modality/bridge";
+import { applyModalityBridge, ModalityGateError } from "./modality/bridge";
 import { dispatchWithCascade, isRequestModelAllowed } from "./routing/cascade";
 import { getProviderCredentials } from "./routing/keyPool";
 import { normalizeProviderId } from "./config/providerAliases";
@@ -522,7 +522,18 @@ app.post("/v1/chat/completions", async (c) => {
     const defaultStyle = gs.defaultOutputStyle || c.env.DEFAULT_OUTPUT_STYLE;
 
     if (modalityEnabled) {
-      body = await applyModalityBridge(body, c.env);
+      // The bridge may call Gemini on the admin's key (P1-A5): pass the caller
+      // so the vision call is gated and charged to it.
+      try {
+        body = await applyModalityBridge(body, c.env, {
+          principal: principal as import("./admin/auth").AuthPrincipal | null | undefined,
+          ctx: safeExecutionCtx(c) as any,
+          adminConfig: adminCfg,
+        });
+      } catch (err) {
+        if (err instanceof ModalityGateError) return err.response;
+        throw err;
+      }
     }
     body = await augmentRequestWithWebSearch(body, c.env);
     if (compressionEnabled && body.compression !== false) {
