@@ -259,6 +259,8 @@ app.use("/api/mcp/*", async (c, next) => {
   }
   const principal = await resolvePrincipal(c, extractBearer(c));
   if (!principal) return unauthorized();
+  // The MCP messages route reads it from context (QA-ROUND3 item 2).
+  c.set("principal", principal as never);
   return next();
 });
 
@@ -594,6 +596,9 @@ app.post("/v1/responses", async (c) => {
 // POST /v1/search
 app.post("/v1/search", async (c) => {
   try {
+    // QA-ROUND3 item 2: a virtual key may not use search outside RPM/budget.
+    const refused = await guardApiRequest(c);
+    if (refused) return refused;
     const body = (await c.req.json()) as SearchRequest;
     if (!body.query) return c.json({ error: { message: "Parameter 'query' is required" } }, 400);
     // Unknown explicit provider → 400, not a silent auto-cascade answer.
@@ -609,6 +614,8 @@ app.post("/v1/search", async (c) => {
 // POST /v1/web/fetch
 app.post("/v1/web/fetch", async (c) => {
   try {
+    const refused = await guardApiRequest(c);
+    if (refused) return refused;
     const cfg = await getAdminConfigShared(c.env);
     const body = (await c.req.json()) as { url: string; provider?: string };
     if (!body.url) return c.json({ error: { message: "Parameter 'url' is required" } }, 400);
@@ -921,6 +928,8 @@ app.post("/api/mcp/messages", async (c) => {
   }
   if (body.method === "tools/call") {
     try {
+      const refused = await guardApiRequest(c);
+      if (refused) return refused;
       const res = await executeMcpTool(body.params!.name, body.params!.arguments, c.env, { principal });
       return c.json({ jsonrpc: "2.0", id: body.id, result: res });
     } catch (e: unknown) {
