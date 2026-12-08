@@ -1,6 +1,6 @@
 import type { RefObject } from "react";
 import { useI18n, type TranslationKey } from "@web/i18n";
-import { useTheme } from "@web/lib/theme";
+import { useTheme, type ThemeMode } from "@web/lib/theme";
 import type { PageId } from "./Sidebar";
 
 const PAGE_META: Record<PageId, { titleKey: TranslationKey; descKey: TranslationKey; icon: string }> = {
@@ -30,8 +30,17 @@ export default function Header({
   menuButtonRef?: RefObject<HTMLButtonElement | null>;
 }) {
   const { locale, setLocale, t } = useI18n();
-  const { isDark, toggleTheme } = useTheme();
+  const { theme, setTheme } = useTheme();
   const meta = PAGE_META[activePage];
+  const menuLabel = menuOpen ? t("nav.closeMenu") : t("nav.openMenu");
+
+  // P2-26: an explicit 3-state control so a user who once picked light/dark can
+  // get back to following the OS instead of clearing localStorage by hand.
+  const themeOptions: { value: ThemeMode; icon: string; label: string }[] = [
+    { value: "light", icon: "light_mode", label: t("common.theme.light") },
+    { value: "dark", icon: "dark_mode", label: t("common.theme.dark") },
+    { value: "system", icon: "brightness_auto", label: t("common.theme.system") },
+  ];
 
   return (
     <header className="shrink-0 flex items-center justify-between gap-3 px-4 lg:px-8 pt-3 pb-2.5 border-b border-border-subtle bg-surface/60 backdrop-blur-xl lg:bg-transparent lg:backdrop-blur-none z-20">
@@ -41,7 +50,8 @@ export default function Header({
           type="button"
           onClick={onMenuClick}
           className="lg:hidden text-text-main hover:text-primary transition-colors shrink-0"
-          aria-label="Open menu"
+          aria-label={menuLabel}
+          title={menuLabel}
           aria-haspopup="dialog"
           aria-expanded={menuOpen}
         >
@@ -91,18 +101,31 @@ export default function Header({
           </button>
         </div>
 
-        {/* Theme Toggle */}
-        <button
-          type="button"
-          onClick={toggleTheme}
-          className="flex items-center justify-center size-9 rounded-full text-text-muted hover:text-text-main hover:bg-surface-2 transition-colors"
+        {/* Theme: light / dark / system (P2-26) */}
+        <div
+          role="group"
           aria-label={t("common.switchTheme")}
           title={t("common.switchTheme")}
+          className="inline-flex items-center p-0.5 rounded-lg bg-surface-2 border border-border-subtle"
         >
-          <span className="material-symbols-outlined text-[20px]">
-            {isDark ? "light_mode" : "dark_mode"}
-          </span>
-        </button>
+          {themeOptions.map((opt) => (
+            <button
+              key={opt.value}
+              type="button"
+              onClick={() => setTheme(opt.value)}
+              aria-pressed={theme === opt.value}
+              aria-label={opt.label}
+              title={opt.label}
+              className={`flex items-center justify-center size-7 rounded-md transition-all ${
+                theme === opt.value
+                  ? "bg-surface text-text-main shadow-sm"
+                  : "text-text-muted hover:text-text-main"
+              }`}
+            >
+              <span className="material-symbols-outlined text-[16px]">{opt.icon}</span>
+            </button>
+          ))}
+        </div>
 
         {/* Lock Session */}
         <button

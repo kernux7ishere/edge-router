@@ -147,13 +147,17 @@ export default function UsagePage() {
   const activeCircuits = circuits.filter((c) => c.enabled !== false);
   const healthyCount = activeCircuits.filter((c) => c.state === "closed").length;
 
+  // P2-20: the buckets reset at UTC midnight, so the labels must say UTC
+  // instead of "Daily" (which reads as the viewer's local midnight).
+  const rangeLabel = period === "daily" ? t("usage.dailyUtc") : t("usage.monthlyUtc");
+
   return (
     <div className="flex flex-col gap-6">
       <div className="flex items-center justify-between gap-3 flex-wrap">
         <SegmentedControl
           options={[
-            { value: "daily", label: t("usage.daily") },
-            { value: "monthly", label: t("usage.monthly") },
+            { value: "daily", label: t("usage.dailyUtc") },
+            { value: "monthly", label: t("usage.monthlyUtc") },
           ]}
           value={period}
           onChange={(v) => setPeriod(v as "daily" | "monthly")}
@@ -176,7 +180,9 @@ export default function UsagePage() {
         ) : (
           <>
           <Card className="flex flex-col items-center text-center gap-1 px-4 py-4">
-            <span className="text-text-muted text-xs uppercase font-semibold">{t("usage.totalRequests")}</span>
+            <span className="text-text-muted text-xs uppercase font-semibold">
+              {t("usage.totalRequestsRange", { range: rangeLabel })}
+            </span>
             <span className="text-xl font-bold text-text-main">{fmt(totals.requests)}</span>
           </Card>
           <Card className="flex flex-col items-center text-center gap-1 px-4 py-4">
@@ -188,7 +194,9 @@ export default function UsagePage() {
             <span className="text-xl font-bold text-green-600 dark:text-green-400">{fmt(totals.completion)}</span>
           </Card>
           <Card className="flex flex-col items-center text-center gap-1 px-4 py-4">
-            <span className="text-text-muted text-xs uppercase font-semibold">{t("usage.estCost")}</span>
+            <span className="text-text-muted text-xs uppercase font-semibold">
+              {t("usage.estCostRange", { range: rangeLabel })}
+            </span>
             <span className="text-xl font-bold text-amber-600 dark:text-amber-400">{fmtCost(totals.cost)}</span>
           </Card>
           <Card className="flex flex-col items-center text-center gap-1 px-4 py-4">

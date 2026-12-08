@@ -111,7 +111,10 @@ export default function AddApiKeyModal({
     if (!apiKey.trim()) return;
     setSaving(true);
     try {
-      const parsedPriority = Math.max(1, Number.parseInt(priority, 10) || defaultPriority);
+      // P2-4: `max` on the input is not enforced by the browser; a priority
+      // above the available slot would reorder keys unexpectedly. Clamp it.
+      const rawPriority = Number.parseInt(priority, 10) || defaultPriority;
+      const parsedPriority = Math.min(Math.max(1, defaultPriority), Math.max(1, rawPriority));
       const resolvedName = name.trim() || `Key #${defaultPriority}`;
       await apiFetch(`/api/admin/providers/${encodeURIComponent(providerId)}/keys`, {
         method: "POST",
@@ -256,6 +259,7 @@ export default function AddApiKeyModal({
               max={defaultPriority}
               value={priority}
               onChange={(e) => setPriority(e.target.value)}
+              hint={t("providers.priorityHint", { max: Math.max(1, defaultPriority) })}
             />
 
             <div className="flex gap-2 pt-1">

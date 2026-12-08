@@ -1,5 +1,7 @@
 import { cn } from "@web/components/ui/cn";
 import { useI18n, type TranslationKey } from "@web/i18n";
+// P2-23: single source of truth shared with /health (src/config/version.ts).
+import { APP_VERSION } from "@/config/version";
 
 export type { PageId } from "@web/lib/appRoutes";
 import type { PageId } from "@web/lib/appRoutes";
@@ -77,11 +79,11 @@ export default function Sidebar({
   return (
     <aside className="flex w-72 flex-col border-r border-border-subtle bg-vibrancy backdrop-blur-xl transition-colors duration-300 min-h-full">
       {/* Brand Header */}
-      <div className="px-6 py-4 flex flex-col gap-2">
+      <div className="px-6 py-4 flex items-start gap-2">
         <button
           type="button"
           onClick={() => handleSelect("endpoint")}
-          className="flex items-center gap-3 text-left"
+          className="flex items-center gap-3 text-left min-w-0 flex-1"
         >
           <div className="flex items-center justify-center size-9 rounded-[10px] bg-gradient-to-br from-brand-500 to-brand-700 shadow-[var(--shadow-warm)] shrink-0">
             <span className="material-symbols-outlined text-white text-[20px]">hub</span>
@@ -90,9 +92,22 @@ export default function Sidebar({
             <h1 className="text-lg font-semibold tracking-tight text-text-main leading-tight">
               {t("app.name")}
             </h1>
-            <span className="text-xs text-text-muted">v2.0.0 · Cloudflare Workers</span>
+            <span className="text-xs text-text-muted">v{APP_VERSION} · Cloudflare Workers</span>
           </div>
         </button>
+        {/* P2-24: the drawer is the only place `onClose` is passed; on desktop
+            there is nothing to close, so no button is rendered. */}
+        {onClose && (
+          <button
+            type="button"
+            onClick={onClose}
+            className="shrink-0 flex items-center justify-center size-8 -mr-2 rounded-lg text-text-muted hover:text-text-main hover:bg-surface-2 transition-colors"
+            aria-label={t("nav.closeDrawer")}
+            title={t("nav.closeDrawer")}
+          >
+            <span className="material-symbols-outlined text-[20px]">close</span>
+          </button>
+        )}
       </div>
 
       {/* Navigation */}

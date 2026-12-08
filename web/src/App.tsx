@@ -7,10 +7,11 @@ import {
   type AdminConfigResponse,
 } from "@web/lib/api";
 import { ThemeProvider } from "@web/lib/theme";
-import { I18nProvider } from "@web/i18n";
+import { I18nProvider, useI18n, type TranslationKey } from "@web/i18n";
 import { ToastProvider } from "@web/lib/toast";
 import { SESSION_LOCK_EVENT } from "@web/lib/sessionLock";
 import { ApiError } from "@web/lib/api";
+import { classifyBootError, type BootErrorKind } from "@web/lib/bootError";
 import { ErrorBoundary } from "@web/components/ErrorBoundary";
 import DashboardLayout from "@web/components/layout/DashboardLayout";
 import AuthGate from "@web/components/layout/AuthGate";
@@ -25,6 +26,62 @@ import QuotaPage from "@web/pages/QuotaPage";
 import CliToolsPage from "@web/pages/CliToolsPage";
 import SettingsPage from "@web/pages/SettingsPage";
 import ProxyPoolsPage from "@web/pages/ProxyPoolsPage";
+
+const BOOT_ERROR_COPY: Record<
+  BootErrorKind,
+  { titleKey: TranslationKey; bodyKey: TranslationKey; icon: string }
+> = {
+  timeout: { titleKey: "boot.timeoutTitle", bodyKey: "boot.timeoutBody", icon: "hourglass_disabled" },
+  network: { titleKey: "boot.networkTitle", bodyKey: "boot.networkBody", icon: "wifi_off" },
+  server: { titleKey: "boot.serverTitle", bodyKey: "boot.serverBody", icon: "cloud_off" },
+  default: { titleKey: "boot.errorTitle", bodyKey: "boot.errorBody", icon: "cloud_off" },
+};
+
+/** The boot-error screen for `authState === "checking-error"` (P2-22). */
+function BootErrorScreen({
+  kind,
+  message,
+  onRetry,
+  onSignInAgain,
+}: {
+  kind: BootErrorKind;
+  message: string;
+  onRetry: () => void;
+  onSignInAgain: () => void;
+}) {
+  const { t } = useI18n();
+  const copy = BOOT_ERROR_COPY[kind];
+  return (
+    <div className="min-h-screen w-full bg-bg flex items-center justify-center p-4">
+      <div className="w-full max-w-md rounded-xl border border-border-subtle bg-surface p-5 space-y-3 text-center">
+        <div className="flex items-center justify-center gap-2 text-amber-500">
+          <span className="material-symbols-outlined">{copy.icon}</span>
+          <h1 className="text-base font-semibold">{t(copy.titleKey)}</h1>
+        </div>
+        <p className="text-sm text-text-muted">{t(copy.bodyKey)}</p>
+        <pre className="max-h-32 overflow-auto rounded-lg bg-bg p-2 text-[11px] font-mono text-text-main whitespace-pre-wrap break-words text-left">
+          {message}
+        </pre>
+        <div className="flex justify-center gap-2">
+          <button
+            type="button"
+            onClick={onRetry}
+            className="rounded-lg bg-primary px-3 py-1.5 text-sm font-medium text-white cursor-pointer"
+          >
+            {t("common.retry")}
+          </button>
+          <button
+            type="button"
+            onClick={onSignInAgain}
+            className="rounded-lg border border-border-subtle px-3 py-1.5 text-sm cursor-pointer"
+          >
+            {t("auth.signInAgain")}
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+}
 
 function AppShell() {
   const initialRoute =
@@ -45,6 +102,8 @@ function AppShell() {
    * a spinner with no message and no way to retry.
    */
   const [bootError, setBootError] = useState("");
+  /** P2-22: what failed, so the headline can match (timeout / network / server). */
+  const [bootErrorKind, setBootErrorKind] = useState<BootErrorKind>("default");
   const [hasKV, setHasKV] = useState(false);
   const [hasAI, setHasAI] = useState(false);
 
@@ -115,6 +174,7 @@ function AppShell() {
         setAuthState("locked");
       } else {
         setBootError(err instanceof Error ? err.message : String(err));
+        setBootErrorKind(classifyBootError(err));
         setAuthState("checking-error");
       }
       return false;
@@ -185,38 +245,9 @@ function AppShell() {
 
   if (authState === "checking-error") {
     // The boot request timed out / failed: never leave a spinner forever.
-    return (
-      <div className="min-h-screen w-full bg-bg flex items-center justify-center p-4">
-        <div className="w-full max-w-md rounded-xl border border-border-subtle bg-surface p-5 space-y-3 text-center">
-          <div className="flex items-center justify-center gap-2 text-amber-500">
-            <span className="material-symbols-outlined">cloud_off</span>
-            <h1 className="text-base font-semibold">Could not reach the dashboard</h1>
-          </div>
-          <p className="text-sm text-text-muted">
-            The server took too long to answer (8s timeout). Your token is kept.
-          </p>
-          <pre className="max-h-32 overflow-auto rounded-lg bg-bg p-2 text-[11px] font-mono text-text-main whitespace-pre-wrap break-words text-left">
-            {bootError}
-          </pre>
-          <div className="flex justify-center gap-2">
-            <button
-              type="button"
-              onClick={retryBoot}
-              className="rounded-lg bg-primary px-3 py-1.5 text-sm font-medium text-white cursor-pointer"
-            >
-              Retry
-            </button>
-            <button
-              type="button"
-              onClick={handleLock}
-              className="rounded-lg border border-border-subtle px-3 py-1.5 text-sm cursor-pointer"
-            >
-              Sign in again
-            </button>
-          </div>
-        </div>
-      </div>
-    );
+    // P2-22: the headline names the actual failure instead of always blaming
+    // the 8s timeout.
+    return <BootErrorScreen kind={bootErrorKind} message={bootError} onRetry={retryBoot} onSignInAgain={handleLock} />;
   }
 
   if (authState === "locked") {

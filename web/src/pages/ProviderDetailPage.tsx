@@ -48,6 +48,8 @@ export default function ProviderDetailPage({
   const [keyStrategy, setKeyStrategy] = useState<"priority" | "round-robin" | "random" | "least-used">("priority");
   const [savingKeyStrategy, setSavingKeyStrategy] = useState(false);
   const [agyStatus, setAgyStatus] = useState<AntigravityStatusResponse | null>(null);
+  /** P2-2: `/antigravity/status` failed; accounts show as "unknown", page works. */
+  const [agyStatusError, setAgyStatusError] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
   /** `/config` failed: the spinner must turn into an error with a retry. */
   const [loadError, setLoadError] = useState<string | null>(null);
@@ -136,25 +138,36 @@ export default function ProviderDetailPage({
 
   const loadAll = useCallback(async () => {
     setLoadError(null);
+    // P2-2: the Antigravity status is auxiliary. Fetching it in the same
+    // `Promise.all` as `/config` let one failing status call take down the whole
+    // page. It now fails on its own and the accounts section says "unknown".
+    setAgyStatusError(null);
+    const agyPromise: Promise<AntigravityStatusResponse | null> = isAntigravity
+      ? apiFetch<AntigravityStatusResponse>("/api/admin/antigravity/status")
+          .then((res) => {
+            setAgyStatus(res);
+            return res;
+          })
+          .catch((err: unknown) => {
+            setAgyStatus(null);
+            setAgyStatusError((err as { message?: string })?.message || "Failed to load accounts");
+            return null;
+          })
+      : Promise.resolve(null);
     try {
-      const [cfgRes, agyRes] = await Promise.all([
-        apiFetch<AdminConfigResponse>("/api/admin/config"),
-        isAntigravity
-          ? apiFetch<AntigravityStatusResponse>("/api/admin/antigravity/status")
-          : Promise.resolve(null),
-      ]);
-      setConfig(cfgRes);
-  setProxyPools(cfgRes.proxyPools || []);
-  setProxyAssignment(cfgRes.proxyAssignments?.[providerId] || null);
-  const provForKey = cfgRes.providers.find((p) => p.id === providerId);
-  setKeyStrategy((provForKey?.keyStrategy as any) || "priority");
-      if (agyRes) setAgyStatus(agyRes);
-      onConfigLoaded?.(cfgRes);
-      const isSearchLike = cfgRes.providers.find((p) => p.id === providerId)?.providerType;
+      const [cfgOutcome] = await Promise.all([apiFetch<AdminConfigResponse>("/api/admin/config"), agyPromise]);
+      const cfg = cfgOutcome;
+      setConfig(cfg);
+      setProxyPools(cfg.proxyPools || []);
+      setProxyAssignment(cfg.proxyAssignments?.[providerId] || null);
+      const provForKey = cfg.providers.find((p) => p.id === providerId);
+      setKeyStrategy((provForKey?.keyStrategy as any) || "priority");
+      onConfigLoaded?.(cfg);
+      const isSearchLike = cfg.providers.find((p) => p.id === providerId)?.providerType;
       if (isSearchLike === "search" || isSearchLike === "fetch") {
         void loadSearchConfig();
       }
-      const found = cfgRes.providers.find((p) => p.id === providerId);
+      const found = cfg.providers.find((p) => p.id === providerId);
       if (found) {
         // A stored override only exists when the config flags it; otherwise the
         // provider's baseUrl is the default. Keep the two apart so the Config
@@ -184,6 +197,8 @@ export default function ProviderDetailPage({
     setEditingConnection(null);
     setEndpointEditOpen(false);
     setEndpointOverridden(false);
+    setAgyStatus(null);
+    setAgyStatusError(null);
     loadAll();
   }, [providerId, loadAll]);
 
@@ -573,7 +588,12 @@ export default function ProviderDetailPage({
         );
       }
       const testedLabel = expected > tested ? `${tested} of ${expected}` : String(tested);
-      notify("success", `Tested ${testedLabel} model(s): ${okCount} passed`);
+      const summary = `Tested ${testedLabel} model(s): ${okCount} passed`;
+      // P2-1: a run where nothing passed is not a success. All failed → error,
+      // some failed → warning, everything passed → success.
+      if (tested > 0 && okCount === 0) notify("error", summary);
+      else if (okCount < tested) notify("warning", summary);
+      else notify("success", summary);
     } catch (err: any) {
       notify("error", err.message || "Model test failed");
     } finally {
@@ -589,6 +609,8 @@ export default function ProviderDetailPage({
   const failedModelsForDisable = useMemo(() => {
     const qualifying: ModelTestResult[] = [];
     const transient: ModelTestResult[] = [];
+    /** Failures the dialog cannot act on (non-chat rows): listed, never hidden. */
+    const other: ModelTestResult[] = [];
     // A chat probe failing says nothing about a valid embedding/decision row:
     // only chat (or unclassified) rows may be disabled from a failed test.
     const disabledable = new Set(
@@ -596,20 +618,26 @@ export default function ProviderDetailPage({
     );
     for (const result of Object.values(testResults)) {
       if (result.success) continue;
-      const isClientError = result.classification === "model_not_supported" || result.status === 400;
-      const isExplicitlyPermanent = result.classification === "model_not_found";
+      // A non-chat row was never a disable candidate; surface it rather than drop it.
+      if (!disabledable.has(result.model)) {
+        other.push(result);
+        continue;
+      }
       const isTransient =
         result.classification === "timeout" ||
         result.classification === "quota_exceeded" ||
         result.status === 429 ||
         result.status === 408 ||
         result.status >= 500;
+      // P2-3: anything not proven transient (a 401/403/404 with an empty
+      // classification, for example) used to be silently dropped; it now
+      // qualifies. `other` only holds failures the dialog will not disable
+      // (non-chat rows), so every failed model is accounted for. A fail-closed
+      // `isTransient` check is the whole rule: unclassified ≠ transient.
       if (isTransient) transient.push(result);
-      else if ((isExplicitlyPermanent || isClientError) && disabledable.has(result.model)) {
-        qualifying.push(result);
-      }
+      else qualifying.push(result);
     }
-    return { qualifying, transient };
+    return { qualifying, transient, other };
   }, [testResults, provider?.id, config?.modelMeta]);
 
   const handleDisableFailedModels = async () => {
@@ -641,7 +669,17 @@ export default function ProviderDetailPage({
         return next;
       });
       setDisableFailedOpen(false);
-      notify("success", `Disabled ${disabled.length} model(s)`);
+      // P2-5: `disabled: []` (nothing actually disabled) is not a success.
+      if (disabled.length === 0) {
+        notify("info", "No models were disabled");
+      } else if (disabled.length < qualifying.length) {
+        notify(
+          "warning",
+          `Disabled ${disabled.length} of ${qualifying.length} model(s); the rest were left enabled`,
+        );
+      } else {
+        notify("success", `Disabled ${disabled.length} model(s)`);
+      }
     } catch (err: any) {
       notify("error", err.message || "Failed to disable models");
     } finally {
@@ -971,9 +1009,12 @@ export default function ProviderDetailPage({
     );
   }
 
+  // P2-2: when the account list could not be loaded, "0 connections" would be
+  // a lie — the header says the count is unknown instead.
   const connectionCount = isAntigravity
     ? Math.max(provider.keyCount, agyStatus?.accountCount || 0)
     : sortedCredentials.length;
+  const connectionCountUnknown = isAntigravity && Boolean(agyStatusError);
   const isSearchProvider =
     provider.category === "search" ||
     provider.category === "fetch" ||
@@ -1079,9 +1120,11 @@ export default function ProviderDetailPage({
               <p className="text-xs sm:text-sm text-text-muted mt-0.5">
                 <span className="font-mono">{provider.id}</span>
                 {" · "}
-                {isKeyless && connectionCount === 0
-                  ? "Native / Keyless"
-                  : `${connectionCount} connection${connectionCount === 1 ? "" : "s"}`}
+                {connectionCountUnknown
+                  ? t("providers.accountsUnknown")
+                  : isKeyless && connectionCount === 0
+                    ? "Native / Keyless"
+                    : `${connectionCount} connection${connectionCount === 1 ? "" : "s"}`}
               </p>
             </div>
           </div>
@@ -1151,7 +1194,34 @@ export default function ProviderDetailPage({
         }
       >
         {isAntigravity ? (
-          sortedAgyAccounts.length === 0 ? (
+          agyStatusError ? (
+            // P2-2: the status call failed. The connections are unknown, not
+            // empty; OAuth can still start (it does its own /start call).
+            <div
+              role="alert"
+              className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 py-3 px-4 rounded-xl border border-amber-500/40 bg-amber-500/10"
+            >
+              <div className="flex items-start gap-3 min-w-0">
+                <span className="material-symbols-outlined text-[18px] text-amber-500 shrink-0">help</span>
+                <div className="min-w-0">
+                  <p className="text-sm text-text-main font-medium">
+                    {t("providers.accountsUnknownTitle")}
+                  </p>
+                  <p className="text-xs text-text-muted break-words">
+                    {t("providers.accountsUnknownHint")} ({agyStatusError})
+                  </p>
+                </div>
+              </div>
+              <div className="flex items-center gap-2 shrink-0">
+                <Button size="sm" variant="ghost" icon="refresh" onClick={() => void loadAll()}>
+                  {t("common.retry")}
+                </Button>
+                <Button size="sm" icon="login" onClick={() => setOauthModalOpen(true)}>
+                  {t("providers.connectGoogle")}
+                </Button>
+              </div>
+            </div>
+          ) : sortedAgyAccounts.length === 0 ? (
             <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 py-3 px-4 rounded-xl border border-dashed border-border">
               <div className="flex items-center gap-3">
                 <div className="inline-flex items-center justify-center w-9 h-9 rounded-full bg-primary/10 text-primary shrink-0">
@@ -2371,6 +2441,18 @@ export default function ProviderDetailPage({
               </div>
             ))}
           </div>
+          {failedModelsForDisable.other.length > 0 && (
+            <div className="rounded-xl border border-border-subtle bg-surface-2/60 px-3 py-2 text-xs text-text-muted">
+              <p className="font-medium text-text-main">{t("providers.disableFailedOther")}</p>
+              <ul className="mt-1 space-y-0.5 font-mono">
+                {failedModelsForDisable.other.map((result) => (
+                  <li key={result.model}>
+                    {result.model} — {result.status} {result.classification || t("providers.disableFailedUnclassified")}
+                  </li>
+                ))}
+              </ul>
+            </div>
+          )}
           {failedModelsForDisable.transient.length > 0 && (
             <div className="rounded-xl border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-xs text-amber-600 dark:text-amber-400">
               <p className="font-medium">{t("providers.disableFailedTransient")}</p>

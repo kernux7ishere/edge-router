@@ -154,6 +154,10 @@ export default function DashboardLayout({
         aria-modal="true"
         aria-label="Navigation"
         aria-hidden={!sidebarOpen}
+        // P2-24: while closed the drawer is only translated off-screen, so its
+        // nav buttons stayed in the Tab order next to aria-hidden. `inert`
+        // removes the whole subtree from focus and the a11y tree.
+        inert={!sidebarOpen}
         className={`fixed inset-y-0 left-0 z-50 transform lg:hidden transition-transform duration-300 ease-in-out shadow-[var(--shadow-elev)] ${
           sidebarOpen ? "translate-x-0" : "-translate-x-full pointer-events-none"
         }`}

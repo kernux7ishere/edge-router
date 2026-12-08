@@ -196,6 +196,10 @@ export default function OAuthModal({
   useEffect(() => {
     if (!isOpen) return;
     const onMessage = (event: MessageEvent) => {
+      // P2-6: `message` events are delivered from any origin. Only the gateway's
+      // own OAuth callback page may report success; anything else is ignored.
+      const ownOrigin = typeof window !== "undefined" ? window.location.origin : "";
+      if (!ownOrigin || event.origin !== ownOrigin) return;
       if (event.data?.type === "antigravity_oauth_success" && providerId === "antigravity") {
         setSuccessMsg("Google account connected successfully.");
         setStep("success");

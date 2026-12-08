@@ -9,7 +9,7 @@ import {
   keyOptionLabel,
   listCliModelOptions,
   pickValidModel,
-  restrictedModelOptions,
+  restrictedModelOptionsWithKnown,
   type CliModelOption,
 } from "@web/lib/cliModels";
 import Card from "@web/components/ui/Card";
@@ -33,6 +33,24 @@ interface CliToolDef {
 /** Sentinel for the "type any token yourself" choice in the key picker. */
 const CUSTOM_KEY = "__custom__";
 const CUSTOM_KEY_VALUE = "<YOUR_AUTH_TOKEN_OR_VIRTUAL_KEY>";
+
+/** clef-omni is called through POST /v1/decide, not the chat endpoint. */
+const DECIDE_MODEL = "@cf/cloudflare/clef-omni";
+const DECIDE_BODY_SAMPLE = `{
+  "model": "@cf/cloudflare/clef-omni",
+  "state": "...",
+  "questions": {
+    "q1": { "type": "noul", "instructions": "..." }
+  }
+}`;
+
+/** runnable curl for the decision endpoint (key + gateway root URL). */
+function buildDecideCurl(apiKey: string, rootUrl: string): string {
+  return `curl -sS ${rootUrl}/v1/decide \\
+  -H "Authorization: Bearer ${apiKey}" \\
+  -H "Content-Type: application/json" \\
+  -d '${DECIDE_BODY_SAMPLE.replace(/\n\s*/g, " ")}'`;
+}
 
 const CLI_TOOLS: CliToolDef[] = [
   {
@@ -135,6 +153,9 @@ function ModelCombobox({
   emptyHint,
   wildcardBadge,
   wildcardHint,
+  unknownBadge,
+  unknownHint,
+  searchHint,
 }: {
   label: string;
   options: CliModelOption[];
@@ -143,6 +164,9 @@ function ModelCombobox({
   emptyHint?: string;
   wildcardBadge: string;
   wildcardHint: string;
+  unknownBadge?: string;
+  unknownHint?: string;
+  searchHint?: string;
 }) {
   const [open, setOpen] = useState(false);
   const [query, setQuery] = useState("");
@@ -173,6 +197,7 @@ function ModelCombobox({
         <input
           value={open ? query : value}
           placeholder={value || "Search models…"}
+          title={searchHint}
           onChange={(e) => {
             setQuery(e.target.value);
             setOpen(true);
@@ -229,6 +254,14 @@ function ModelCombobox({
                     {wildcardBadge}
                   </span>
                 )}
+                {option.unknown && (
+                  <span
+                    className="shrink-0 rounded bg-red-500/15 px-1.5 py-0.5 text-[10px] font-sans font-medium text-red-600 dark:text-red-400"
+                    title={unknownHint}
+                  >
+                    {unknownBadge || "unknown"}
+                  </span>
+                )}
               </button>
             ))
           )}
@@ -237,6 +270,7 @@ function ModelCombobox({
       {options.length > 0 && (
         <p className="text-[11px] text-text-muted">{options.length} available</p>
       )}
+      {searchHint && <p className="text-[11px] text-text-muted">{searchHint}</p>}
     </div>
   );
 }
@@ -295,10 +329,24 @@ export default function CliToolsPage() {
     () => listCliModelOptions(providers, combos),
     [providers, combos]
   );
-  const modelOptions = useMemo(
-    () => (keyRestricted ? restrictedModelOptions(selectedKey) : allModelOptions),
-    [keyRestricted, selectedKey, allModelOptions]
+  // P2-12: a restricted key's allowlist may contain entries that no longer
+  // exist. They are flagged (same `unknownModelValues` rule as the Endpoint
+  // page) and never become a snippet model.
+  const restrictedOptions = useMemo(
+    () => (keyRestricted ? restrictedModelOptionsWithKnown(selectedKey, providers, combos) : []),
+    [keyRestricted, selectedKey, providers, combos]
   );
+  const unknownOptions = useMemo(
+    () => restrictedOptions.filter((o) => o.unknown),
+    [restrictedOptions]
+  );
+  const [hideUnknown, setHideUnknown] = useState(false);
+  const modelOptions = useMemo(() => {
+    if (!keyRestricted) return allModelOptions;
+    return hideUnknown
+      ? restrictedOptions.filter((o) => !o.unknown)
+      : restrictedOptions.map((o) => (o.unknown ? { ...o, wildcard: true } : o));
+  }, [keyRestricted, allModelOptions, restrictedOptions, hideUnknown]);
 
   // When the key (or the catalogue behind it) changes, keep the current model
   // if the key still allows it, otherwise fall back to the first concrete one.
@@ -319,15 +367,35 @@ export default function CliToolsPage() {
   /** P2-7: with no concrete model there is nothing a snippet could call. */
   const noUsableModel = modelOptions.length === 0 || !hasConcreteModel(modelOptions);
 
+  // With every entry hidden, modelOptions is empty and `pickValidModel` keeps
+  // the previous (possibly stale) selection; never emit a snippet for it.
+  const selectedUnknown = modelOptions.some((o) => o.value === selectedModel && o.unknown);
+
   const snippet = useMemo(() => {
-    if (!selectedTool || noUsableModel) return "";
+    if (!selectedTool || noUsableModel || selectedUnknown) return "";
     return selectedTool.buildSnippet({
       baseUrl: `${origin}/v1`,
       rootUrl: origin,
       apiKey: keyValue,
       model: selectedModel.trim(),
     });
-  }, [selectedTool, origin, keyValue, selectedModel, noUsableModel]);
+  }, [selectedTool, origin, keyValue, selectedModel, noUsableModel, selectedUnknown]);
+
+  // Decision endpoint (POST /v1/decide): not a chat model, so it has its own
+  // snippet rather than an entry in the model picker.
+  const decideAllowed = useMemo(() => {
+    if (!keyRestricted) return true;
+    const allowed = selectedKey?.allowedModels || [];
+    // Same forms `validateDecisionRequest` accepts server-side.
+    return allowed.some((entry) => {
+      const value = (entry || "").trim().toLowerCase();
+      return value === DECIDE_MODEL || value === "clef-omni";
+    });
+  }, [keyRestricted, selectedKey]);
+  const decideCurl = useMemo(
+    () => buildDecideCurl(keyValue, origin),
+    [keyValue, origin]
+  );
 
   const handleCopy = async () => {
     try {
@@ -448,8 +516,30 @@ export default function CliToolsPage() {
                 emptyHint={t("cli.noModelsForKey")}
                 wildcardBadge={t("cli.wildcardBadge")}
                 wildcardHint={t("cli.wildcardHint")}
+                unknownBadge={t("cli.unknownBadge")}
+                unknownHint={t("cli.unknownHint")}
+                searchHint={t("cli.searchHint")}
               />
             </div>
+
+            {unknownOptions.length > 0 && (
+              <div className="rounded-xl border border-red-500/40 bg-red-500/10 px-3 py-2 text-xs text-red-600 dark:text-red-400 flex items-start gap-2">
+                <span className="material-symbols-outlined text-[16px] shrink-0">link_off</span>
+                <div className="min-w-0 flex flex-col gap-1">
+                  <span>{t("cli.unknownFiltered", { count: unknownOptions.length })}</span>
+                  <code className="font-mono break-all">
+                    {unknownOptions.map((o) => o.value).join(", ")}
+                  </code>
+                  <button
+                    type="button"
+                    onClick={() => setHideUnknown((v) => !v)}
+                    className="self-start rounded px-2 py-0.5 font-medium text-primary hover:bg-primary/10 cursor-pointer"
+                  >
+                    {hideUnknown ? t("cli.showUnknown") : t("cli.hideUnknown")}
+                  </button>
+                </div>
+              </div>
+            )}
 
             <Input label={t("cli.selectEndpoint")} value={selectedTool.protocol === "anthropic" ? origin : `${origin}/v1`} readOnly />
 
@@ -461,20 +551,22 @@ export default function CliToolsPage() {
                   variant="secondary"
                   icon={copied ? "check" : "content_copy"}
                   onClick={handleCopy}
-                  disabled={noUsableModel}
+                  disabled={noUsableModel || selectedUnknown}
                 >
                   {copied ? t("common.copied") : t("common.copy")}
                 </Button>
               </div>
-              {noUsableModel ? (
-                // P2-7/P1-11: never render (or copy) a snippet whose model the
-                // key cannot call.
+              {noUsableModel || selectedUnknown ? (
+                // P2-7/P1-11/P2-12: never render (or copy) a snippet whose model
+                // the key cannot call, or one that no longer exists.
                 <div className="rounded-xl border border-amber-500/40 bg-amber-500/10 p-3 text-xs text-amber-600 dark:text-amber-400 flex items-start gap-2">
                   <span className="material-symbols-outlined text-[16px] shrink-0">warning</span>
                   <span>
-                    {modelOptions.length === 0
-                      ? t("cli.snippetNoModels")
-                      : t("cli.snippetOnlyWildcards")}
+                    {selectedUnknown
+                      ? t("cli.unknownHint")
+                      : modelOptions.length === 0
+                        ? t("cli.snippetNoModels")
+                        : t("cli.snippetOnlyWildcards")}
                   </span>
                 </div>
               ) : (
@@ -483,6 +575,23 @@ export default function CliToolsPage() {
                 </pre>
               )}
             </div>
+
+            {decideAllowed ? (
+              <div className="flex flex-col gap-2 rounded-xl border border-border-subtle bg-surface-2/40 p-3">
+                <div>
+                  <p className="text-sm font-semibold text-text-main">{t("cli.decideSection")}</p>
+                  <p className="text-xs text-text-muted mt-0.5">{t("cli.decideDesc")}</p>
+                </div>
+                <pre className="max-h-56 overflow-auto rounded-lg border border-border-subtle bg-bg p-3 text-[11px] leading-relaxed font-mono text-text-main whitespace-pre-wrap break-all">
+                  {decideCurl}
+                </pre>
+              </div>
+            ) : (
+              <div className="rounded-xl border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-xs text-amber-600 dark:text-amber-400 flex items-start gap-2">
+                <span className="material-symbols-outlined text-[16px] shrink-0">warning</span>
+                <span>{t("cli.decideKeyNote")}</span>
+              </div>
+            )}
           </div>
         )}
       </Modal>

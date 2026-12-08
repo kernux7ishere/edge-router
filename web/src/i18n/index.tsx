@@ -17,6 +17,17 @@ const EN = {
   "auth.invalid": "Invalid or missing AUTH_TOKEN.",
   "auth.failClosedHint": "Protected routes fail closed until AUTH_TOKEN is configured in Worker secrets or KV.",
   "auth.lock": "Lock Session",
+  "auth.signInAgain": "Sign in again",
+
+  // Boot check failure (P2-22)
+  "boot.timeoutTitle": "The server took too long to answer",
+  "boot.timeoutBody": "The boot request timed out (8s). Your token is kept — retry when the connection recovers.",
+  "boot.networkTitle": "Could not reach the server",
+  "boot.networkBody": "The network request failed before it got a response. Check your connection, then retry. Your token is kept.",
+  "boot.serverTitle": "The server returned an error",
+  "boot.serverBody": "The dashboard answered with a server error (5xx). Your token is kept — retry in a moment.",
+  "boot.errorTitle": "Could not load the dashboard",
+  "boot.errorBody": "The boot request failed. Your token is kept — retry, or sign in again with another token.",
 
   // Navigation & Headers
   "nav.endpoint": "Endpoint & Key",
@@ -77,10 +88,30 @@ const EN = {
   "common.workersAiReady": "Workers AI Ready",
   "common.language": "Language",
   "common.switchTheme": "Switch theme",
+  "common.theme.light": "Light",
+  "common.theme.dark": "Dark",
+  "common.theme.system": "System",
+  "nav.openMenu": "Open menu",
+  "nav.closeMenu": "Close menu",
+  "nav.closeDrawer": "Close navigation",
 
   // Endpoint & Key
   "endpoint.apiEndpoints": "Gateway Endpoints",
   "endpoint.apiEndpointsDesc": "Use any OpenAI, Anthropic, or Responses compatible client with your API key.",
+  "endpoint.decideTitle": "Decision (clef-omni)",
+  "endpoint.decideDesc":
+    "POST /v1/decide runs the clef-omni decision model natively on Workers AI — no cascade, every request goes to the same model.",
+  "endpoint.decidePath": "Endpoint",
+  "endpoint.decideModel": "Model",
+  "endpoint.decideBody": "Request body",
+  "endpoint.decideKeyNote":
+    "If the key is restricted, its allowlist must contain exactly @cf/cloudflare/clef-omni (plus any other models it needs).",
+  "endpoint.decideAuthNote":
+    "Send Authorization: Bearer <key> and Content-Type: application/json. Responses are billed on input tokens only.",
+  "endpoint.restrictedEmpty":
+    "This key is restricted but its allowlist is empty, so it can call no model. Add at least one model or allow * before saving.",
+  "endpoint.restrictedEmptyConfirm":
+    "This key is restricted with an empty allowlist and will call no model. Save anyway?",
   "endpoint.apiKeys": "API Keys",
   "endpoint.apiKeysDesc": "Manage API keys, rate limits, budgets, and per-key model access.",
   "endpoint.createKey": "Create Key",
@@ -172,6 +203,9 @@ const EN = {
     "These models failed for a reason a retry will not fix (model not found / not supported for this account, no access, request rejected). They will be disabled; you can re-enable them at any time.",
   "providers.disableFailedTransient":
     "Not disabled (transient — retry the test):",
+  "providers.disableFailedOther":
+    "Not disabled (non-chat models — a chat test does not prove them broken):",
+  "providers.disableFailedUnclassified": "unclassified",
   "providers.disableFailedConfirm": "Disable {count} model(s)",
   "providers.credentialDisableReason": "Disabled {when}: {reason}",
   "combos.overwriteConfirm": "A combo with this name already exists. Overwrite it and replace its steps?",
@@ -182,6 +216,10 @@ const EN = {
   "providers.connectGoogle": "Connect Google OAuth",
   "providers.oauthConfig": "OAuth Client Config",
   "providers.noAccounts": "No Google accounts connected yet.",
+  "providers.accountsUnknown": "accounts unknown",
+  "providers.accountsUnknownTitle": "Could not load Google accounts",
+  "providers.accountsUnknownHint":
+    "The account list is unknown (the status request failed); this does not mean none are connected. Retry, or connect an account.",
   "providers.removeAllAccounts": "Remove All",
   "providers.keysCount": "{count} key(s)",
   "providers.modelsCount": "{count} model(s)",
@@ -198,6 +236,7 @@ const EN = {
   "providers.keyName": "Name",
   "providers.apiKey": "API Key",
   "providers.priority": "Priority",
+  "providers.priorityHint": "1–{max}; a higher value is saved as {max}.",
   "providers.check": "Check",
   "providers.checking": "Checking...",
   "providers.valid": "Valid",
@@ -314,6 +353,11 @@ const EN = {
   "usage.resetCircuit": "Reset",
   "usage.daily": "Daily",
   "usage.monthly": "Monthly",
+  // P2-20: buckets roll over at UTC midnight, not the viewer's local midnight.
+  "usage.dailyUtc": "Daily (UTC)",
+  "usage.monthlyUtc": "Monthly (UTC)",
+  "usage.totalRequestsRange": "Total Requests ({range})",
+  "usage.estCostRange": "Est. Cost ({range})",
   "usage.noUsageYet": "No usage recorded yet.",
   "usage.noCircuits": "No provider circuits yet.",
 
@@ -329,6 +373,18 @@ const EN = {
   "cli.snippet": "Configuration Snippet",
   "cli.wildcardBadge": "wildcard",
   "cli.wildcardHint": "Wildcard allowlist entry: it matches models but is not a model ID. Pick a concrete model for the snippet.",
+  "cli.unknownBadge": "unknown",
+  "cli.unknownHint":
+    "This allowlist entry no longer matches any model or combo this gateway serves. It stays listed on the key but cannot be used in a snippet.",
+  "cli.unknownFiltered": "{count} allowlist entr(y/ies) no longer exist and are left out:",
+  "cli.hideUnknown": "Hide unknown entries",
+  "cli.showUnknown": "Show unknown entries",
+  "cli.searchHint": "Substring search. Use -term to exclude and /regex/ to match a pattern.",
+  "cli.decideSection": "Decision endpoint (clef-omni)",
+  "cli.decideDesc":
+    "POST /v1/decide calls the clef-omni decision model. It is not part of the chat model picker above: send the body below (adding your key as a Bearer token).",
+  "cli.decideKeyNote":
+    "A restricted key's allowlist must contain exactly @cf/cloudflare/clef-omni for this call to be authorized.",
   "cli.snippetNoModels": "This key allows no models — no snippet can be generated.",
   "cli.snippetOnlyWildcards": "This key only allows wildcard entries (e.g. river/*), which are not model IDs. Pick any allowed model concretely.",
 
@@ -367,6 +423,10 @@ const EN = {
   "proxyPools.loadFailedTitle": "Could not load proxy pools",
   "proxyPools.deleteTitle": "Delete Proxy Pool",
   "proxyPools.deleteMsg": "Delete proxy pool \"{name}\"? Providers and keys assigned to it fall back to direct egress.",
+  "proxyPools.nameRequired": "Pool name is required",
+  "proxyPools.noEntries": "Add at least one proxy URL before saving — a pool without proxies does nothing.",
+  "proxyPools.nothingImported": "Nothing to import: add one proxy URL per line",
+  "proxyPools.imported": "Imported {count} proxy entr(y/ies)",
 } as const;
 
 export type TranslationKey = keyof typeof EN;
@@ -383,6 +443,16 @@ const VI: Record<TranslationKey, string> = {
   "auth.invalid": "AUTH_TOKEN không hợp lệ hoặc bị thiếu.",
   "auth.failClosedHint": "Các route được bảo vệ sẽ từ chối truy cập cho đến khi cấu hình AUTH_TOKEN trong Worker secrets hoặc KV.",
   "auth.lock": "Khóa phiên",
+  "auth.signInAgain": "Đăng nhập lại",
+
+  "boot.timeoutTitle": "Máy chủ phản hồi quá lâu",
+  "boot.timeoutBody": "Yêu cầu khởi động đã hết thời gian chờ (8 giây). Token của bạn vẫn được giữ — hãy thử lại khi kết nối ổn định.",
+  "boot.networkTitle": "Không kết nối được máy chủ",
+  "boot.networkBody": "Yêu cầu mạng thất bại trước khi nhận được phản hồi. Kiểm tra kết nối rồi thử lại. Token của bạn vẫn được giữ.",
+  "boot.serverTitle": "Máy chủ trả về lỗi",
+  "boot.serverBody": "Bảng điều khiển trả về lỗi máy chủ (5xx). Token của bạn vẫn được giữ — hãy thử lại sau ít phút.",
+  "boot.errorTitle": "Không tải được bảng điều khiển",
+  "boot.errorBody": "Yêu cầu khởi động thất bại. Token của bạn vẫn được giữ — hãy thử lại hoặc đăng nhập bằng token khác.",
 
   "nav.endpoint": "Endpoint & Key",
   "nav.providers": "Nhà cung cấp",
@@ -441,9 +511,29 @@ const VI: Record<TranslationKey, string> = {
   "common.workersAiReady": "Workers AI sẵn sàng",
   "common.language": "Ngôn ngữ",
   "common.switchTheme": "Đổi giao diện",
+  "common.theme.light": "Sáng",
+  "common.theme.dark": "Tối",
+  "common.theme.system": "Hệ thống",
+  "nav.openMenu": "Mở menu",
+  "nav.closeMenu": "Đóng menu",
+  "nav.closeDrawer": "Đóng điều hướng",
 
   "endpoint.apiEndpoints": "Endpoint Cổng API",
   "endpoint.apiEndpointsDesc": "Dùng với mọi client tương thích OpenAI, Anthropic hoặc Responses bằng khóa API của bạn.",
+  "endpoint.decideTitle": "Decision (clef-omni)",
+  "endpoint.decideDesc":
+    "POST /v1/decide chạy model quyết định clef-omni trực tiếp trên Workers AI — không qua cascade, mọi request đều tới cùng một model.",
+  "endpoint.decidePath": "Endpoint",
+  "endpoint.decideModel": "Model",
+  "endpoint.decideBody": "Body request",
+  "endpoint.decideKeyNote":
+    "Nếu khóa bị giới hạn, allowlist của nó phải chứa đúng @cf/cloudflare/clef-omni (cùng các model khác mà khóa cần).",
+  "endpoint.decideAuthNote":
+    "Gửi Authorization: Bearer <key> và Content-Type: application/json. Chỉ token đầu vào được tính phí.",
+  "endpoint.restrictedEmpty":
+    "Khóa này bị giới hạn nhưng allowlist đang trống nên không gọi được model nào. Hãy thêm ít nhất một model hoặc cho phép * trước khi lưu.",
+  "endpoint.restrictedEmptyConfirm":
+    "Khóa này bị giới hạn với allowlist trống và sẽ không gọi được model nào. Vẫn lưu?",
   "endpoint.apiKeys": "API Keys",
   "endpoint.apiKeysDesc": "Quản lý khóa API, giới hạn RPM, ngân sách và quyền truy cập model cho từng khóa.",
   "endpoint.createKey": "Tạo khóa",
@@ -534,6 +624,9 @@ const VI: Record<TranslationKey, string> = {
     "Các model này lỗi vì lý do thử lại cũng không khỏi (model không tồn tại / tài khoản không hỗ trợ, không có quyền, request bị từ chối). Chúng sẽ bị tắt; có thể bật lại bất cứ lúc nào.",
   "providers.disableFailedTransient":
     "Không tắt (lỗi tạm thời — hãy test lại):",
+  "providers.disableFailedOther":
+    "Không tắt (model không phải chat — test chat không chứng minh model hỏng):",
+  "providers.disableFailedUnclassified": "chưa phân loại",
   "providers.disableFailedConfirm": "Tắt {count} model",
   "providers.credentialDisableReason": "Đã tắt {when}: {reason}",
   "combos.deadStep": "provider không có credential dùng được — bước này sẽ lỗi",
@@ -544,6 +637,10 @@ const VI: Record<TranslationKey, string> = {
   "providers.connectGoogle": "Kết nối Google OAuth",
   "providers.oauthConfig": "Cấu hình OAuth Client",
   "providers.noAccounts": "Chưa có tài khoản Google nào được kết nối.",
+  "providers.accountsUnknown": "không rõ số tài khoản",
+  "providers.accountsUnknownTitle": "Không tải được danh sách tài khoản Google",
+  "providers.accountsUnknownHint":
+    "Không xác định được danh sách tài khoản (request lấy trạng thái thất bại); điều này không có nghĩa là chưa kết nối tài khoản nào. Hãy thử lại hoặc kết nối tài khoản.",
   "providers.removeAllAccounts": "Xóa tất cả",
   "providers.keysCount": "{count} khóa",
   "providers.modelsCount": "{count} model",
@@ -560,6 +657,7 @@ const VI: Record<TranslationKey, string> = {
   "providers.keyName": "Tên",
   "providers.apiKey": "API Key",
   "providers.priority": "Độ ưu tiên",
+  "providers.priorityHint": "1–{max}; giá trị lớn hơn sẽ được lưu thành {max}.",
   "providers.check": "Kiểm tra",
   "providers.checking": "Đang kiểm tra...",
   "providers.valid": "Hợp lệ",
@@ -673,6 +771,10 @@ const VI: Record<TranslationKey, string> = {
   "usage.resetCircuit": "Đặt lại",
   "usage.daily": "Hôm nay",
   "usage.monthly": "Tháng này",
+  "usage.dailyUtc": "Hôm nay (UTC)",
+  "usage.monthlyUtc": "Tháng này (UTC)",
+  "usage.totalRequestsRange": "Tổng yêu cầu ({range})",
+  "usage.estCostRange": "Chi phí ước tính ({range})",
   "usage.noUsageYet": "Chưa ghi nhận lượt dùng nào.",
   "usage.noCircuits": "Chưa có circuit breaker nhà cung cấp nào.",
 
@@ -687,6 +789,18 @@ const VI: Record<TranslationKey, string> = {
   "cli.snippet": "Đoạn cấu hình",
   "cli.wildcardBadge": "wildcard",
   "cli.wildcardHint": "Mục allowlist dạng wildcard: khớp nhiều model nhưng không phải ID model. Chọn một model cụ thể cho snippet.",
+  "cli.unknownBadge": "không tồn tại",
+  "cli.unknownHint":
+    "Mục allowlist này không còn khớp model hay combo nào cổng hiện có. Nó vẫn được giữ trên khóa nhưng không thể dùng trong snippet.",
+  "cli.unknownFiltered": "{count} mục allowlist không còn tồn tại đã bị loại khỏi snippet:",
+  "cli.hideUnknown": "Ẩn mục không tồn tại",
+  "cli.showUnknown": "Hiện mục không tồn tại",
+  "cli.searchHint": "Tìm theo chuỗi con. Dùng -từ để loại trừ và /regex/ để khớp mẫu.",
+  "cli.decideSection": "Endpoint quyết định (clef-omni)",
+  "cli.decideDesc":
+    "POST /v1/decide gọi model quyết định clef-omni. Model này không nằm trong bộ chọn chat ở trên: gửi body bên dưới (thêm khóa dưới dạng Bearer token).",
+  "cli.decideKeyNote":
+    "Allowlist của khóa bị giới hạn phải chứa đúng @cf/cloudflare/clef-omni thì lệnh gọi này mới được phép.",
   "cli.snippetNoModels": "Khoá này không cho phép model nào — không thể tạo snippet.",
   "cli.snippetOnlyWildcards": "Khoá này chỉ cho phép các mục wildcard (vd river/*), không phải ID model. Hãy chọn một model cụ thể được phép.",
 
@@ -724,6 +838,10 @@ const VI: Record<TranslationKey, string> = {
   "proxyPools.loadFailedTitle": "Không tải được nhóm proxy",
   "proxyPools.deleteTitle": "Xóa nhóm Proxy",
   "proxyPools.deleteMsg": "Xóa nhóm proxy \"{name}\"? Các provider và khoá đang gán sẽ quay về dùng kết nối trực tiếp.",
+  "proxyPools.nameRequired": "Cần nhập tên nhóm",
+  "proxyPools.noEntries": "Hãy thêm ít nhất một URL proxy trước khi lưu — nhóm không có proxy sẽ không có tác dụng.",
+  "proxyPools.nothingImported": "Không có gì để nhập: mỗi dòng một URL proxy",
+  "proxyPools.imported": "Đã nhập {count} mục proxy",
 };
 
 const DICTS: Record<Locale, Record<TranslationKey, string>> = { en: EN, vi: VI };

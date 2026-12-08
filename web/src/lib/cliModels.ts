@@ -1,6 +1,13 @@
 import type { ComboConfig, ProviderItem } from "./api";
 import { isProviderConfigured } from "./availableModels";
 import { splitModelValue } from "./modelValue";
+import { buildKnownModelIndex, unknownModelValues } from "./modelValidation";
+
+/**
+ * `buildKnownModelIndex` from `./modelValidation`. Re-exported here so callers
+ * (and tests) can pair it with `splitCliSearchTerms` without a second import.
+ */
+export { buildKnownModelIndex } from "./modelValidation";
 
 export interface CliModelOption {
   value: string;
@@ -8,6 +15,8 @@ export interface CliModelOption {
   kind: "combo" | "model";
   /** Allowlist pattern such as `river/*`: shown, but never a snippet model. */
   wildcard?: boolean;
+  /** P2-12: a restricted key's entry that matches no known model / combo. */
+  unknown?: boolean;
 }
 
 /** Canonical value for a provider's model: `provider/model` (keeps @cf/ ids as-is). */
@@ -83,6 +92,42 @@ export function restrictedModelOptions(key: { allowedModels?: string[] } | null)
 }
 
 /**
+ * P2-12: flags allowlist entries that no longer resolve to a model or combo
+ * the gateway serves, using the same rule as the Endpoint page's allowlist
+ * badges (`unknownModelValues`). Every provider is passed in (configured or
+ * not) so an entry is only "unknown" when nothing serves it at all. Wildcards
+ * follow `unknownModelValues` too: `river/*` is known while provider `river`
+ * exists. Returns the values flagged, in input order.
+ */
+export function unknownCliModelValues(
+  values: string[],
+  providers: ProviderItem[],
+  combos: ComboConfig[],
+): string[] {
+  return unknownModelValues(values, buildKnownModelIndex(providers, combos));
+}
+
+/**
+ * Options for a restricted key with stale entries marked (P2-12): unknown
+ * entries stay listed (removing them silently would hide the key's real state)
+ * but are flagged so the picker can warn and the page can filter them out of
+ * any snippet. A wildcard is never an `unknown` snippet model even when its
+ * provider is gone.
+ */
+export function restrictedModelOptionsWithKnown(
+  key: { allowedModels?: string[] } | null,
+  providers: ProviderItem[],
+  combos: ComboConfig[],
+): CliModelOption[] {
+  const options = restrictedModelOptions(key);
+  if (options.length === 0) return options;
+  const unknown = new Set(
+    unknownCliModelValues(options.map((o) => o.value), providers, combos).map((v) => v.toLowerCase()),
+  );
+  return options.map((o) => (unknown.has(o.value.toLowerCase()) ? { ...o, unknown: true } : o));
+}
+
+/**
  * Keeps the current selection when it is still valid, else takes the first
  * concrete (non-wildcard) option. P1-11: a pattern is only kept if it is
  * literally what the user picked; it is never chosen automatically.
@@ -117,14 +162,89 @@ export function keyOptionLabel(key: {
   return `${key.name} — ${key.keyPreview}${restricted ? ` (${(key.allowedModels || []).length} models)` : ""}${disabled}`;
 }
 
-/** Case-insensitive search across the option id (not the "Combo:" label prefix). */
+/**
+ * One search token for `filterCliModels`: `term` must appear (case-insensitive
+ * substring), `-term` must not, `/pattern/flags` is a regular expression.
+ * A `/.../` token whose body does not compile falls back to a literal substring.
+ */
+export interface CliSearchTerm {
+  kind: "include" | "exclude" | "regex";
+  /** Literal text (lowercased for include/exclude) or the regex source. */
+  value: string;
+  regex?: RegExp;
+}
+
+/**
+ * Tokenises a CLI model search string. Whitespace separates terms; a term may
+ * be a quoted string (`"deepseek v4"`), a `/regex/` (optionally with flags), or
+ * a `-exclusion` (a `-` before `/regex/` also excludes). Invalid regexes fall
+ * back to a literal substring so a half-typed query still filters.
+ */
+export function splitCliSearchTerms(query: string): CliSearchTerm[] {
+  const raw = (query || "").trim();
+  if (!raw) return [];
+  // The regex branch allows escaped characters inside the body (`\/`, `\s`) so
+  // `/^openai\//` is one token rather than text plus a stray `/`.
+  const tokens = raw.match(/"[^"]*"|\/(?:\\.|[^/\s\\])+\/[a-z]*|\S+/g) || [];
+  const terms: CliSearchTerm[] = [];
+  for (const token of tokens) {
+    let text = token;
+    let exclude = false;
+    if (text.startsWith("-") && text.length > 1) {
+      exclude = true;
+      text = text.slice(1);
+    }
+    if (text.length >= 2 && text.startsWith("/") && text.lastIndexOf("/") > 0) {
+      const body = text.slice(1, text.lastIndexOf("/"));
+      const flags = text.slice(text.lastIndexOf("/") + 1).replace(/[^a-z]/g, "");
+      try {
+        terms.push({
+          kind: exclude ? "exclude" : "regex",
+          value: body,
+          regex: new RegExp(body, flags.includes("i") ? flags : `${flags}i`),
+        });
+        continue;
+      } catch {
+        // Unterminated / invalid pattern: treat it as text below.
+      }
+    }
+    if (text.startsWith('"') && text.endsWith('"') && text.length >= 2) text = text.slice(1, -1);
+    if (!text) continue;
+    terms.push({ kind: exclude ? "exclude" : "include", value: text.toLowerCase() });
+  }
+  return terms;
+}
+
+/**
+ * True when a model id satisfies every search term. The haystack is the id
+ * plus the part after its provider/combo namespace, so `70b` still matches
+ * `groq/llama-3.3-70b-versatile`.
+ */
+export function matchesCliSearch(option: CliModelOption, terms: CliSearchTerm[]): boolean {
+  const parts = splitModelValue(option.value, [], []);
+  const haystack = option.value.toLowerCase();
+  const modelPart = (parts.model || "").toLowerCase();
+  for (const term of terms) {
+    if (term.kind === "regex") {
+      const regex = term.regex!;
+      regex.lastIndex = 0;
+      if (!regex.test(option.value) && !(modelPart && regex.test(modelPart))) return false;
+    } else if (term.kind === "exclude") {
+      if (haystack.includes(term.value) || (modelPart && modelPart.includes(term.value))) return false;
+    } else if (!haystack.includes(term.value) && !(modelPart && modelPart.includes(term.value))) {
+      // The full id is the canonical match; a bare model substring also counts.
+      return false;
+    }
+  }
+  return true;
+}
+
+/**
+ * Case-insensitive search across the option id (not the "Combo:" label prefix).
+ * Supports `-exclusion` terms and `/regex/` patterns (P2-11).
+ */
 export function filterCliModels(options: CliModelOption[], query: string): CliModelOption[] {
-  const q = (query || "").trim().toLowerCase();
-  if (!q) return options;
-  // Reuse the tokenised search (supports "-exclusion" and /regex/) on the value.
-  return options.filter((o) => {
-    const parts = splitModelValue(o.value, [], []);
-    const haystack = `${o.value} ${parts.model}`.toLowerCase();
-    return q.split(/\s+/).every((term) => !term || haystack.includes(term));
-  });
+  const terms = splitCliSearchTerms(query);
+  if (terms.length === 0) return options;
+  return options.filter((o) => matchesCliSearch(o, terms));
 }

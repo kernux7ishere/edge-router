@@ -86,6 +86,17 @@ const GATEWAY_ENDPOINTS: Array<{
 
 const MODEL_PREVIEW_LIMIT = 8;
 
+/** clef-omni is served natively (POST /v1/decide), never through the chat cascade. */
+const DECIDE_PATH = "/v1/decide";
+const DECIDE_MODEL = "@cf/cloudflare/clef-omni";
+const DECIDE_BODY_SAMPLE = `{
+  "model": "@cf/cloudflare/clef-omni",
+  "state": "...",
+  "questions": {
+    "q1": { "type": "noul", "instructions": "..." }
+  }
+}`;
+
 function maskKey(fullKey: string): string {
   if (!fullKey || fullKey.length <= 10) return fullKey || "";
   return fullKey.slice(0, 6) + "•".repeat(Math.min(12, fullKey.length - 10)) + fullKey.slice(-4);
@@ -180,6 +191,9 @@ export default function EndpointPage() {
   // Confirm delete modal
   const [deleteTarget, setDeleteTarget] = useState<ApiKeyItem | null>(null);
   const [deleting, setDeleting] = useState(false);
+  // P2-10: a restricted key with no allowlist entry calls nothing; Save is
+  // blocked and needs an explicit confirm to save it anyway.
+  const [confirmEmptyAllowlist, setConfirmEmptyAllowlist] = useState(false);
 
   const loadAll = async () => {
     setLoading(true);
@@ -251,6 +265,7 @@ export default function EndpointPage() {
     setFormMonthlyBudget("");
     setFormRestricted(false);
     setFormAllowedModels(["*"]);
+    setConfirmEmptyAllowlist(false);
     setModalOpen(true);
   };
 
@@ -267,6 +282,7 @@ export default function EndpointPage() {
         ? (vk.allowedModels || []).filter((m) => m && m !== "*")
         : ["*"]
     );
+    setConfirmEmptyAllowlist(false);
     setModalOpen(true);
   };
 
@@ -304,6 +320,15 @@ export default function EndpointPage() {
     const allowedModels = formRestricted
       ? formAllowedModels.filter((m) => m && m !== "*")
       : ["*"];
+
+    // P2-10: a restricted key with an empty allowlist authorizes nothing. Block
+    // Save and require an explicit confirmation instead of silently creating a
+    // dead key.
+    if (formRestricted && allowedModels.length === 0 && !confirmEmptyAllowlist) {
+      setConfirmEmptyAllowlist(true);
+      notify("warning", t("endpoint.restrictedEmpty"));
+      return;
+    }
 
     // Warn (never silently drop) about allowlist entries that match no known
     // model or combo: they would never authorize anything.
@@ -348,6 +373,7 @@ export default function EndpointPage() {
         notify("success", "API key created");
       }
       setModalOpen(false);
+      setConfirmEmptyAllowlist(false);
       await loadAll();
     } catch (err: any) {
       notify("error", err.message || "Failed to save API key");
@@ -478,6 +504,75 @@ export default function EndpointPage() {
                 copiedLabel={t("common.copied")}
               />
             ))}
+          </div>
+        </div>
+      </Card>
+
+      {/* Decision endpoint (POST /v1/decide, clef-omni) */}
+      <Card
+        title={t("endpoint.decideTitle")}
+        subtitle={t("endpoint.decideDesc")}
+        icon="psychology"
+      >
+        <div className="flex flex-col gap-3">
+          <div className="flex flex-col gap-2">
+            <EndpointRow
+              label={t("endpoint.decidePath")}
+              path={DECIDE_PATH}
+              fullUrl={`${origin}${DECIDE_PATH}`}
+              icon="psychology"
+              iconClass="bg-fuchsia-500/10 text-fuchsia-500"
+              copiedId={copiedId}
+              onCopy={handleCopy}
+              copyLabel={t("common.copy")}
+              copiedLabel={t("common.copied")}
+            />
+            <div className="flex items-center justify-between gap-2.5 px-3 py-2.5 rounded-[10px] bg-surface-2/70 border border-border-subtle">
+              <div className="min-w-0">
+                <p className="text-xs font-semibold text-text-main">{t("endpoint.decideModel")}</p>
+                <code className="block text-[11px] sm:text-xs font-mono text-text-muted truncate">
+                  {DECIDE_MODEL}
+                </code>
+              </div>
+              <button
+                type="button"
+                onClick={() => handleCopy(DECIDE_MODEL, `model:${DECIDE_MODEL}`)}
+                className="inline-flex items-center gap-1 px-2 py-1 rounded-md text-xs font-medium text-text-muted hover:text-primary hover:bg-surface transition-colors shrink-0 cursor-pointer"
+                title={DECIDE_MODEL}
+              >
+                <span className="material-symbols-outlined text-[16px]">
+                  {copiedId === `model:${DECIDE_MODEL}` ? "check" : "content_copy"}
+                </span>
+                <span className="hidden sm:inline">
+                  {copiedId === `model:${DECIDE_MODEL}` ? t("common.copied") : t("common.copy")}
+                </span>
+              </button>
+            </div>
+          </div>
+
+          <div className="flex flex-col gap-1.5">
+            <div className="flex items-center justify-between">
+              <label className="text-sm font-medium text-text-main">{t("endpoint.decideBody")}</label>
+              <Button
+                size="xs"
+                variant="secondary"
+                icon={copiedId === DECIDE_PATH ? "check" : "content_copy"}
+                onClick={() => handleCopy(DECIDE_BODY_SAMPLE, DECIDE_PATH)}
+              >
+                {copiedId === DECIDE_PATH ? t("common.copied") : t("common.copy")}
+              </Button>
+            </div>
+            <pre className="max-h-56 overflow-auto rounded-xl border border-border-subtle bg-bg p-3 text-[11px] leading-relaxed font-mono text-text-main whitespace-pre-wrap break-all">
+              {DECIDE_BODY_SAMPLE}
+            </pre>
+          </div>
+
+          <div className="flex items-start gap-2 rounded-xl border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-xs text-amber-700 dark:text-amber-300">
+            <span className="material-symbols-outlined text-[16px] shrink-0">warning</span>
+            <div className="min-w-0 flex flex-col gap-1">
+              <span>{t("endpoint.decideKeyNote")}</span>
+              <span className="opacity-90">{t("endpoint.decideAuthNote")}</span>
+            </div>
           </div>
         </div>
       </Card>
@@ -769,6 +864,12 @@ export default function EndpointPage() {
           </>
         }
       >
+        {confirmEmptyAllowlist && formRestricted && (
+          <div className="mb-3 flex items-start gap-2 rounded-xl border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-xs text-amber-700 dark:text-amber-300">
+            <span className="material-symbols-outlined text-[16px] shrink-0">warning</span>
+            <span className="min-w-0 break-words">{t("endpoint.restrictedEmpty")}</span>
+          </div>
+        )}
         <div className="flex flex-col gap-4">
           <Input
             label={t("endpoint.keyName")}
@@ -819,6 +920,8 @@ export default function EndpointPage() {
             onChange={(next) => {
               setFormRestricted(next.restricted);
               setFormAllowedModels(next.allowedModels);
+              // Editing the allowlist invalidates the "save it anyway" confirm.
+              setConfirmEmptyAllowlist(false);
             }}
           />
         </div>

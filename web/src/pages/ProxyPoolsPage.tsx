@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { apiFetch, type ProxyPool, type ProxyPoolEntry } from "@web/lib/api";
 import { useI18n } from "@web/i18n";
+import { eventValue, type InputChangeEvent } from "@web/lib/formEvents";
 import { useToast } from "@web/lib/toast";
 import Card from "@web/components/ui/Card";
 import Button from "@web/components/ui/Button";
@@ -13,6 +14,8 @@ type ProbeResult = { okProbe: boolean; ip?: string; latencyMs?: number; error?: 
 type PoolDraft = { id?: string; name: string; enabled: boolean; entries: ProxyPoolEntry[] };
 
 const blankDraft = (): PoolDraft => ({ name: "", enabled: true, entries: [] });
+// An empty draft row is a slot for the admin to type into, never an entry: only
+// `savePool` (which drops empty URLs) turns rows into saved proxies.
 const newEntry = (): ProxyPoolEntry => ({
   id: crypto.randomUUID().replace(/-/g, "").slice(0, 10),
   url: "",
@@ -20,7 +23,20 @@ const newEntry = (): ProxyPoolEntry => ({
   enabled: true,
 });
 
-function hostOf(value: string): string {
+/** Redacts `scheme://user:password@` so a proxy URL is never rendered as a password left in plaintext. */
+export function maskProxyUrl(url: string): string {
+  const value = (url || "").trim();
+  try {
+    const parsed = new URL(value);
+    if (!parsed.username && !parsed.password) return value;
+    const credentials = parsed.username ? `${encodeURIComponent(parsed.username)}:••••` : "••••";
+    return `${parsed.protocol}//${credentials}@${parsed.host}`;
+  } catch {
+    return value.replace(/:\/\/([^/@]+)@/, "://••••@");
+  }
+}
+
+export function hostOf(value: string): string {
   try {
     const url = new URL(value);
     return `${url.protocol.replace(":", "")}://${url.hostname}${url.port ? `:${url.port}` : ""}`;
@@ -101,22 +117,41 @@ export default function ProxyPoolsPage() {
   const importBatch = () => {
     const lines = batchText.split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
     if (lines.length === 0) return;
-    const imported = lines.map((line, index) => {
-      // Accept one proxy URL per line, optionally followed by a label after a comma.
+    const imported: ProxyPoolEntry[] = [];
+    for (const line of lines) {
+      // Accept one proxy URL per line, optionally followed by a label after a
+      // comma; a blank URL is skipped instead of becoming a nameless row.
       const comma = line.indexOf(",");
       const url = (comma >= 0 ? line.slice(0, comma) : line).trim();
+      if (!url) continue;
       const label = comma >= 0 ? line.slice(comma + 1).trim() : "";
-      return { ...newEntry(), url, label: label || `Proxy ${index + 1}` };
-    });
-    setDraft((current) => ({ ...current, entries: [...current.entries, ...imported] }));
+      imported.push({ ...newEntry(), url, label: label || `Proxy ${imported.length + 1}` });
+    }
+    if (imported.length === 0) {
+      notify("warning", t("proxyPools.nothingImported"));
+      return;
+    }
+    // Drop existing empty placeholder rows: the imported proxies replace them.
+    setDraft((current) => ({
+      ...current,
+      entries: [...current.entries.filter((entry) => entry.url.trim()), ...imported],
+    }));
     setBatchText("");
-    notify("success", `Imported ${imported.length} proxy entr${imported.length === 1 ? "y" : "ies"}`);
+    notify("success", t("proxyPools.imported", { count: imported.length }));
   };
 
   const savePool = async () => {
-    const entries = draft.entries.filter((entry) => entry.url.trim());
+    const entries = draft.entries
+      .filter((entry) => entry.url.trim())
+      .map((entry) => ({ ...entry, url: entry.url.trim() }));
     if (!draft.name.trim()) {
-      notify("error", "Pool name is required");
+      notify("error", t("proxyPools.nameRequired"));
+      return;
+    }
+    // A pool without a proxy would silently fall back to every assigned
+    // provider's direct egress: require at least one real URL.
+    if (entries.length === 0) {
+      notify("warning", t("proxyPools.noEntries"));
       return;
     }
     setSavingPool(true);
@@ -244,7 +279,7 @@ export default function ProxyPoolsPage() {
             label="Relay URL"
             placeholder="https://relay.example.com/?url={url}"
             value={relayDraft}
-            onChange={(event) => setRelayDraft(event.target.value)}
+            onChange={(event: InputChangeEvent) => setRelayDraft(eventValue(event))}
           />
           <Button onClick={saveRelay} loading={savingRelay}>{t("common.save")}</Button>
           {relayUrl && <Badge variant="success" size="sm">{t("common.active")}</Badge>}
@@ -302,8 +337,8 @@ export default function ProxyPoolsPage() {
                     <div key={entry.id} className="flex flex-wrap items-center gap-2 rounded-lg border border-border-subtle bg-surface-2/60 p-3">
                       <span className="material-symbols-outlined text-text-muted">{entry.url.startsWith("socks") ? "vpn_lock" : "lan"}</span>
                       <div className="min-w-0 flex-1">
-                        <p className="text-sm font-medium text-text-main truncate">{entry.label || hostOf(entry.url)}</p>
-                        <p className="text-xs text-text-muted truncate">{hostOf(entry.url)} · {entry.url.split(":")[0]?.toUpperCase()}</p>
+                        <p className="text-sm font-medium text-text-main truncate">{entry.label || maskProxyUrl(entry.url)}</p>
+                        <p className="text-xs text-text-muted truncate">{maskProxyUrl(entry.url)} · {entry.url.split(":")[0]?.toUpperCase()}</p>
                       </div>
                       <Badge variant={entry.enabled ? "success" : "default"} size="sm">{entry.enabled ? t("common.enabled") : t("common.disabled")}</Badge>
                       {probe && <span className={`text-xs ${probe.okProbe ? "text-green-600" : "text-red-500"}`}>{probe.ip || probe.error || `${probe.latencyMs || 0} ms`}</span>}
@@ -328,15 +363,15 @@ export default function ProxyPoolsPage() {
 
       <Modal isOpen={modalOpen} onClose={() => setModalOpen(false)} title={draft.id ? "Edit Proxy Pool" : "Add Proxy Pool"} size="2xl">
         <div className="flex flex-col gap-4 max-h-[75vh] overflow-y-auto pr-1">
-          <Input label="Pool name" placeholder="My pool" value={draft.name} onChange={(event) => setDraft((current) => ({ ...current, name: event.target.value }))} />
+          <Input label="Pool name" placeholder="My pool" value={draft.name} onChange={(event: InputChangeEvent) => setDraft((current) => ({ ...current, name: eventValue(event) }))} />
           <Toggle checked={draft.enabled} onChange={(enabled) => setDraft((current) => ({ ...current, enabled }))} label="Pool enabled" description="Disable a pool temporarily without deleting its entries." />
           <div className="flex flex-col gap-2">
             <div className="flex items-center justify-between gap-2"><h3 className="text-sm font-semibold text-text-main">Proxy entries</h3><Button size="sm" variant="secondary" icon="add" onClick={() => setDraft((current) => ({ ...current, entries: [...current.entries, newEntry()] }))}>Add proxy</Button></div>
             <p className="text-xs text-text-muted">Examples: http://user:password@host:8080 · socks5://user:password@host:1080 · socks5h://user:password@host:1080</p>
             {draft.entries.map((entry) => (
               <div key={entry.id} className="grid gap-2 rounded-xl border border-border-subtle bg-surface-2/40 p-3 md:grid-cols-[1fr_1fr_auto_auto] md:items-end">
-                <Input label="Proxy URL" placeholder="socks5h://user:password@host:1080" value={entry.url} onChange={(event) => updateEntry(entry.id, { url: event.target.value })} />
-                <Input label="Label (optional)" placeholder="Label" value={entry.label || ""} onChange={(event) => updateEntry(entry.id, { label: event.target.value })} />
+                <Input label="Proxy URL" placeholder="socks5h://user:password@host:1080" value={entry.url} onChange={(event: InputChangeEvent) => updateEntry(entry.id, { url: eventValue(event) })} />
+                <Input label="Label (optional)" placeholder="Label" value={entry.label || ""} onChange={(event: InputChangeEvent) => updateEntry(entry.id, { label: eventValue(event) })} />
                 <Toggle checked={entry.enabled} onChange={(enabled) => updateEntry(entry.id, { enabled })} label="Enabled" size="sm" />
                 <Button size="sm" variant="ghost" icon="delete" onClick={() => removePoolEntry(entry.id)} aria-label="Remove proxy" />
               </div>
@@ -344,11 +379,11 @@ export default function ProxyPoolsPage() {
           </div>
           <div className="rounded-xl border border-border-subtle p-3">
             <div className="flex items-center justify-between gap-2"><h3 className="text-sm font-semibold text-text-main">Batch import</h3><span className="text-xs text-text-muted">one URL per line; optional label after comma</span></div>
-            <textarea className="mt-2 min-h-24 w-full rounded-lg border border-border-subtle bg-surface-2 p-3 text-sm text-text-main outline-none focus:border-brand-500/40" placeholder={'socks5h://user:password@host:1080, Proxy 1\nhttp://user:password@host:8080, Proxy 2'} value={batchText} onChange={(event) => setBatchText(event.target.value)} />
+            <textarea className="mt-2 min-h-24 w-full rounded-lg border border-border-subtle bg-surface-2 p-3 text-sm text-text-main outline-none focus:border-brand-500/40" placeholder={'socks5h://user:password@host:1080, Proxy 1\nhttp://user:password@host:8080, Proxy 2'} value={batchText} onChange={(event: InputChangeEvent) => setBatchText(eventValue(event))} />
             <Button className="mt-2" size="sm" variant="secondary" icon="playlist_add" onClick={importBatch} disabled={!batchText.trim()}>Import entries</Button>
           </div>
           <div className="flex gap-2 pt-1">
-            <Button onClick={() => void savePool()} loading={savingPool} fullWidth>{t("common.save")}</Button>
+            <Button onClick={() => void savePool()} loading={savingPool} disabled={!draft.name.trim() || !draft.entries.some((entry) => entry.url.trim())} fullWidth>{t("common.save")}</Button>
             <Button onClick={() => setModalOpen(false)} variant="ghost" fullWidth>{t("common.cancel")}</Button>
           </div>
         </div>

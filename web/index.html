@@ -14,12 +14,19 @@
     />
     <script>
       // Theme preference is stored as "light" | "dark"; absent means "follow system".
+      // P2-26: with no stored value, follow prefers-color-scheme here so system-dark
+      // users do not get a white flash before React mounts and applies the theme.
       (function () {
         try {
           var saved = localStorage.getItem("edge_router_theme");
+          var dark =
+            saved === "dark" ||
+            (saved !== "light" &&
+              !!window.matchMedia &&
+              window.matchMedia("(prefers-color-scheme: dark)").matches);
           var scheme = saved === "light" || saved === "dark" ? saved : "light dark";
           document.querySelector('meta[name="color-scheme"]').content = scheme;
-          if (saved === "dark") document.documentElement.classList.add("dark");
+          if (dark) document.documentElement.classList.add("dark");
         } catch (e) {}
       })();
     </script>

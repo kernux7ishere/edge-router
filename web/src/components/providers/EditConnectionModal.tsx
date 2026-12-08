@@ -99,7 +99,11 @@ export default function EditConnectionModal({
   const handleSave = async () => {
     setSaving(true);
     try {
-      const parsedPriority = Math.max(1, Number.parseInt(priority, 10) || 1);
+      // P2-4: clamp to the highest valid slot (the connection count); `max` on
+      // the input is only a hint the browser does not enforce on typed input.
+      const rawPriority = Number.parseInt(priority, 10) || 1;
+      const highest = Math.max(1, maxPriority ?? rawPriority);
+      const parsedPriority = Math.min(highest, Math.max(1, rawPriority));
       const poolChanged = proxyPoolId.trim() !== initialProxyPoolId;
       await apiFetch(`/api/admin/providers/${encodeURIComponent(providerId)}/keys`, {
         method: "PATCH",
@@ -152,6 +156,7 @@ export default function EditConnectionModal({
           max={maxPriority}
           value={priority}
           onChange={(e) => setPriority(e.target.value)}
+          hint={maxPriority ? t("providers.priorityHint", { max: Math.max(1, maxPriority) }) : undefined}
         />
 
   <Select
