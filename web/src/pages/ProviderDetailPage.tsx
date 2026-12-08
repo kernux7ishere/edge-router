@@ -7,6 +7,7 @@ import {
   type AntigravityStatusResponse,
   type ModelTestResult,
   type ProviderCredentialItem,
+  type ProviderEgressInfo,
   type ProviderItem,
   type ProxyPool,
   type SearchConfigResponse,
@@ -82,6 +83,10 @@ export default function ProviderDetailPage({
   const [proxyUrl, setProxyUrl] = useState("");
   const [savingEndpoint, setSavingEndpoint] = useState(false);
   const [savingProxy, setSavingProxy] = useState(false);
+  // Egress (per-provider Durable Object routing)
+  const [egressMode, setEgressMode] = useState<"direct" | "do">("direct");
+  const [egressRegion, setEgressRegion] = useState("wnam");
+  const [savingEgress, setSavingEgress] = useState(false);
   const [confirmDeleteProvider, setConfirmDeleteProvider] = useState(false);
   const [refreshingIcon, setRefreshingIcon] = useState(false);
 
@@ -206,6 +211,13 @@ export default function ProviderDetailPage({
     () => config?.providers.find((p) => p.id === providerId) || null,
     [config, providerId]
   );
+
+  // Seed the Egress picker from the provider entry (defaults when unset).
+  useEffect(() => {
+    if (!provider?.egress) return;
+    setEgressMode(provider.egress.mode ?? provider.egress.effective.mode);
+    setEgressRegion(provider.egress.region ?? provider.egress.effective.region);
+  }, [provider?.id, provider?.egress]);
 
   const modelStates = config?.modelStates || {};
 
@@ -432,6 +444,35 @@ export default function ProviderDetailPage({
       notify("error", err.message || "Failed to reset endpoint");
     } finally {
       setSavingEndpoint(false);
+    }
+  };
+
+  const handleSaveEgress = async () => {
+    if (!provider) return;
+    setSavingEgress(true);
+    try {
+      const result = await apiFetch<{ egress: ProviderEgressInfo }>(
+        `/api/admin/providers/${encodeURIComponent(provider.id)}/egress`,
+        {
+          method: "POST",
+          body: JSON.stringify({ mode: egressMode, region: egressMode === "do" ? egressRegion : undefined }),
+        },
+      );
+      setConfig((current) =>
+        current
+          ? {
+              ...current,
+              providers: current.providers.map((p) =>
+                p.id === provider.id ? { ...p, egress: result.egress } : p,
+              ),
+            }
+          : current,
+      );
+      notify("success", t("providers.egress.saved"));
+    } catch (err: any) {
+      notify("error", err.message || t("providers.egress.saved"));
+    } finally {
+      setSavingEgress(false);
     }
   };
 
@@ -1713,6 +1754,75 @@ export default function ProviderDetailPage({
                 ) : null}
               </div>
               <p className="text-xs text-text-muted">Connections can inherit this assignment, select their own pool, or force direct egress.</p>
+            </div>
+          </details>
+
+          {/* Egress (per-provider Durable Object routing) */}
+          <details className="pt-4 border-t border-border-subtle" data-config-section="egress-do">
+            <summary className="flex cursor-pointer select-none items-center justify-between gap-2 text-sm font-semibold text-text-main [&::-webkit-details-marker]:hidden">
+              <span>{t("providers.egress.title")}</span>
+              <span className="material-symbols-outlined text-[18px] text-text-muted" aria-hidden="true">
+                expand_more
+              </span>
+            </summary>
+            <div className="flex flex-col gap-3 pt-3">
+              <label className="flex flex-col gap-1.5 text-sm text-text-main">
+                <span className="font-medium">{t("providers.egress.mode")}</span>
+                <select
+                  value={egressMode}
+                  onChange={(event) => setEgressMode(event.target.value as "direct" | "do")}
+                  className="w-full py-2.5 px-3 text-sm bg-surface-2 border border-transparent rounded-[10px] text-text-main focus:outline-none focus:ring-2 focus:ring-brand-500/30"
+                  data-egress-mode
+                >
+                  <option value="direct">{t("providers.egress.direct")}</option>
+                  <option value="do">{t("providers.egress.do")}</option>
+                </select>
+              </label>
+              {egressMode === "do" && (
+                <label className="flex flex-col gap-1.5 text-sm text-text-main">
+                  <span className="font-medium">{t("providers.egress.region")}</span>
+                  <select
+                    value={egressRegion}
+                    onChange={(event) => setEgressRegion(event.target.value)}
+                    className="w-full py-2.5 px-3 text-sm bg-surface-2 border border-transparent rounded-[10px] text-text-main focus:outline-none focus:ring-2 focus:ring-brand-500/30"
+                    data-egress-region
+                  >
+                    {(provider.egress?.regions || [egressRegion]).map((region) => (
+                      <option key={region} value={region}>
+                        {region}
+                      </option>
+                    ))}
+                  </select>
+                  <span className="text-xs text-text-muted">{t("providers.egress.regionHint")}</span>
+                </label>
+              )}
+              <div className="flex flex-wrap items-center gap-2">
+                <Button
+                  size="sm"
+                  loading={savingEgress}
+                  onClick={handleSaveEgress}
+                  disabled={
+                    provider.egress
+                      ? egressMode === (provider.egress.mode ?? provider.egress.effective.mode) &&
+                        (egressMode !== "do" ||
+                          egressRegion === (provider.egress.region ?? provider.egress.effective.region))
+                      : false
+                  }
+                >
+                  {t("common.save")}
+                </Button>
+                {provider.egress && (
+                  <Badge variant="default" size="sm">
+                    {t("providers.egress.current", {
+                      value:
+                        provider.egress.effective.mode === "do"
+                          ? `do-${provider.egress.effective.region}`
+                          : "direct",
+                    })}
+                  </Badge>
+                )}
+              </div>
+              <p className="text-xs text-text-muted">{t("providers.egress.hint")}</p>
             </div>
           </details>
 

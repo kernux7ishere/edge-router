@@ -261,12 +261,22 @@ export interface ProxyAssignment {
   strategy: "none" | "round-robin" | "random";
 }
 
+export interface ProviderEgressInfo {
+  /** Stored setting (`null` = the historical default applies). */
+  mode: "direct" | "do" | null;
+  region: string | null;
+  /** What a request to this provider actually does today. */
+  effective: { mode: "direct" | "do"; region: string };
+  regions: string[];
+}
+
 export interface ProviderItem {
   id: string;
   name: string;
   isBuiltIn: boolean;
   enabled: boolean;
   keyStrategy?: "priority" | "round-robin" | "random" | "least-used";
+  egress?: ProviderEgressInfo;
   baseUrl: string;
   defaultBaseUrl: string;
   hasCustomEndpoint: boolean;

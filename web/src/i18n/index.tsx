@@ -296,6 +296,17 @@ const EN = {
   "providers.keyStrategy.leastUsed": "Least used",
   "providers.keyStrategy.saved": "Key rotation strategy saved",
   "providers.keyStrategy.hint": "How multiple API keys for this provider are chosen per request.",
+  "providers.egress.title": "Egress",
+  "providers.egress.mode": "How this provider reaches the internet",
+  "providers.egress.direct": "Direct (from the Worker)",
+  "providers.egress.do": "Egress Durable Object",
+  "providers.egress.region": "Region",
+  "providers.egress.regionHint":
+  "Cloudflare location hint for the Durable Object. One location per provider keeps the egress IP stable.",
+  "providers.egress.current": "Effective: {value}",
+  "providers.egress.saved": "Egress setting saved",
+  "providers.egress.hint":
+  "Providers the host geo-blocks (e.g. Gemini) go through a pass-through Durable Object. A Proxy Pool / relay still takes precedence. Leave the default unless you know you need the change.",
   "providers.proxyLabel": "Egress Relay URL (advanced)",
   "providers.proxyHint":
   "Advanced per-provider override. Use a specific relay when the host blocks Cloudflare egress (e.g. Google Gemini \"User location is not supported\"). Prefer Proxy Pool Assignment above. Relay URL, optionally with {url}, e.g. https://relay.example.com/?url={url}.",
@@ -723,6 +734,17 @@ const VI: Record<TranslationKey, string> = {
   "providers.keyStrategy.leastUsed": "Ít dùng nhất",
   "providers.keyStrategy.saved": "Đã lưu chiến lược xoay key",
   "providers.keyStrategy.hint": "Cách chọn giữa nhiều API key của provider này cho mỗi request.",
+  "providers.egress.title": "Egress",
+  "providers.egress.mode": "Cách provider này ra internet",
+  "providers.egress.direct": "Trực tiếp (từ Worker)",
+  "providers.egress.do": "Durable Object egress",
+  "providers.egress.region": "Khu vực",
+  "providers.egress.regionHint":
+  "Location hint của Cloudflare cho Durable Object. Một vị trí cố định cho mỗi provider giữ IP egress ổn định.",
+  "providers.egress.current": "Hiệu lực: {value}",
+  "providers.egress.saved": "Đã lưu cấu hình egress",
+  "providers.egress.hint":
+  "Provider bị chặn theo vùng (ví dụ Gemini) đi qua Durable Object. Proxy Pool / relay vẫn ưu tiên hơn. Giữ mặc định trừ khi bạn thực sự cần đổi.",
   "providers.proxyLabel": "URL relay (egress, nâng cao)",
   "providers.proxyHint":
   "Ghi đè nâng cao theo nhà cung cấp. Dùng relay riêng khi host chặn IP Cloudflare (ví dụ Google Gemini báo \"User location is not supported\"). Nên dùng Gán Proxy Pool ở trên. URL relay, có thể dùng {url}, ví dụ https://relay.example.com/?url={url}.",
