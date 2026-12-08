@@ -352,6 +352,9 @@ async function addUsage(
     addPending(state.pending, delta);
 
     // Inside the window: keep accumulating, the next allowed write flushes it.
+    // The first delta of an isolate is written immediately (`lastWrite === 0`):
+    // a cold isolate must not hold the very first request for 30 s, which made
+    // a fresh read see "not recorded" right after the request.
     if (state.lastWrite !== 0 && now - state.lastWrite < USAGE_WRITE_WINDOW_MS) continue;
     writes.push(writePending(kv, scope, periodType, state));
   }
