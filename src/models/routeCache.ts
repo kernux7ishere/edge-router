@@ -138,6 +138,32 @@ export function isNegativeCached(name: string, now: number = Date.now()): boolea
  * (`?kind=chat,decision`); `all` hides decision/rerank, as compiled. An unknown
  * value yields `null` (caller falls back to the legacy catalog).
  */
+/**
+ * Singular/plural and alternative API names for one list. `/v1/models?kind=`
+ * is documented with the plural names (`embeddings`, `images`, …) while clients
+ * commonly send the singular; both must return the same models.
+ */
+const KIND_ALIASES: Record<string, ListEndpoint> = {
+  embedding: "embedding",
+  embeddings: "embedding",
+  embed: "embedding",
+  image: "image",
+  images: "image",
+  stt: "stt",
+  transcription: "stt",
+  transcriptions: "stt",
+  speech_to_text: "stt",
+  tts: "tts",
+  speech: "tts",
+  text_to_speech: "tts",
+  decision: "decision",
+  decisions: "decision",
+  rerank: "rerank",
+  reranking: "rerank",
+  chat: "chat",
+  all: "all",
+};
+
 export function parseListKinds(raw: string | null | undefined): ListEndpoint[] | null {
   const value = (raw || "").trim().toLowerCase();
   if (!value || value === "all") return ["all"];
@@ -148,9 +174,12 @@ export function parseListKinds(raw: string | null | undefined): ListEndpoint[] |
   if (parts.length === 0) return ["all"];
   const out: ListEndpoint[] = [];
   for (const part of parts) {
-    if (!(LIST_ENDPOINTS as readonly string[]).includes(part)) return null;
-    if (part !== "all" && !out.includes(part as ListEndpoint)) out.push(part as ListEndpoint);
-    if (part === "all") return ["all"];
+    const kind = (LIST_ENDPOINTS as readonly string[]).includes(part)
+      ? (part as ListEndpoint)
+      : KIND_ALIASES[part];
+    if (!kind) return null;
+    if (kind === "all") return ["all"];
+    if (!out.includes(kind)) out.push(kind);
   }
   return out;
 }
@@ -188,6 +217,10 @@ export async function buildModelsBodyForKinds(
 ): Promise<string> {
   if (kinds.length === 1) return buildModelsBody(kv, kinds[0], ctx, now);
   const seen = new Map<string, string>();
+  const freq = new Map<string, number>();
+  // Frequency-ordered merge: a model present in every requested list comes
+  // first, so the endpoint's per-list cap (see `getModelList`) never keeps a
+  // shared model out while a kind-unique one survives.
   for (const kind of kinds) {
     const list = await getModelList(kv, kind, ctx, now);
     let entries: unknown;
@@ -201,10 +234,11 @@ export async function buildModelsBodyForKinds(
       if (typeof frag !== "string") continue;
       const id = frag.includes('"id":"') ? frag.slice(frag.indexOf('"id":"') + 6).split('"')[0] : frag;
       seen.set(id, frag);
+      freq.set(id, (freq.get(id) ?? 0) + 1);
     }
   }
   const data = Array.from(seen.keys())
-    .sort()
+    .sort((a, b) => (freq.get(b) ?? 0) - (freq.get(a) ?? 0) || a.localeCompare(b))
     .map((id) => seen.get(id)!)
     .join(",");
   return `{"object":"list","data":[${data}]}`;
@@ -289,7 +323,8 @@ export function filterCompiledModelsForPrincipal(
   },
 ): string {
   const body = input.trim();
-  // Accept either the stored array or an already built list body.
+  // Accept either the stored array (`…model:list:*`) or an already built
+  // `{"object":"list","data":[…]}` body.
   const isList = body.startsWith("{");
   let entries: unknown;
   try {
@@ -385,6 +420,25 @@ export function filterCompiledModelsForPrincipal(
 }
 
 /** Returns the ready `/v1/models` body for an endpoint (60 s isolate cache). */
+/**
+ * Stored `model:list:*` values are JSON arrays of fragments. Older keys stored
+ * the ready-made `{"object":"list","data":[…]}` body; both shapes must yield
+ * the array text every reader expects.
+ */
+export function normalizeStoredList(raw: string | null | undefined): string {
+  let body = typeof raw === "string" && raw.trim() ? raw.trim() : "[]";
+  if (body.startsWith("{")) {
+    try {
+      const parsed = JSON.parse(body) as { data?: unknown };
+      if (Array.isArray(parsed.data)) body = JSON.stringify(parsed.data);
+      else body = "[]";
+    } catch {
+      body = "[]";
+    }
+  }
+  return body;
+}
+
 export async function getModelList(
   kv: DictKv | undefined,
   endpoint: ListEndpoint,
@@ -399,7 +453,7 @@ export async function getModelList(
   const task = (async () => {
     try {
       const raw = await kv.get(`${LIST_PREFIX}${endpoint}`);
-      const body = typeof raw === "string" && raw ? raw : "[]";
+      const body = normalizeStoredList(raw);
       listCache.set(endpoint, { body, expires: Date.now() + LIST_TTL_MS });
       return body;
     } catch {

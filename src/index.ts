@@ -51,6 +51,7 @@ import {
   parseListKinds,
 } from "./models/routeCache";
 import { readSynced } from "./models/compile";
+import { getMany } from "./models/kvBatch";
 import { fromBase64, getStoredProviderIcon } from "./admin/providerIcons";
 import { APP_VERSION, APP_COMMIT_SHA, APP_BUILD_TIME } from "./config/version";
 import { BUILD_COMMIT_FULL } from "./config/buildInfo";
@@ -131,7 +132,8 @@ async function resolveUsableProviders(
   try {
     const read = async (keys: string[]) => {
       if (keys.length === 0) return new Map<string, string | null>();
-      return kv.get(keys, "text");
+      // ≤ 100 keys per KV bulk call (GET_BULK limit).
+      return getMany(kv, keys);
     };
     const first = await read(candidates.map((id) => `credentials_${normalizeProviderId(id)}`));
     for (const id of candidates) {
@@ -235,6 +237,11 @@ app.use("/v1/*", async (c, next) => {
 // null for every request it does not own, and those fall through to the legacy
 // handlers below unchanged.
 app.use("/v1/*", async (c, next) => {
+  // `/v1/decisions` has its own handler below: it wraps the upstream answer in
+  // the `{object:"decision",model,decision,latency_ms}` envelope. Letting the
+  // generic routed pass-through answer first would leak the raw upstream body
+  // (the live symptom: `{…answers,usage}` with no `object`/`decision`).
+  if (c.req.path === "/v1/decisions") return next();
   const routed = await handleRoutedRequest(c as any);
   if (routed) return routed;
   return next();
@@ -345,6 +352,9 @@ app.get("/v1/models", async (c) => {
     const synced = await readSynced(kv);
     const raw = synced ? await kv.get(`model:list:${kinds[0]}`) : null;
     if (raw !== null) {
+      // Singular/plural aliases (`?kind=embedding` vs `embeddings`) resolve to
+      // the same list; singletons merge several lists (frequency order so the
+      // shared models survive the per-list cap).
       let body = await buildModelsBodyForKinds(kv, kinds, ctxWaiter);
       const viewer = c.get("principal") as import("./admin/auth").AuthPrincipal | null | undefined;
       // Only a restricted virtual key sees a filtered list: the master token is
@@ -731,9 +741,6 @@ app.post("/v1/web/fetch", async (c) => {
 // decision model through its compiled route). `/v1/decide` was removed.
 app.post("/v1/decisions", async (c) => handleDecisions(c as never));
 
-/** Kept for existing imports; the values live with the handler. */
-export { MAX_DECISIONS_BODY_BYTES as MAX_DECIDE_BODY_BYTES, MAX_DECISIONS_STATE_BYTES as MAX_DECIDE_STATE_BYTES } from "./decisions/route";
-
 /**
  * Images/audio predate the cascade and never saw the principal: gate them like
  * the routed endpoints (allowlist + RPM + budget) so a restricted key cannot
@@ -1040,6 +1047,12 @@ app.all("*", async (c) => {
   }
   return c.text("EdgeRouter API", 200);
 });
+
+// Kept for existing imports (`tests/decide-size-limits.test.ts`); the values
+// live with the handler. A *type-only* re-export keeps the Workers entrypoint
+// exporting only `default` and `EgressDO` — a value re-export made workerd treat
+// the constant as another entrypoint ("Incorrect type for map entry").
+export type { MAX_DECISIONS_BODY_BYTES as MAXDecideBodyBytes } from "./decisions/route";
 
 // Workers entrypoint: the Hono app (with `request()` for tests) plus the
 // EgressDO class the `EGRESS` binding in wrangler.toml points at.
