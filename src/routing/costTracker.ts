@@ -4,6 +4,7 @@ import { getProviderConfig } from "@/config/providers";
 import { normalizeProviderId } from "@/config/providerAliases";
 import { meterSseUsage, type StreamUsageSummary } from "@/routing/streamUsage";
 import { withRateLimit } from "@/routing/rateLimiter";
+import { getMany } from "@/models/kvBatch";
 
 /**
  * Cost tracking and budget enforcement using Cloudflare KV.
@@ -83,7 +84,9 @@ async function readUsageTotal(
   } catch {
     // No `list` support: the base key alone.
   }
-  const values = await kv.get([...names]);
+  // ≤ 100 keys per KV bulk call (GET_BULK limit): a busy period can have more
+  // shards than that, and an over-long batch throws every usage read away.
+  const values = await getMany(kv as never, [...names]);
   if (values instanceof Map) {
     for (const raw of values.values()) addRecord(record, raw);
   } else {

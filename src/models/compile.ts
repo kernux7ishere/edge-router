@@ -19,6 +19,8 @@
 
 import { classifyModel } from "./classify";
 import { canonicalId, routeGroup } from "./normalize";
+import { getMany } from "./kvBatch";
+import { normalizeStoredList } from "./routeCache";
 import {
   DICT_MAX_TARGETS,
   patchMetaMap,
@@ -459,7 +461,7 @@ export async function patchLists(
     const stored = listValues.get(`${LIST_PREFIX}${endpoint}`) || "[]";
     let entries: string[] = [];
     try {
-      const parsed: unknown = JSON.parse(stored);
+      const parsed: unknown = JSON.parse(normalizeStoredList(stored));
       if (Array.isArray(parsed)) entries = parsed.filter((item): item is string => typeof item === "string");
     } catch {
       entries = [];
@@ -471,7 +473,7 @@ export async function patchLists(
   const changed: ListEndpoint[] = [];
   for (const endpoint of LIST_ENDPOINTS) {
     if (endpoint === "chat") continue;
-    const stored = listValues.get(`${LIST_PREFIX}${endpoint}`) || null;
+    const stored = listValues.get(`${LIST_PREFIX}${endpoint}`) ?? null;
     const touched = routes.some(([, route]) => (route.k & LIST_BITS[endpoint]) !== 0);
     if (!touched && !(deleted.size > 0 && stored !== null)) continue;
 
@@ -489,7 +491,7 @@ export async function patchLists(
       .map(([, frag]) => frag);
     live.set(endpoint, next);
     const nextJson = JSON.stringify(next);
-    if (nextJson === (stored || "[]")) continue;
+    if (nextJson === normalizeStoredList(stored)) continue;
     if (kv) await kv.put(`${LIST_PREFIX}${endpoint}`, nextJson);
     writes.push(endpoint);
     changed.push(endpoint);
@@ -798,8 +800,10 @@ export async function compileTargets(
   for (const name of touchedNames) {
     for (const member of groups[name] || []) routeNames.add(`${member.p}/${member.u}`);
   }
+  // ≤ 100 keys per KV bulk call (GET_BULK limit): a big provider's first
+  // compile touches more route names than that.
   const routeValues = kv
-    ? await kv.get(Array.from(routeNames).map((n) => `${ROUTE_PREFIX}${n}`), "text")
+    ? await getMany(kv, Array.from(routeNames).map((n) => `${ROUTE_PREFIX}${n}`))
     : new Map<string, string | null>();
 
   const routeWrites: Array<[string, string]> = [];
