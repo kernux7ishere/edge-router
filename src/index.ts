@@ -15,6 +15,7 @@ import { applyContextCompression } from "./compression/pipeline";
 import { applyModalityBridge } from "./modality/bridge";
 import { dispatchWithCascade, isRequestModelAllowed } from "./routing/cascade";
 import { getProviderCredentials } from "./routing/keyPool";
+import { normalizeProviderId } from "./config/providerAliases";
 import { envHasUsableCredential, KEYLESS_PROVIDERS as KEYLESS_PROVIDER_IDS } from "./routing/credentialHealth";
 
 import { registerCustomProvider } from "./config/providers";
@@ -59,7 +60,6 @@ import {
   getAdminConfig,
   getAdminConfigShared,
   getAntigravityOAuthCredentials,
-  getStoredProviderCredentials,
 } from "./admin/store";
 import { hasGatewayFields, rawBodyMayNeedLiteCompression } from "./routing/rawBody";
 import { prepareChatRequestBody } from "./routing/largeBody";
@@ -85,6 +85,96 @@ function safeExecutionCtx(c: any): ExecutionContext | undefined {
   } catch {
     return undefined;
   }
+}
+
+/**
+ * Provider ids that can actually serve a request right now: enabled, and either
+ * keyless or holding at least one credential (stored + enabled, or env).
+ *
+ * Uses ONE batched KV read of `credentials_<id>` (plus a second one for the
+ * legacy `keys_` fallback of ids that had no `credentials_` value), then the
+ * `getProviderCredentials` cache otherwise, instead of 2 reads × N.
+ */
+async function resolveUsableProviders(
+  env: EnvBindings,
+  providerStates: Record<string, { enabled: boolean }> | undefined,
+  providerIds: string[],
+): Promise<Set<string>> {
+  const usable = new Set<string>();
+  const candidates: string[] = [];
+  for (const providerId of providerIds) {
+    if (providerStates?.[providerId]?.enabled === false) continue;
+    if (KEYLESS_PROVIDERS.has(providerId)) {
+      usable.add(providerId);
+      continue;
+    }
+    candidates.push(providerId);
+  }
+  const kv = env.OMNI_KEYS as unknown as
+    | { get(keys: string[], type?: "text"): Promise<Map<string, string | null>> }
+    | undefined;
+  if (!kv || candidates.length === 0) {
+    for (const providerId of candidates) {
+      const credentials = await getProviderCredentials(env, providerId).catch(() => []);
+      if (credentials.length > 0) usable.add(providerId);
+    }
+    return usable;
+  }
+
+  const stored = new Map<string, string | null>();
+  try {
+    const read = async (keys: string[]) => {
+      if (keys.length === 0) return new Map<string, string | null>();
+      return kv.get(keys, "text");
+    };
+    const first = await read(candidates.map((id) => `credentials_${normalizeProviderId(id)}`));
+    for (const id of candidates) {
+      const value = first.get(`credentials_${normalizeProviderId(id)}`) ?? first.get(`credentials_${id}`);
+      if (value) stored.set(id, value);
+    }
+    // Legacy `keys_` fallback only for ids without a `credentials_` value.
+    const missing = candidates.filter((id) => !stored.has(id));
+    const legacy = await read(missing.map((id) => `keys_${normalizeProviderId(id)}`));
+    for (const id of missing) {
+      const value = legacy.get(`keys_${normalizeProviderId(id)}`) ?? legacy.get(`keys_${id}`);
+      if (value) stored.set(id, value);
+    }
+  } catch {
+    // Batch read failed: same answer via the per-provider cached path below.
+  }
+
+  for (const providerId of candidates) {
+    // Cached credentials (stored + env) answer first; the 30 s TTL means a
+    // provider already resolved in this isolate costs no KV read.
+    const credentials = await getProviderCredentials(env, providerId).catch(() => []);
+    if (credentials.length > 0) {
+      usable.add(providerId);
+      continue;
+    }
+    // getProviderCredentials also includes environment keys, so an env key
+    // counts as usable even when every stored credential is disabled.
+    if (envHasUsableCredential(providerId, credentialEntriesFromKv(stored.get(providerId)), false)) {
+      usable.add(providerId);
+    }
+  }
+  return usable;
+}
+
+/** Parses a batched KV credential value into `{ enabled }` entries. */
+function credentialEntriesFromKv(raw: string | null | undefined): Array<{ enabled?: boolean }> {
+  if (!raw) return [];
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (Array.isArray(parsed)) {
+      return parsed.filter(
+        (item): item is { enabled?: boolean } => Boolean(item) && typeof item === "object",
+      );
+    }
+  } catch {
+    // Not the JSON format: the legacy value is a comma-separated key list.
+    return raw.split(",").map((apiKey) => ({ apiKey, enabled: true })).filter((e) => "apiKey" in e);
+  }
+  return [];
 }
 
 // Restrict admin CORS to same-origin
@@ -246,24 +336,7 @@ app.get("/v1/models", async (c) => {
   // The check runs before the per-key filter: a restricted key should still see
   // the models it is allowed to use, and only the routability is global.
   const providerIds = Array.from(new Set(listAllAvailableModels(adminCfg).map((m) => m.providerId)));
-  const usable = new Set<string>();
-  await Promise.all(
-    providerIds.map(async (providerId) => {
-      if (adminCfg.providerStates?.[providerId]?.enabled === false) return;
-      if (KEYLESS_PROVIDERS.has(providerId)) {
-        usable.add(providerId);
-        return;
-      }
-      const [credentials, stored] = await Promise.all([
-        getProviderCredentials(c.env, providerId).catch(() => []),
-        getStoredProviderCredentials(c.env, providerId).catch(() => []),
-      ]);
-      // getProviderCredentials also includes environment keys, so an env key
-      // counts as usable even when every stored credential is disabled.
-      if (credentials.length > 0) usable.add(providerId);
-      else if (envHasUsableCredential(providerId, stored, false)) usable.add(providerId);
-    })
-  );
+  const usable = await resolveUsableProviders(c.env, adminCfg.providerStates, providerIds);
   const visibleModels = listAllAvailableModels(adminCfg)
     .filter((m) => !principal || isModelAllowed(principal, m.modelId, m.providerId))
     .filter((m) => usable.has(m.providerId));
@@ -526,6 +599,18 @@ app.post("/v1/web/fetch", async (c) => {
 
 // POST /v1/decide — decision models (clef-omni) via the native Workers AI
 // binding. No cascade: the model exists on this provider only.
+/** Largest `/v1/decide` body accepted (bytes); the state field has its own cap. */
+export const MAX_DECIDE_BODY_BYTES = 256 * 1024;
+export const MAX_DECIDE_STATE_BYTES = 64 * 1024;
+
+/** 413 in the OpenAI error shape. */
+function bodyTooLarge(message: string, limitBytes: number): Response {
+  return Response.json(
+    { error: { message, type: "invalid_request_error", code: "request_too_large", limit_bytes: limitBytes } },
+    { status: 413 },
+  );
+}
+
 app.post("/v1/decide", async (c) => {
   if (!c.env.AI) {
     return c.json(
@@ -533,13 +618,38 @@ app.post("/v1/decide", async (c) => {
       502,
     );
   }
+  // Reject by declared length before reading, and by actual length after
+  // (chunked bodies have no Content-Length).
+  const declaredLength = Number(c.req.header("Content-Length") || "");
+  if (Number.isFinite(declaredLength) && declaredLength > MAX_DECIDE_BODY_BYTES) {
+    return bodyTooLarge(`Request body exceeds ${MAX_DECIDE_BODY_BYTES} bytes`, MAX_DECIDE_BODY_BYTES);
+  }
+  let rawText: string;
+  try {
+    rawText = await c.req.text();
+  } catch {
+    return c.json({ error: { message: "Invalid request body", type: "invalid_request_error" } }, 400);
+  }
+  if (new TextEncoder().encode(rawText).length > MAX_DECIDE_BODY_BYTES) {
+    return bodyTooLarge(`Request body exceeds ${MAX_DECIDE_BODY_BYTES} bytes`, MAX_DECIDE_BODY_BYTES);
+  }
   let parsed: unknown;
   try {
-    parsed = await c.req.json();
+    parsed = JSON.parse(rawText);
   } catch {
     return c.json({ error: { message: "Invalid JSON body", type: "invalid_request_error" } }, 400);
   }
-  const checked = validateDecisionRequest((parsed ?? {}) as Record<string, unknown>);
+  const body = (parsed ?? {}) as Record<string, unknown>;
+  if (body.state !== undefined && body.state !== null) {
+    const stateSize =
+      typeof body.state === "string"
+        ? new TextEncoder().encode(body.state).length
+        : new TextEncoder().encode(JSON.stringify(body.state)).length;
+    if (stateSize > MAX_DECIDE_STATE_BYTES) {
+      return bodyTooLarge(`Field 'state' exceeds ${MAX_DECIDE_STATE_BYTES} bytes`, MAX_DECIDE_STATE_BYTES);
+    }
+  }
+  const checked = validateDecisionRequest(body);
   if (!checked.ok) {
     return c.json({ error: { message: checked.error.message, type: "invalid_request_error", code: checked.error.code } }, 400);
   }

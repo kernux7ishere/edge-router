@@ -10,6 +10,14 @@ import { useI18n } from "@web/i18n";
 import { useToast } from "@web/lib/toast";
 import { isProviderConfigured } from "@web/lib/availableModels";
 import { deadProviderIds } from "@web/lib/credentialHealth";
+import {
+  assignTargetIds,
+  moveItem,
+  newTargetId,
+  targetKey,
+  toPersistedTargets,
+  type DraftComboTarget,
+} from "@web/lib/comboTargets";
 import Card from "@web/components/ui/Card";
 import Button from "@web/components/ui/Button";
 import Input from "@web/components/ui/Input";
@@ -44,7 +52,7 @@ export default function CombosPage() {
   const [formDesc, setFormDesc] = useState("");
   const [formStrategy, setFormStrategy] = useState<ComboConfig["strategy"]>("priority");
   const [formEnabled, setFormEnabled] = useState(true);
-  const [formTargets, setFormTargets] = useState<ComboTarget[]>([]);
+  const [formTargets, setFormTargets] = useState<DraftComboTarget[]>([]);
   const [addProvider, setAddProvider] = useState("");
   const [addModel, setAddModel] = useState("");
   const [saving, setSaving] = useState(false);
@@ -120,7 +128,9 @@ export default function CombosPage() {
     setFormDesc(combo.description || "");
     setFormStrategy(combo.strategy || "priority");
     setFormEnabled(combo.enabled !== false);
-    setFormTargets([...(combo.targets || [])]);
+    // Older saved combos have no row ids; assign them on load so the list keys
+    // stay stable across reorders.
+    setFormTargets(assignTargetIds([...(combo.targets || [])]));
     setModalOpen(true);
   };
 
@@ -132,16 +142,19 @@ export default function CombosPage() {
     if (exists) return;
     setFormTargets((prev) => [
       ...prev,
-      { provider: addProvider.trim(), model: addModel.trim(), priority: prev.length + 1 },
+      {
+        provider: addProvider.trim(),
+        model: addModel.trim(),
+        priority: prev.length + 1,
+        uiId: newTargetId(),
+      },
     ]);
   };
 
   const moveTarget = (idx: number, dir: -1 | 1) => {
-    const nextIdx = idx + dir;
-    if (nextIdx < 0 || nextIdx >= formTargets.length) return;
-    const copy = [...formTargets];
-    [copy[idx], copy[nextIdx]] = [copy[nextIdx], copy[idx]];
-    setFormTargets(copy.map((item, i) => ({ ...item, priority: i + 1 })));
+    setFormTargets((prev) =>
+      moveItem(prev, idx, dir).map((item, i) => ({ ...item, priority: i + 1 }))
+    );
   };
 
   const removeTarget = (idx: number) => {
@@ -178,7 +191,7 @@ export default function CombosPage() {
           description: formDesc.trim(),
           strategy: formStrategy,
           enabled: formEnabled,
-          targets: formTargets.map((t, i) => ({ ...t, priority: i + 1 })),
+          targets: toPersistedTargets(formTargets),
         }),
       });
       notify("success", editingCombo ? "Combo updated" : "Combo created");
@@ -297,7 +310,7 @@ export default function CombosPage() {
                           : "";
                       return (
                         <div
-                          key={`${target.provider}-${target.model}-${idx}`}
+                          key={targetKey(target, idx)}
                           className="flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg bg-bg border border-border-subtle"
                         >
                           <div className="flex items-center gap-2 min-w-0">
@@ -437,7 +450,7 @@ export default function CombosPage() {
                       : "";
                   return (
                   <div
-                    key={`${target.provider}-${target.model}-${idx}`}
+                    key={targetKey(target, idx)}
                     className={`flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg bg-surface-2 ${issueText ? "ring-1 ring-amber-500/40" : ""}`}
                   >
                     <div className="flex items-center gap-2 min-w-0">

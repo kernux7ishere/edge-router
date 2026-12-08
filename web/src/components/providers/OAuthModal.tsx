@@ -60,6 +60,10 @@ export default function OAuthModal({
   const [successMsg, setSuccessMsg] = useState("");
   const popupRef = useRef<Window | null>(null);
   const pollTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  // The poll / message effects must not restart when the parent re-creates its
+  // callback, so they call the latest onSuccess through a ref.
+  const onSuccessRef = useRef(onSuccess);
+  onSuccessRef.current = onSuccess;
 
   const clearPollTimer = () => {
     if (pollTimerRef.current) {
@@ -142,7 +146,7 @@ export default function OAuthModal({
         if (res.status === "connected") {
           setSuccessMsg(res.message || `${providerName} connected successfully.`);
           setStep("success");
-          await onSuccess();
+          await onSuccessRef.current();
           return;
         }
         if (res.status === "error") {
@@ -166,7 +170,7 @@ export default function OAuthModal({
       cancelled = true;
       clearPollTimer();
     };
-  }, [isOpen, step, flowType, deviceCode, pollIntervalSec, providerId, providerName, onSuccess]);
+  }, [isOpen, step, flowType, deviceCode, pollIntervalSec, providerId, providerName]);
 
   useEffect(() => {
     if (!isOpen) return;
@@ -174,12 +178,12 @@ export default function OAuthModal({
       if (event.data?.type === "antigravity_oauth_success" && providerId === "antigravity") {
         setSuccessMsg("Google account connected successfully.");
         setStep("success");
-        onSuccess();
+        onSuccessRef.current();
       }
     };
     window.addEventListener("message", onMessage);
     return () => window.removeEventListener("message", onMessage);
-  }, [isOpen, onSuccess, providerId]);
+  }, [isOpen, providerId]);
 
   const handleCopy = async (text: string, isCode = false) => {
     if (!text) return;
@@ -215,7 +219,7 @@ export default function OAuthModal({
       }
       setSuccessMsg(res.message || `${providerName} connected successfully.`);
       setStep("success");
-      await onSuccess();
+      await onSuccessRef.current();
     } catch (err: any) {
       setError(err.message || "Failed to exchange OAuth callback");
       setStep("error");

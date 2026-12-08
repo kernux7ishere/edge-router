@@ -189,144 +189,184 @@ async function buildSearchProviderItems(
 // GET /config — API key values masked, never returned in cleartext
 // ---------------------------------------------------------------------------
 adminRouter.get("/config", async (c) => {
+  // The dashboard blocks its whole UI on this call: an unexpected throw must
+  // still answer JSON (with a reason) instead of an opaque text/plain 500.
+  try {
+    return await buildConfigResponse(c);
+  } catch (err) {
+    console.error("[admin] /config failed:", err);
+    return c.json(
+      {
+        error: {
+          message: `Failed to build the admin config: ${err instanceof Error ? err.message : String(err)}`,
+          type: "admin_config_error",
+        },
+      },
+      500,
+    );
+  }
+});
+
+async function buildConfigResponse(c: any) {
   const cfg = await getAdminConfig(c.env);
 
   const builtInPromises = Object.entries(PROVIDER_REGISTRY).map(async ([id, staticCfg]) => {
-    if (!Object.prototype.hasOwnProperty.call(PROVIDER_REGISTRY, id)) return null;
-    const state = cfg.providerStates[id]?.enabled ?? true;
-    const removed = new Set(cfg.removedModels?.[id] || []);
-    const customModels = (cfg.customModels[id] || []).filter((m) => !removed.has(m));
-    const rawBase =
-      staticCfg.models && staticCfg.models.length > 0 ? staticCfg.models : getStaticCatalog(id) || [];
-    const baseModels = rawBase.filter((m) => !removed.has(m));
-    const mergedModels = [...baseModels, ...customModels.filter((m) => !baseModels.includes(m))];
-    const finalModels = mergedModels.filter((m) => cfg.modelStates[id + "/" + m]?.enabled !== false);
-    const storedCreds = await getStoredProviderCredentials(c.env, id);
-    const effectiveCreds = await getProviderCredentials(c.env, id);
-    const keys = storedCreds.map((item) => item.apiKey);
-    const customBaseUrl =
-      cfg.providerBaseUrls?.[id] || undefined;
-    const effectiveBaseUrl = customBaseUrl || staticCfg.baseUrl || "";
-    return {
-      id,
-      name: staticCfg.name,
-      isBuiltIn: true,
-      enabled: state,
-      keyStrategy: cfg.providerSettings?.[id]?.keyStrategy ?? "priority",
-      baseUrl: effectiveBaseUrl,
-      defaultBaseUrl: staticCfg.baseUrl || "",
-      hasCustomEndpoint: Boolean(customBaseUrl),
-      proxyUrl: cfg.providerProxyUrls?.[id] || "",
-      hasProxy: Boolean(cfg.providerProxyUrls?.[id]),
-      supportsProxy: supportsUpstreamProxy(id, staticCfg.protocol),
-      authType: staticCfg.authType,
-      hasOAuth: Boolean(staticCfg.hasOAuth),
-      authModes: staticCfg.authModes,
-      category: staticCfg.category,
-      website: staticCfg.website,
-      apiKeyUrl: staticCfg.apiKeyUrl,
-      signupUrl: staticCfg.signupUrl,
-      notice: staticCfg.notice,
-      protocol: staticCfg.protocol || "openai",
-      models: finalModels,
-      allModels: mergedModels,
-      freeTier: staticCfg.freeTier,
-      supportsStreaming: staticCfg.supportsStreaming,
-      supportsTools: staticCfg.supportsTools,
-      supportsVision: staticCfg.supportsVision,
-      keyCount: keys.length,
-      hasEnvKey: effectiveCreds.length > storedCreds.filter((c) => c.enabled !== false).length,
-      keys: keys.map(maskSecret),
-      credentials: storedCreds.map((item, idx) => {
-        let email: string | undefined;
-        let rawForMask = item.apiKey;
-        if (item.apiKey.trim().startsWith("{")) {
-          try {
-            const p = JSON.parse(item.apiKey);
-            if (typeof p.email === "string" && p.email) email = p.email;
-            rawForMask = String(p.accessToken || p.access_token || p.apiKey || p.refreshToken || item.apiKey);
-          } catch {}
-        }
-        return {
+    try {
+      if (!Object.prototype.hasOwnProperty.call(PROVIDER_REGISTRY, id)) return null;
+      const state = cfg.providerStates[id]?.enabled ?? true;
+      const removed = new Set(cfg.removedModels?.[id] || []);
+      const customModels = (cfg.customModels[id] || []).filter((m) => !removed.has(m));
+      const rawBase =
+        staticCfg.models && staticCfg.models.length > 0 ? staticCfg.models : getStaticCatalog(id) || [];
+      const baseModels = rawBase.filter((m) => !removed.has(m));
+      const mergedModels = [...baseModels, ...customModels.filter((m) => !baseModels.includes(m))];
+      const finalModels = mergedModels.filter((m) => cfg.modelStates[id + "/" + m]?.enabled !== false);
+      const storedCreds = await getStoredProviderCredentials(c.env, id);
+      const effectiveCreds = await getProviderCredentials(c.env, id);
+      const keys = storedCreds.map((item) => item.apiKey);
+      const customBaseUrl =
+        cfg.providerBaseUrls?.[id] || undefined;
+      const effectiveBaseUrl = customBaseUrl || staticCfg.baseUrl || "";
+      return {
+        id,
+        name: staticCfg.name,
+        isBuiltIn: true,
+        enabled: state,
+        keyStrategy: cfg.providerSettings?.[id]?.keyStrategy ?? "priority",
+        baseUrl: effectiveBaseUrl,
+        defaultBaseUrl: staticCfg.baseUrl || "",
+        hasCustomEndpoint: Boolean(customBaseUrl),
+        proxyUrl: cfg.providerProxyUrls?.[id] || "",
+        hasProxy: Boolean(cfg.providerProxyUrls?.[id]),
+        supportsProxy: supportsUpstreamProxy(id, staticCfg.protocol),
+        authType: staticCfg.authType,
+        hasOAuth: Boolean(staticCfg.hasOAuth),
+        authModes: staticCfg.authModes,
+        category: staticCfg.category,
+        website: staticCfg.website,
+        apiKeyUrl: staticCfg.apiKeyUrl,
+        signupUrl: staticCfg.signupUrl,
+        notice: staticCfg.notice,
+        protocol: staticCfg.protocol || "openai",
+        models: finalModels,
+        allModels: mergedModels,
+        freeTier: staticCfg.freeTier,
+        supportsStreaming: staticCfg.supportsStreaming,
+        supportsTools: staticCfg.supportsTools,
+        supportsVision: staticCfg.supportsVision,
+        keyCount: keys.length,
+        hasEnvKey: effectiveCreds.length > storedCreds.filter((c) => c.enabled !== false).length,
+        keys: keys.map(maskSecret),
+        credentials: storedCreds.map((item, idx) => {
+          let email: string | undefined;
+          let rawForMask = item.apiKey;
+          if (item.apiKey.trim().startsWith("{")) {
+            try {
+              const p = JSON.parse(item.apiKey);
+              if (typeof p.email === "string" && p.email) email = p.email;
+              rawForMask = String(p.accessToken || p.access_token || p.apiKey || p.refreshToken || item.apiKey);
+            } catch {}
+          }
+          return {
+            id: item.id || `idx_${idx}`,
+            index: idx,
+            name: item.name || email || `Key #${idx + 1}`,
+            ...(email ? { email } : {}),
+            maskedKey: maskSecret(rawForMask),
+            priority: item.priority ?? idx + 1,
+            enabled: item.enabled !== false,
+            createdAt: item.createdAt,
+            ...(item.disabledReason ? { disabledReason: item.disabledReason } : {}),
+            ...(item.disabledAt ? { disabledAt: item.disabledAt } : {}),
+            ...(item.proxyPoolId ? { proxyPoolId: item.proxyPoolId } : {}),
+          };
+        }),
+      };
+    } catch (err) {
+      // One provider card failing must not blank the whole dashboard.
+      console.error(`[admin] /config: provider ${id} failed:`, err);
+      return null;
+    }
+  });
+
+  const customPromises = Object.entries(cfg.customProviders).map(async ([id, cp]) => {
+    try {
+      if (!Object.prototype.hasOwnProperty.call(cfg.customProviders, id)) return null;
+      const storedCreds = await getStoredProviderCredentials(c.env, id);
+      const effectiveCreds = await getProviderCredentials(c.env, id);
+      const keys = storedCreds.map((item) => item.apiKey);
+      const removed = new Set(cfg.removedModels?.[id] || []);
+      const allModels = (cp.models || []).filter((m) => !removed.has(m));
+      const finalModels = allModels.filter((m) => cfg.modelStates[id + "/" + m]?.enabled !== false);
+      const customBaseUrl = cfg.providerBaseUrls?.[id];
+      return {
+        id,
+        name: cp.name,
+        isBuiltIn: false,
+        enabled: cfg.providerStates[id]?.enabled ?? true,
+        keyStrategy: cfg.providerSettings?.[id]?.keyStrategy ?? "priority",
+        baseUrl: customBaseUrl || cp.baseUrl,
+        defaultBaseUrl: cp.baseUrl,
+        hasCustomEndpoint: Boolean(customBaseUrl),
+        proxyUrl: cfg.providerProxyUrls?.[id] || "",
+        hasProxy: Boolean(cfg.providerProxyUrls?.[id]),
+        supportsProxy: supportsUpstreamProxy(id, cp.protocol),
+        authType: cp.protocol === "anthropic" ? "anthropic" : "bearer",
+        protocol: cp.protocol,
+        models: finalModels,
+        allModels,
+        freeTier: cp.freeTier,
+        supportsStreaming: cp.supportsStreaming,
+        supportsTools: cp.supportsTools,
+        supportsVision: cp.supportsVision,
+        iconUrl: cp.iconUrl,
+        iconUpdatedAt: cp.iconUpdatedAt,
+        keyCount: keys.length,
+        hasEnvKey: effectiveCreds.length > storedCreds.filter((c) => c.enabled !== false).length,
+        keys: keys.map(maskSecret),
+        credentials: storedCreds.map((item, idx) => ({
           id: item.id || `idx_${idx}`,
           index: idx,
-          name: item.name || email || `Key #${idx + 1}`,
-          ...(email ? { email } : {}),
-          maskedKey: maskSecret(rawForMask),
+          name: item.name || `Key #${idx + 1}`,
+          maskedKey: maskSecret(item.apiKey),
           priority: item.priority ?? idx + 1,
           enabled: item.enabled !== false,
           createdAt: item.createdAt,
           ...(item.disabledReason ? { disabledReason: item.disabledReason } : {}),
           ...(item.disabledAt ? { disabledAt: item.disabledAt } : {}),
           ...(item.proxyPoolId ? { proxyPoolId: item.proxyPoolId } : {}),
-        };
-      }),
-    };
-  });
-
-  const customPromises = Object.entries(cfg.customProviders).map(async ([id, cp]) => {
-    if (!Object.prototype.hasOwnProperty.call(cfg.customProviders, id)) return null;
-    const storedCreds = await getStoredProviderCredentials(c.env, id);
-    const effectiveCreds = await getProviderCredentials(c.env, id);
-    const keys = storedCreds.map((item) => item.apiKey);
-    const removed = new Set(cfg.removedModels?.[id] || []);
-    const allModels = (cp.models || []).filter((m) => !removed.has(m));
-    const finalModels = allModels.filter((m) => cfg.modelStates[id + "/" + m]?.enabled !== false);
-    const customBaseUrl = cfg.providerBaseUrls?.[id];
-    return {
-      id,
-      name: cp.name,
-      isBuiltIn: false,
-      enabled: cfg.providerStates[id]?.enabled ?? true,
-      keyStrategy: cfg.providerSettings?.[id]?.keyStrategy ?? "priority",
-      baseUrl: customBaseUrl || cp.baseUrl,
-      defaultBaseUrl: cp.baseUrl,
-      hasCustomEndpoint: Boolean(customBaseUrl),
-      proxyUrl: cfg.providerProxyUrls?.[id] || "",
-      hasProxy: Boolean(cfg.providerProxyUrls?.[id]),
-      supportsProxy: supportsUpstreamProxy(id, cp.protocol),
-      authType: cp.protocol === "anthropic" ? "anthropic" : "bearer",
-      protocol: cp.protocol,
-      models: finalModels,
-      allModels,
-      freeTier: cp.freeTier,
-      supportsStreaming: cp.supportsStreaming,
-      supportsTools: cp.supportsTools,
-      supportsVision: cp.supportsVision,
-      iconUrl: cp.iconUrl,
-      iconUpdatedAt: cp.iconUpdatedAt,
-      keyCount: keys.length,
-      hasEnvKey: effectiveCreds.length > storedCreds.filter((c) => c.enabled !== false).length,
-      keys: keys.map(maskSecret),
-      credentials: storedCreds.map((item, idx) => ({
-        id: item.id || `idx_${idx}`,
-        index: idx,
-        name: item.name || `Key #${idx + 1}`,
-        maskedKey: maskSecret(item.apiKey),
-        priority: item.priority ?? idx + 1,
-        enabled: item.enabled !== false,
-        createdAt: item.createdAt,
-        ...(item.disabledReason ? { disabledReason: item.disabledReason } : {}),
-        ...(item.disabledAt ? { disabledAt: item.disabledAt } : {}),
-        ...(item.proxyPoolId ? { proxyPoolId: item.proxyPoolId } : {}),
-      })),
-    };
+        })),
+      };
+    } catch (err) {
+      // One provider card failing must not blank the whole dashboard.
+      console.error(`[admin] /config: provider ${id} failed:`, err);
+      return null;
+    }
   });
 
   const [builtInProviders, customProvidersList, searchProvidersList] = await Promise.all([
     Promise.all(builtInPromises),
     Promise.all(customPromises),
-    buildSearchProviderItems(c.env, cfg),
+    // The search-engine cards are optional: a failure there must not blank the
+    // provider list (the same class as a broken provider row).
+    buildSearchProviderItems(c.env, cfg).catch((err) => {
+      console.error("[admin] /config: search providers failed:", err);
+      return [] as any[];
+    }),
   ]);
 
   // Machine-readable model classification (for the Providers page badges).
   // A corrupt `model:meta` must not blank the dashboard: report it and serve {}.
   const metaState = await (async () => {
-    const kv = c.env.OMNI_KEYS as unknown as import("@/models/dict").DictKv | undefined;
-    if (!kv) return { meta: {}, corrupt: false };
-    const { readMetaMapSafe } = await import("@/models/dict");
-    const meta = await readMetaMapSafe(kv);
-    return { meta: meta ?? {}, corrupt: meta === null };
+    try {
+      const kv = c.env.OMNI_KEYS as unknown as import("@/models/dict").DictKv | undefined;
+      if (!kv) return { meta: {}, corrupt: false };
+      const { readMetaMapSafe } = await import("@/models/dict");
+      const meta = await readMetaMapSafe(kv);
+      return { meta: meta ?? {}, corrupt: meta === null };
+    } catch {
+      return { meta: {}, corrupt: true };
+    }
   })();
   const modelSynced = c.env.OMNI_KEYS
     ? await (await import("@/models/compile")).readSynced(c.env.OMNI_KEYS as unknown as import("@/models/dict").DictKv)
@@ -351,23 +391,30 @@ adminRouter.get("/config", async (c) => {
       entries: pool.entries.map((entry) => ({
         ...entry,
         url: maskProxyUrl(entry.url),
-        hasCredentials: Boolean(new URL(entry.url).username || new URL(entry.url).password),
+        // A malformed stored URL must not take the whole dashboard down.
+        hasCredentials: (() => {
+          try {
+            const u = new URL(entry.url);
+            return Boolean(u.username || u.password);
+          } catch {
+            return false;
+          }
+        })(),
       })),
     })),
     proxyAssignments: cfg.proxyAssignments || {},
     proxyRelayUrl: cfg.gatewaySettings?.proxyRelayUrl || "",
     customProviders: Object.fromEntries(
-      Object.entries(cfg.customProviders).map(([id, cp]) => [
-        id,
-        { ...cp, apiKeys: cp.apiKeys.map(maskSecret) },
-      ])
+      Object.entries(cfg.customProviders)
+        .filter(([, cp]) => Boolean(cp) && typeof cp === "object")
+        .map(([id, cp]) => [id, { ...cp, apiKeys: (cp.apiKeys || []).map(maskSecret) }])
     ),
   });
-});
+}
 
 adminRouter.post("/providers/:id/toggle", async (c) => {
   const id = normalizeProviderId(c.req.param("id"));
-  const body = (await c.req.json().catch(() => ({}))) as { enabled?: boolean };
+  const body = (await readBody(c)) as { enabled?: boolean };
   const enabled = typeof body.enabled === "boolean" ? body.enabled : undefined;
   const cfg = await mutateAdminConfig(c.env, (cfg) => {
     const known = PROVIDER_REGISTRY[id] || cfg.customProviders[id] || isSearchProviderId(id);
@@ -376,9 +423,9 @@ adminRouter.post("/providers/:id/toggle", async (c) => {
   });
   if (cfg.providerStates[id]?.enabled === false) {
     const all = routeTargetsFor(cfg, id).allModels.map((modelId) => ({ providerId: id, modelId }));
-    void (await removeCompiledModels(c.env, all));
+    await removeCompiled(c.env, all);
   } else {
-    void (await compileProviderModels(c.env, cfg, id, { useDict: false }));
+    await compileProvider(c.env, cfg, id, { useDict: false });
   }
   return c.json({ ok: true, id, providerStates: cfg.providerStates });
 });
@@ -387,7 +434,7 @@ const KEY_STRATEGIES = new Set(["priority", "round-robin", "random", "least-used
 
 adminRouter.post("/providers/:id/key-strategy", async (c) => {
   const id = normalizeProviderId(c.req.param("id"));
-  const body = (await c.req.json().catch(() => ({}))) as { strategy?: string };
+  const body = (await readBody(c)) as { strategy?: string };
   const strategy = String(body.strategy || "").trim();
   if (!KEY_STRATEGIES.has(strategy)) {
   return c.json({ error: { message: "Invalid key strategy", type: "validation" } }, 400);
@@ -404,7 +451,7 @@ adminRouter.post("/providers/:id/key-strategy", async (c) => {
 
 adminRouter.post("/providers/:id/endpoint", async (c) => {
   const id = normalizeProviderId(c.req.param("id"));
-  const body = (await c.req.json().catch(() => ({}))) as { baseUrl?: string };
+  const body = (await readBody(c)) as { baseUrl?: string };
   const rawUrl = (body.baseUrl || "").trim();
   const cfg = await setProviderBaseUrl(c.env, id, rawUrl);
   const staticCfg = PROVIDER_REGISTRY[id];
@@ -435,7 +482,7 @@ adminRouter.delete("/providers/:id/endpoint", async (c) => {
 
 adminRouter.post("/providers/:id/proxy", async (c) => {
   const id = normalizeProviderId(c.req.param("id"));
-  const body = (await c.req.json().catch(() => ({}))) as { proxyUrl?: string };
+  const body = (await readBody(c)) as { proxyUrl?: string };
   const rawProxy = (body.proxyUrl || "").trim();
   if (!isValidProxyUrl(rawProxy)) {
     return c.json(
@@ -528,7 +575,7 @@ function parseProxyPoolBody(body: ProxyPoolBody): { error?: string; pool?: Param
 }
 
 adminRouter.post("/proxy-pools", async (c) => {
-  const body = (await c.req.json().catch(() => ({}))) as ProxyPoolBody;
+  const body = (await readBody(c)) as ProxyPoolBody;
   const parsed = parseProxyPoolBody(body);
   if (!parsed.pool) {
     return c.json({ error: { message: parsed.error, type: "validation" } }, 400);
@@ -543,7 +590,7 @@ adminRouter.put("/proxy-pools/:id", async (c) => {
   if (!cfg.proxyPools?.[id]) {
     return c.json({ error: { message: "Proxy pool not found", type: "not_found" } }, 404);
   }
-  const body = (await c.req.json().catch(() => ({}))) as ProxyPoolBody;
+  const body = (await readBody(c)) as ProxyPoolBody;
   const parsed = parseProxyPoolBody(body);
   if (!parsed.pool) {
     return c.json({ error: { message: parsed.error, type: "validation" } }, 400);
@@ -563,7 +610,7 @@ adminRouter.delete("/proxy-pools/:id", async (c) => {
 
 adminRouter.post("/proxy-pools/:id/toggle", async (c) => {
   const id = c.req.param("id");
-  const body = (await c.req.json().catch(() => ({}))) as { enabled?: boolean };
+  const body = (await readBody(c)) as { enabled?: boolean };
   const cfg = await getAdminConfig(c.env);
   const existing = cfg.proxyPools?.[id];
   if (!existing) {
@@ -580,7 +627,7 @@ adminRouter.post("/proxy-pools/:id/toggle", async (c) => {
 
 adminRouter.post("/proxy-pools/:id/probe", async (c) => {
   const id = c.req.param("id");
-  const body = (await c.req.json().catch(() => ({}))) as { entryId?: string };
+  const body = (await readBody(c)) as { entryId?: string };
   const cfg = await getAdminConfig(c.env);
   const pool = cfg.proxyPools?.[id];
   if (!pool) {
@@ -644,7 +691,7 @@ adminRouter.post("/proxy-pools/:id/probe", async (c) => {
 
 adminRouter.post("/providers/:id/proxy-assignment", async (c) => {
   const id = normalizeProviderId(c.req.param("id"));
-  const body = (await c.req.json().catch(() => ({}))) as {
+  const body = (await readBody(c)) as {
     poolId?: string;
     strategy?: ProxyStrategy;
   };
@@ -661,7 +708,7 @@ adminRouter.post("/providers/:id/proxy-assignment", async (c) => {
 });
 
 adminRouter.post("/proxy-relay", async (c) => {
-  const body = (await c.req.json().catch(() => ({}))) as { relayUrl?: string };
+  const body = (await readBody(c)) as { relayUrl?: string };
   const relayUrl = (body.relayUrl || "").trim();
   if (relayUrl && !isValidProxyUrl(relayUrl)) {
     return c.json(
@@ -679,8 +726,65 @@ adminRouter.post("/proxy-relay", async (c) => {
   return c.json({ ok: true, relayUrl: cfg.gatewaySettings?.proxyRelayUrl || "" });
 });
 
+/**
+ * After a config write that changes compiled rows/lists, this isolate's route
+ * and list caches (60 s) would keep serving the old state — a just-added model
+ * stays 404 and `/v1/models` hides it for up to a minute.
+ */
+async function bustModelCaches() {
+  try {
+    const { resetRouteCaches } = await import("@/models/routeCache");
+    resetRouteCaches();
+  } catch {
+    // best effort
+  }
+}
+
+/** Compiles a provider and reports the outcome instead of `void`-ing errors. */
+async function compileProvider(
+  env: any,
+  cfg: any,
+  providerId: string,
+  options: { useDict?: boolean; reclassify?: boolean; forceDict?: boolean } = {},
+): Promise<{ ok: boolean; routes?: number; lists?: number; error?: string }> {
+  try {
+    const result = await compileProviderModels(env, cfg, providerId, options);
+    await bustModelCaches();
+    return result ? { ok: true, routes: result.routesWritten, lists: result.listsWritten.length } : { ok: true };
+  } catch (err) {
+    console.error("[admin] compileProviderModels failed:", err);
+    return { ok: false, error: err instanceof Error ? err.message : String(err) };
+  }
+}
+
+/** Removes compiled rows and reports the outcome instead of `void`-ing errors. */
+async function removeCompiled(env: any, targets: any[]): Promise<{ ok: boolean; error?: string }> {
+  try {
+    await removeCompiledModels(env, targets);
+    await bustModelCaches();
+    return { ok: true };
+  } catch (err) {
+    console.error("[admin] removeCompiledModels failed:", err);
+    return { ok: false, error: err instanceof Error ? err.message : String(err) };
+  }
+}
+
+/**
+ * Parses a JSON body, never throwing: a truncated or empty POST (double click,
+ * aborted fetch) must answer 400 with a reason, not Hono's text/plain 500
+ * ("Internal Server Error") that the dashboard can only show as "HTTP 500".
+ */
+async function readBody(c: any): Promise<Record<string, any>> {
+  try {
+    const parsed = await c.req.json();
+    return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
 adminRouter.post("/providers", async (c) => {
-  const body = (await c.req.json()) as Partial<CustomProvider>;
+  const body = (await readBody(c)) as Partial<CustomProvider>;
   const name = body.name?.trim();
   const baseUrl = body.baseUrl?.trim();
   if (!name || !baseUrl) {
@@ -779,7 +883,7 @@ adminRouter.post("/providers", async (c) => {
 
 adminRouter.post("/providers/:id/icon", async (c) => {
   const id = normalizeProviderId(c.req.param("id"));
-  const body = (await c.req.json().catch(() => ({}))) as { iconUrl?: string };
+  const body = (await readBody(c)) as { iconUrl?: string };
   const cfg = await getAdminConfig(c.env);
   const custom = cfg.customProviders[id];
   const explicitIconUrl = body.iconUrl?.trim() || custom?.iconUrl?.trim() || "";
@@ -847,7 +951,7 @@ adminRouter.delete("/providers/:id", async (c) => {
 
 adminRouter.post("/providers/:id/keys", async (c) => {
   const id = normalizeProviderId(c.req.param("id"));
-  const body = (await c.req.json()) as {
+  const body = (await readBody(c)) as {
     keys?: string[];
     credentials?: Array<{
       apiKey?: string;
@@ -891,7 +995,7 @@ adminRouter.post("/providers/:id/keys", async (c) => {
 
 adminRouter.patch("/providers/:id/keys", async (c) => {
   const id = normalizeProviderId(c.req.param("id"));
-  const body = (await c.req.json().catch(() => ({}))) as {
+  const body = (await readBody(c)) as {
     id?: string;
     index?: number;
     name?: string;
@@ -947,7 +1051,7 @@ adminRouter.patch("/providers/:id/keys", async (c) => {
 
 adminRouter.post("/providers/:id/validate", async (c) => {
   const id = normalizeProviderId(c.req.param("id"));
-  const body = (await c.req.json().catch(() => ({}))) as {
+  const body = (await readBody(c)) as {
     apiKey?: string;
     baseUrl?: string;
     model?: string;
@@ -1075,7 +1179,7 @@ adminRouter.post("/providers/:id/validate", async (c) => {
 
 adminRouter.delete("/providers/:id/keys", async (c) => {
   const id = normalizeProviderId(c.req.param("id"));
-  const body = (await c.req.json().catch(() => ({}))) as { keys?: string[]; index?: number };
+  const body = (await readBody(c)) as { keys?: string[]; index?: number };
   let remaining: string[];
   if (typeof body.index === "number" && Number.isInteger(body.index) && body.index >= 0) {
     remaining = await removeProviderKeyByIndex(c.env, id, body.index);
@@ -1096,7 +1200,7 @@ adminRouter.delete("/providers/:id/keys", async (c) => {
 
 adminRouter.post("/providers/:id/models", async (c) => {
   const id = normalizeProviderId(c.req.param("id"));
-  const body = (await c.req.json()) as { model?: string; models?: string[] };
+  const body = (await readBody(c)) as { model?: string; models?: string[] };
   const rawModelsToAdd = (body.models && Array.isArray(body.models) ? body.models : [body.model])
     .map((m) => m?.trim())
     .filter((m): m is string => Boolean(m));
@@ -1131,7 +1235,7 @@ adminRouter.post("/providers/:id/models", async (c) => {
     }
   });
   // Write path: classify the new ids and compile their route/group/list rows.
-  const compiled = await compileProviderModels(c.env, cfg, id, { useDict: true });
+  const compiled = await compileProvider(c.env, cfg, id, { useDict: true });
   return c.json({
     ok: true,
     id,
@@ -1139,13 +1243,13 @@ adminRouter.post("/providers/:id/models", async (c) => {
     ignoredStaticModelsCount: rawModelsToAdd.length - modelsToAdd.length,
     customModels: cfg.customModels,
     customProviders: cfg.customProviders,
-    ...(compiled ? { compiled: { routes: compiled.routesWritten, lists: compiled.listsWritten } } : {}),
+    compiled: compiled ?? { ok: false },
   });
 });
 
 adminRouter.post("/providers/:id/fetch-models", async (c) => {
   const id = normalizeProviderId(c.req.param("id"));
-  const body = (await c.req.json().catch(() => ({}))) as {
+  const body = (await readBody(c)) as {
     apiKey?: string;
     baseUrl?: string;
     apply?: boolean;
@@ -1294,7 +1398,7 @@ const TEST_MODELS_PER_INVOCATION = 40;
 
 adminRouter.post("/providers/:id/test-models", async (c) => {
   const id = normalizeProviderId(c.req.param("id"));
-  const body = (await c.req.json().catch(() => ({}))) as {
+  const body = (await readBody(c)) as {
     apiKey?: string;
     baseUrl?: string;
     models?: string[];
@@ -1446,7 +1550,7 @@ adminRouter.post("/providers/:id/test-models", async (c) => {
 
 adminRouter.delete("/providers/:id/models", async (c) => {
   const id = normalizeProviderId(c.req.param("id"));
-  const body = (await c.req.json()) as { model: string };
+  const body = (await readBody(c)) as { model: string };
   const model = body.model?.trim();
   if (!model) return c.json({ error: { message: "Model name is required", type: "validation" } }, 400);
   const cfg = await mutateAdminConfig(c.env, (cfg) => {
@@ -1463,7 +1567,7 @@ adminRouter.delete("/providers/:id/models", async (c) => {
     }
     cfg.modelStates[id + "/" + model] = { enabled: false };
   });
-  void (await removeCompiledModels(c.env, [{ providerId: id, modelId: model }]));
+  await removeCompiled(c.env, [{ providerId: id, modelId: model }]);
   return c.json({
     ok: true,
     id,
@@ -1509,7 +1613,7 @@ adminRouter.get("/models", async (c) => {
 });
 
 adminRouter.post("/models", async (c) => {
-  const body = (await c.req.json()) as { provider: string; model: string };
+  const body = (await readBody(c)) as { provider: string; model: string };
   const model = body.model?.trim();
   const provider = normalizeProviderId(body.provider?.trim() || "");
   if (!model || !provider) {
@@ -1531,18 +1635,18 @@ adminRouter.post("/models", async (c) => {
   });
   // Same write path as the provider-scoped add: classify the id and compile its
   // `model:meta` / `model:route:*` rows so the model is immediately routable.
-  const compiled = await compileProviderModels(c.env, cfg, provider, { useDict: true });
+  const compiled = await compileProvider(c.env, cfg, provider, { useDict: true });
   return c.json({
     ok: true,
     provider,
     model,
     customModels: cfg.customModels,
-    ...(compiled ? { compiled: { routes: compiled.routesWritten, lists: compiled.listsWritten } } : {}),
+    compiled: compiled ?? { ok: false },
   });
 });
 
 adminRouter.post("/models/toggle", async (c) => {
-  const body = (await c.req.json()) as { provider: string; model: string; enabled?: boolean };
+  const body = (await readBody(c)) as { provider: string; model: string; enabled?: boolean };
   const provider = normalizeProviderId(body.provider?.trim() || "");
   const model = body.model?.trim();
   if (!provider || !model) {
@@ -1555,9 +1659,9 @@ adminRouter.post("/models/toggle", async (c) => {
   });
   const target = { providerId: provider, modelId: model };
   if (cfg.modelStates[mk].enabled) {
-    void (await compileProviderModels(c.env, cfg, provider, { useDict: false }));
+    await compileProvider(c.env, cfg, provider, { useDict: false });
   } else {
-    void (await removeCompiledModels(c.env, [target]));
+    await removeCompiled(c.env, [target]);
   }
   return c.json({ ok: true, provider, model, enabled: cfg.modelStates[mk].enabled });
 });
@@ -1568,7 +1672,7 @@ adminRouter.post("/models/toggle", async (c) => {
  * N requests × (config read-modify-write + compile).
  */
 adminRouter.post("/models/toggle-batch", async (c) => {
-  const body = (await c.req.json()) as { provider: string; models?: string[]; enabled?: boolean };
+  const body = (await readBody(c)) as { provider: string; models?: string[]; enabled?: boolean };
   const provider = normalizeProviderId(body.provider?.trim() || "");
   const models = Array.from(
     new Set(
@@ -1592,7 +1696,7 @@ adminRouter.post("/models/toggle-batch", async (c) => {
   const disabledNow = models.filter((model) => !states[model]);
   // At most one compile pass (adds the now-enabled rows) and one remove pass
   // (drops the now-disabled rows), regardless of how many models are toggled.
-  const compiled = await compileProviderModels(c.env, cfg, provider, { useDict: false });
+  const compiled = await compileProvider(c.env, cfg, provider, { useDict: false });
   await removeCompiledModels(
     c.env,
     disabledNow.map((modelId) => ({ providerId: provider, modelId })),
@@ -1602,7 +1706,7 @@ adminRouter.post("/models/toggle-batch", async (c) => {
     provider,
     disabled: disabledNow,
     models: models.map((model) => ({ model, enabled: states[model] })),
-    ...(compiled ? { compiled: { routes: compiled.routesWritten, lists: compiled.listsWritten } } : {}),
+    compiled: compiled ?? { ok: false },
   });
 });
 
@@ -1610,7 +1714,7 @@ adminRouter.post("/models/toggle-batch", async (c) => {
 // Compiled model routes — batch sync + reclassify (Phase 3 write path)
 // ---------------------------------------------------------------------------
 adminRouter.post("/models/sync", async (c) => {
-  const body = (await c.req.json().catch(() => ({}))) as {
+  const body = (await readBody(c)) as {
     provider?: string;
     cursor?: number;
   };
@@ -1624,7 +1728,7 @@ adminRouter.post("/models/sync", async (c) => {
 });
 
 adminRouter.post("/models/reclassify", async (c) => {
-  const body = (await c.req.json().catch(() => ({}))) as { provider?: string; cursor?: number; forceDict?: boolean };
+  const body = (await readBody(c)) as { provider?: string; cursor?: number; forceDict?: boolean };
   const providerId = body.provider ? normalizeProviderId(body.provider) : undefined;
   const cfg = await getAdminConfig(c.env);
   // Re-classify family/default-grade entries with the current rules.
@@ -1640,7 +1744,7 @@ adminRouter.post("/models/reclassify", async (c) => {
 });
 
 adminRouter.put("/models/override", async (c) => {
-  const body = (await c.req.json().catch(() => ({}))) as {
+  const body = (await readBody(c)) as {
     provider?: string;
     model?: string;
     kind?: number;
@@ -1674,9 +1778,9 @@ adminRouter.put("/models/override", async (c) => {
       const existing = (await readMetaMap(kv))[canon];
       if (existing) await patchMetaMap(kv, { [canon]: [existing[0], existing[1], existing[2], 4, existing[4]] });
     }
-    const compiled = await compileProviderModels(c.env, cfg, provider, { reclassify: true, useDict: true });
+    const compiled = await compileProvider(c.env, cfg, provider, { reclassify: true, useDict: true });
     const meta = kv ? (await readMetaMap(kv))[canon] : undefined;
-    return c.json({ ok: true, provider, model, reset: true, meta, compiled: compiled?.routesWritten ?? 0 });
+    return c.json({ ok: true, provider, model, reset: true, meta, compiled: compiled?.routes ?? 0 });
   }
   if (!patch || Object.keys(patch).length === 0) {
     return c.json({ error: { message: "Provide kind, caps or ctx (or reset: true).", type: "validation" } }, 400);
@@ -1807,7 +1911,7 @@ adminRouter.get("/search", async (c) => {
 });
 
 adminRouter.post("/search", async (c) => {
-  const body = (await c.req.json()) as Record<string, string>;
+  const body = (await readBody(c)) as Record<string, string>;
   const activeProvider = body.engine || body.activeProvider;
 
   // Never activate a search engine that cannot serve a request: a provider
@@ -1870,7 +1974,7 @@ adminRouter.post("/search", async (c) => {
 
 adminRouter.post("/search/test", async (c) => {
   const { dispatchSearch } = await import("@/search/dispatcher");
-  const body = (await c.req.json()) as { query: string; provider?: string };
+  const body = (await readBody(c)) as { query: string; provider?: string };
   if (!body.query) return c.json({ error: "query is required" }, 400);
   try {
     const rr = await dispatchSearch({ query: body.query, provider: body.provider as any }, c.env);
@@ -1956,7 +2060,7 @@ adminRouter.get("/virtual-keys", async (c) => {
   });
 });
 adminRouter.post("/virtual-keys", async (c) => {
-  const body = (await c.req.json()) as {
+  const body = (await readBody(c)) as {
     name?: string;
     restricted?: boolean;
     allowedModels?: string[];
@@ -2013,7 +2117,7 @@ adminRouter.post("/virtual-keys", async (c) => {
 
 adminRouter.patch("/virtual-keys/:id", async (c) => {
   const id = c.req.param("id");
-  const body = (await c.req.json()) as {
+  const body = (await readBody(c)) as {
     name?: string;
     enabled?: boolean;
     restricted?: boolean;
@@ -2074,7 +2178,7 @@ adminRouter.get("/combos", async (c) => {
 });
 
 adminRouter.post("/combos", async (c) => {
-  const body = (await c.req.json()) as Partial<ComboConfig>;
+  const body = (await readBody(c)) as Partial<ComboConfig>;
   const rawId = body.id?.trim() || body.name?.trim();
   if (!rawId) return c.json({ error: { message: "Combo ID/Name is required", type: "validation" } }, 400);
   const id = slugifyProviderId(rawId);
@@ -2104,7 +2208,7 @@ adminRouter.delete("/combos/:id", async (c) => {
 
 adminRouter.post("/combos/:id/models", async (c) => {
   const id = c.req.param("id");
-  const body = (await c.req.json()) as { provider: string; model: string; weight?: number; priority?: number };
+  const body = (await readBody(c)) as { provider: string; model: string; weight?: number; priority?: number };
   if (!body.provider || !body.model) {
     return c.json({ error: { message: "provider and model are required", type: "validation" } }, 400);
   }
@@ -2126,7 +2230,7 @@ adminRouter.post("/combos/:id/models", async (c) => {
 
 adminRouter.delete("/combos/:id/models", async (c) => {
   const id = c.req.param("id");
-  const body = (await c.req.json()) as { provider: string; model: string };
+  const body = (await readBody(c)) as { provider: string; model: string };
   if (!body.provider || !body.model) {
     return c.json({ error: { message: "provider and model are required", type: "validation" } }, 400);
   }
@@ -2142,7 +2246,7 @@ adminRouter.delete("/combos/:id/models", async (c) => {
 });
 
 adminRouter.post("/combos/test", async (c) => {
-  const body = (await c.req.json().catch(() => ({}))) as {
+  const body = (await readBody(c)) as {
     comboId?: string;
     targets?: Array<{ provider: string; model: string }>;
   };
@@ -2230,7 +2334,7 @@ adminRouter.get("/antigravity/status", async (c) => {
 
 adminRouter.delete("/antigravity/accounts", async (c) => {
   const { removeAntigravityAccounts } = await import("@/oauth/antigravity");
-  const body = (await c.req.json().catch(() => ({}))) as {
+  const body = (await readBody(c)) as {
     index?: number;
     id?: string;
     all?: boolean;
@@ -2267,7 +2371,7 @@ adminRouter.delete("/antigravity/accounts", async (c) => {
 });
 
 adminRouter.post("/antigravity/config", async (c) => {
-  const body = (await c.req.json()) as { clientId: string; clientSecret: string };
+  const body = (await readBody(c)) as { clientId: string; clientSecret: string };
   const clientId = body.clientId?.trim();
   const clientSecret = body.clientSecret?.trim();
   if (!clientId || !clientSecret) {
@@ -2297,7 +2401,7 @@ adminRouter.get("/settings/auth-token", async (c) => {
 });
 
 adminRouter.put("/settings/auth-token", async (c) => {
-  const body = (await c.req.json()) as { token: string };
+  const body = (await readBody(c)) as { token: string };
   const token = body.token?.trim();
   if (!token || token.length < 4) {
     return c.json(
@@ -2342,7 +2446,7 @@ adminRouter.get("/settings", async (c) => {
 });
 
 adminRouter.patch("/settings", async (c) => {
-  const body = (await c.req.json()) as Partial<GatewaySettings>;
+  const body = (await readBody(c)) as Partial<GatewaySettings>;
   const cfg = await mutateAdminConfig(c.env, (cfg) => {
     cfg.gatewaySettings = {
       ...(cfg.gatewaySettings || {}),
@@ -2411,7 +2515,7 @@ adminRouter.get("/circuits", async (c) => {
 });
 
 adminRouter.post("/circuits/toggle", async (c) => {
-  const body = (await c.req.json().catch(() => ({}))) as { enabled?: boolean };
+  const body = (await readBody(c)) as { enabled?: boolean };
   const cfg = await mutateAdminConfig(c.env, (mut) => {
     const current = mut.gatewaySettings?.enableCircuitBreaker !== false;
     const next = typeof body.enabled === "boolean" ? body.enabled : !current;
@@ -2426,7 +2530,7 @@ adminRouter.post("/circuits/toggle", async (c) => {
 
 adminRouter.post("/circuits/:provider/toggle", async (c) => {
   const provider = normalizeProviderId(c.req.param("provider"));
-  const body = (await c.req.json().catch(() => ({}))) as { enabled?: boolean };
+  const body = (await readBody(c)) as { enabled?: boolean };
   const cfg = await mutateAdminConfig(c.env, (mut) => {
     const list = new Set(mut.gatewaySettings?.disabledCircuitProviders || []);
     const currentlyEnabled = !list.has(provider);
@@ -2487,7 +2591,7 @@ adminRouter.get("/quotas", async (c) => {
 });
 
 adminRouter.post("/quotas/fetch", async (c) => {
-  const body = (await c.req.json().catch(() => ({}))) as {
+  const body = (await readBody(c)) as {
     provider?: string;
     index?: number;
     id?: string;

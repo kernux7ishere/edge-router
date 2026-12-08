@@ -71,6 +71,16 @@ export async function recordProviderFailure(
   else await update();
 }
 
+/** Every `recordProviderSuccess` used to cost a KV write per request. */
+const SUCCESS_WRITE_MIN_MS = 60_000;
+const lastSuccessWrite = new Map<string, number>();
+
+/**
+ * Resets the failure streak after a success — **without a KV write** unless a
+ * failure streak actually exists. A healthy provider therefore costs zero
+ * writes per request (the Free plan allows 1,000/day for everything, and the
+ * circuit is lazily `failures = 0` when no state is stored).
+ */
 export async function recordProviderSuccess(
   env: EnvBindings,
   providerId: string,
@@ -78,21 +88,39 @@ export async function recordProviderSuccess(
 ): Promise<void> {
   const kv = env.OMNI_CACHE;
   if (!kv) return;
+  const now = Date.now();
+  if (now - (lastSuccessWrite.get(providerId) ?? 0) < SUCCESS_WRITE_MIN_MS) return;
 
   const update = async () => {
     try {
-      const state: CircuitState = {
-        failures: 0,
-        trippedAt: null,
-        lastFailure: 0,
-        lastSuccess: Date.now(),
-      };
-      await kv.put(circuitKey(providerId), JSON.stringify(state), { expirationTtl: 3600 });
+      // Nothing stored = no failure streak: keep it that way (no write).
+      // A non-zero streak or a recent failure is cleared once per minute.
+      const raw = await kv.get(circuitKey(providerId));
+      if (!raw) {
+        lastSuccessWrite.set(providerId, now);
+        return;
+      }
+      const previous = JSON.parse(raw) as CircuitState;
+      if (!previous.failures && !previous.trippedAt) {
+        lastSuccessWrite.set(providerId, now);
+        return;
+      }
+      await kv.put(
+        circuitKey(providerId),
+        JSON.stringify({ failures: 0, trippedAt: null, lastFailure: 0, lastSuccess: now }),
+        { expirationTtl: 3600 },
+      );
+      lastSuccessWrite.set(providerId, now);
     } catch {}
   };
 
   if (ctx) ctx.waitUntil(update());
   else await update();
+}
+
+/** Clears the per-isolate success-write throttle (tests / admin reset). */
+export function resetSuccessWriteThrottle(): void {
+  lastSuccessWrite.clear();
 }
 
 export async function resetCircuit(env: EnvBindings, providerId: string): Promise<void> {

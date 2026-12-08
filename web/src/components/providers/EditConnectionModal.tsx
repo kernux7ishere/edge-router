@@ -49,16 +49,22 @@ export default function EditConnectionModal({
   const [validationError, setValidationError] = useState("");
   const [saving, setSaving] = useState(false);
 
+  // Reset the form only when the modal opens or targets a different connection.
+  // Keying on the object identity would wipe in-progress edits whenever the
+  // parent passes a re-created but equivalent object.
+  const connectionId = connection?.id ?? "";
   useEffect(() => {
     if (isOpen && connection) {
       setName(connection.name || "");
       setPriority(String(connection.priority || 1));
       setProxyPoolId(connection.proxyPoolId || "");
-  setApiKey("");
+      setApiKey("");
       setValidationResult(null);
       setValidationError("");
     }
-  }, [isOpen, connection]);
+    // Intentionally keyed on the id, not the object: re-seed only when the
+    // modal opens or switches to a different connection.
+  }, [isOpen, connectionId]);
 
   if (!connection) return null;
 

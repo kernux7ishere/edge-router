@@ -1,4 +1,12 @@
-import { createContext, useContext, useEffect, useState, type ReactNode } from "react";
+import {
+  createContext,
+  useCallback,
+  useContext,
+  useEffect,
+  useMemo,
+  useState,
+  type ReactNode,
+} from "react";
 
 export type ThemeMode = "light" | "dark" | "system";
 
@@ -69,24 +77,35 @@ export function ThemeProvider({ children }: { children: ReactNode }) {
     return () => window.removeEventListener("storage", onStorage);
   }, [theme]);
 
-  const setTheme = (mode: ThemeMode) => {
+  const setTheme = useCallback((mode: ThemeMode) => {
     setThemeState(mode);
     try {
       // "system" is the absence of an override, not a stored value.
       if (mode === "system") localStorage.removeItem(STORAGE_KEY);
       else localStorage.setItem(STORAGE_KEY, mode);
     } catch {}
-  };
+  }, []);
 
-  const toggleTheme = () => {
-    setTheme(isDark ? "light" : "dark");
-  };
+  // Same semantics as setTheme(isDark ? "light" : "dark"), taken from the
+  // current mode so it does not need isDark as a dependency.
+  const toggleTheme = useCallback(() => {
+    setThemeState((current) => {
+      const next: ThemeMode = resolveIsDark(current) ? "light" : "dark";
+      try {
+        localStorage.setItem(STORAGE_KEY, next);
+      } catch {}
+      return next;
+    });
+  }, []);
 
-  return (
-    <ThemeContext.Provider value={{ theme, isDark, setTheme, toggleTheme }}>
-      {children}
-    </ThemeContext.Provider>
+  // Stable identity while theme / isDark are unchanged, so consumers that list
+  // the context value in a useMemo dependency do not invalidate every render.
+  const value = useMemo<ThemeContextValue>(
+    () => ({ theme, isDark, setTheme, toggleTheme }),
+    [theme, isDark, setTheme, toggleTheme]
   );
+
+  return <ThemeContext.Provider value={value}>{children}</ThemeContext.Provider>;
 }
 
 export function useTheme(): ThemeContextValue {

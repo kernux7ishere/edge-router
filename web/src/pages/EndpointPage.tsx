@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import {
   apiFetch,
   type AdminConfigResponse,
@@ -255,11 +255,21 @@ export default function EndpointPage() {
     setModalOpen(true);
   };
 
-  const knownModelIndex = buildKnownModelIndex(providers, combos);
+  const knownModelIndex = useMemo(
+    () => buildKnownModelIndex(providers, combos),
+    [providers, combos]
+  );
   // Entries the server flagged when listing the keys (stale ids from removed
   // models). Shown as "unknown" markers, never dropped.
-  const serverUnknownByKey = new Map(
-    keys.map((k) => [k.id, new Set((k.unknownAllowedModels || []).map((m) => m.toLowerCase()))])
+  const serverUnknownByKey = useMemo(
+    () =>
+      new Map(
+        keys.map((k) => [
+          k.id,
+          new Set((k.unknownAllowedModels || []).map((m) => m.toLowerCase())),
+        ])
+      ),
+    [keys]
   );
 
   const handleSaveKey = async () => {

@@ -38,6 +38,7 @@ export async function fetchWithFirecrawl(
       formats: ["markdown"],
       ...(options.onlyMainContent ? { onlyMainContent: true } : {}),
     }),
+    signal: AbortSignal.timeout(8000),
   });
 
   if (!res.ok) throw new Error(`Firecrawl HTTP ${res.status}`);

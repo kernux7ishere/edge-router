@@ -5,6 +5,7 @@ export async function searchWithFirecrawl(req: SearchRequest, apiKey: string): P
     method: "POST",
     headers: { "Content-Type": "application/json", Authorization: `Bearer ${apiKey}` },
     body: JSON.stringify({ query: req.query, limit: req.limit || 5 }),
+    signal: AbortSignal.timeout(8000),
   });
   if (!res.ok) throw new Error("Firecrawl HTTP " + res.status);
   const data = (await res.json()) as any;
@@ -21,6 +22,7 @@ export async function searchWithExa(req: SearchRequest, apiKey: string): Promise
     method: "POST",
     headers: { "Content-Type": "application/json", "x-api-key": apiKey },
     body: JSON.stringify({ query: req.query, numResults: req.limit || 5, useAutoprompt: true }),
+    signal: AbortSignal.timeout(8000),
   });
   if (!res.ok) throw new Error("Exa HTTP " + res.status);
   const data = (await res.json()) as any;

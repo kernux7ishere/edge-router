@@ -7,6 +7,14 @@ const keyRotationIndex: Record<string, number> = {};
 const keyCooldowns: Map<string, number> = new Map();
 const KV_COOLDOWN_PREFIX = "cooldown:";
 
+// Keys this isolate put in cooldown, and model-block ids
+// (`<digest>:<model>`) it wrote. Credential changes delete their KV entries
+// (see `clearKeyCooldowns`).
+const markedKeys = new Set<string>();
+const markedModelIds = new Set<string>();
+/** Stores seen by a cooldown write, so the change hook can reach their KV. */
+const knownCooldownEnvs = new Set<EnvBindings>();
+
 function environmentCredentials(env: EnvBindings, providerId: string): ProviderCredential[] {
   const normId = normalizeProviderId(providerId);
   const e = env as any;
@@ -45,6 +53,10 @@ function environmentCredentials(env: EnvBindings, providerId: string): ProviderC
 // cascade attempt) and each read costs a KV get + JSON parse + sort.
 // Scoped per `env` (WeakMap) so distinct bindings never share entries — this
 // matters for tests and any multi-env isolate.
+//
+// Also kept below the model-disabled cooldown (`markKeyModelUnavailable`): a
+// cached, still-enabled key would otherwise be re-selected for the same model
+// as soon as the short TTL lapsed, while its KV block is still active.
 const CRED_CACHE_TTL_MS = 1_000;
 const credCaches = new WeakMap<object, Map<string, { data: ProviderCredential[]; ts: number }>>();
 // Track caches so provider-scoped invalidation can reach all of them.
@@ -71,8 +83,48 @@ export function invalidateCredentialCache(providerId?: string): void {
   keyUsageCounts.clear();
 }
 
-// Drop cached credentials the moment keys are written in this isolate.
-onCredentialsChanged((providerId) => invalidateCredentialCache(providerId));
+// Drop cached credentials the moment keys are written in this isolate, and
+// clear the cooldowns of every key marked by any store we saw: a credential
+// that was just fixed or re-enabled must be usable immediately, not after the
+// old block lapses (the admin write does not say which keys changed).
+onCredentialsChanged((providerId) => {
+  invalidateCredentialCache(providerId);
+  // The listener is sync; the deletions run in the background but stay
+  // awaitable (tests, `__resetKeyPoolStateForTests`).
+  const envs = Array.from(knownCooldownEnvs);
+  cooldownClears = Promise.all(envs.map((env) => clearKeyCooldowns(env).catch(() => {}))).then(() => {});
+});
+let cooldownClears: Promise<void> = Promise.resolve();
+
+/**
+ * Drops in-memory cooldowns / model blocks and the matching KV entries
+ * (`cooldown:<apiKey>`, `cooldown_model:<digest>:<model>`) for every key this
+ * isolate marked. Called when provider credentials change, so a fixed or
+ * re-enabled key is usable immediately.
+ */
+export async function clearKeyCooldowns(env?: EnvBindings): Promise<void> {
+  const apiKeys = Array.from(markedKeys);
+  const modelIds = Array.from(markedModelIds);
+  markedKeys.clear();
+  markedModelIds.clear();
+  keyCooldowns.clear();
+  keyModelBlocks.clear();
+  const kv = env?.OMNI_CACHE;
+  if (!kv) return;
+  const keys: string[] = [];
+  for (const apiKey of apiKeys) {
+    keys.push(KV_COOLDOWN_PREFIX + apiKey);
+    const digest = await keyDigest(apiKey);
+    for (const id of modelIds) {
+      if (id.startsWith(digest + ":")) keys.push(KV_MODEL_BLOCK_PREFIX + id);
+    }
+  }
+  // One batched delete per namespace call instead of N round-trips.
+  const batch = 100;
+  for (let i = 0; i < keys.length; i += batch) {
+    await Promise.all(keys.slice(i, i + batch).map((key) => kv.delete(key).catch(() => {})));
+  }
+}
 
 export async function getProviderCredentials(env: EnvBindings, providerId: string): Promise<ProviderCredential[]> {
   providerId = normalizeProviderId(providerId);
@@ -205,6 +257,8 @@ export async function selectActiveKey(env: EnvBindings, providerId: string): Pro
 export async function markKeyRateLimited(env: EnvBindings, apiKey: string, cooldownSec = 60): Promise<void> {
   const expiryMs = Date.now() + cooldownSec * 1000;
   keyCooldowns.set(apiKey, expiryMs);
+  markedKeys.add(apiKey);
+  knownCooldownEnvs.add(env);
   if (env.OMNI_CACHE) {
     await env.OMNI_CACHE.put(KV_COOLDOWN_PREFIX + apiKey, String(expiryMs), { expirationTtl: cooldownSec + 10 });
   }
@@ -212,6 +266,12 @@ export async function markKeyRateLimited(env: EnvBindings, apiKey: string, coold
 
 const KV_MODEL_BLOCK_PREFIX = "cooldown_model:";
 const keyModelBlocks: Map<string, number> = new Map();
+/**
+ * A model unavailable on one key is retried at most this long after it fails
+ * (was up to 3600 s): quotas reset sooner, and a false block must not hide a
+ * working model for an hour.
+ */
+const MODEL_BLOCK_MAX_SEC = 15 * 60;
 
 // apiKey -> 12-byte hex prefix. API keys never change, so the SHA-256 digest
 // is computed once per key instead of on every attempt/block check.
@@ -239,12 +299,16 @@ export async function markKeyModelUnavailable(
   model: string,
   cooldownSec: number
 ): Promise<void> {
+  const sec = Math.max(1, Math.min(cooldownSec, MODEL_BLOCK_MAX_SEC));
   const id = await keyModelId(apiKey, model);
-  const expiryMs = Date.now() + cooldownSec * 1000;
+  const expiryMs = Date.now() + sec * 1000;
   keyModelBlocks.set(id, expiryMs);
+  markedKeys.add(apiKey);
+  markedModelIds.add(id);
+  knownCooldownEnvs.add(env);
   if (env.OMNI_CACHE) {
     await env.OMNI_CACHE.put(KV_MODEL_BLOCK_PREFIX + id, String(expiryMs), {
-      expirationTtl: Math.max(60, cooldownSec + 10),
+      expirationTtl: Math.min(sec + 10, MODEL_BLOCK_MAX_SEC + 10),
     });
   }
 }
@@ -296,11 +360,16 @@ export async function selectCredentialForAttempt(
 }
 
 /** Test helper: clears in-memory key pool state. */
-export function __resetKeyPoolStateForTests(): void {
+export async function __resetKeyPoolStateForTests(): Promise<void> {
+  await cooldownClears.catch(() => {});
   for (const k of Object.keys(keyRotationIndex)) delete keyRotationIndex[k];
   keyCooldowns.clear();
   keyModelBlocks.clear();
   keyDigestCache.clear();
   for (const m of knownCredCaches) m.clear();
   keyUsageCounts.clear();
+  markedKeys.clear();
+  markedModelIds.clear();
+  knownCooldownEnvs.clear();
+  cooldownClears = Promise.resolve();
 }

@@ -48,6 +48,8 @@ export default function ProviderDetailPage({
   const [savingKeyStrategy, setSavingKeyStrategy] = useState(false);
   const [agyStatus, setAgyStatus] = useState<AntigravityStatusResponse | null>(null);
   const [loading, setLoading] = useState(true);
+  /** `/config` failed: the spinner must turn into an error with a retry. */
+  const [loadError, setLoadError] = useState<string | null>(null);
 
   // API Keys modals
   const [addKeyModalOpen, setAddKeyModalOpen] = useState(false);
@@ -132,6 +134,7 @@ export default function ProviderDetailPage({
   }, [providerId]);
 
   const loadAll = useCallback(async () => {
+    setLoadError(null);
     try {
       const [cfgRes, agyRes] = await Promise.all([
         apiFetch<AdminConfigResponse>("/api/admin/config"),
@@ -162,7 +165,9 @@ export default function ProviderDetailPage({
         setKeyStrategyDraft(found.keyStrategy || "priority");
       }
     } catch (err: any) {
-      notify("error", err.message || "Failed to load provider details");
+      // Keep the page in an explicit error state: a spinner forever hides the
+      // real problem (network, worker error, stale bundle) from the user.
+      setLoadError(err?.message || "Failed to load provider details");
     } finally {
       setLoading(false);
     }
@@ -891,14 +896,38 @@ export default function ProviderDetailPage({
   }, [provider, syncInfo, modelSearch, modelStates]);
 
   if (loading) {
-    return <div className="py-12 text-center text-sm text-text-muted">{t("common.loading")}</div>;
+    return (
+      <div className="flex flex-col items-center justify-center gap-3 py-16 text-sm text-text-muted">
+        <span className="material-symbols-outlined text-[28px] animate-spin">progress_activity</span>
+        {t("common.loading")}
+      </div>
+    );
+  }
+
+  if (loadError) {
+    return (
+      <Card>
+        <div className="py-8 text-center space-y-3">
+          <p className="text-sm text-red-500">{t("providers.loadFailed")}</p>
+          <p className="text-xs text-text-muted break-words">{loadError}</p>
+          <div className="flex justify-center gap-2">
+            <Button size="sm" icon="refresh" onClick={() => { setLoading(true); void loadAll(); }}>
+              {t("common.retry")}
+            </Button>
+            <Button size="sm" variant="ghost" icon="arrow_back" onClick={onBack}>
+              {t("providers.backToProviders")}
+            </Button>
+          </div>
+        </div>
+      </Card>
+    );
   }
 
   if (!provider) {
     return (
       <Card>
         <div className="py-8 text-center space-y-3">
-          <p className="text-sm text-text-muted">Provider "{providerId}" not found.</p>
+          <p className="text-sm text-text-muted">{t("providers.notFound", { id: providerId })}</p>
           <Button size="sm" variant="secondary" icon="arrow_back" onClick={onBack}>
             {t("providers.backToProviders")}
           </Button>

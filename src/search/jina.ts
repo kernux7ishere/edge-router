@@ -24,7 +24,7 @@ export async function fetchWithJinaReader(
   const apiKey = options.apiKey?.trim();
   if (apiKey) headers.Authorization = `Bearer ${apiKey}`;
 
-  const res = await fetch(jinaUrl, { headers });
+  const res = await fetch(jinaUrl, { headers, signal: AbortSignal.timeout(8000) });
 
   if (!res.ok) {
     throw new Error(`Jina Reader HTTP error ${res.status}`);

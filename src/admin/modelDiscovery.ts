@@ -435,7 +435,6 @@ export async function discoverModels(
           headers: { Accept: "application/json" },
           signal: controller.signal,
         }, proxyUrl);
-        clearTimeout(timer);
         if (res.ok) {
           const json: any = await res.json().catch(() => ({}));
           const models = extractModelIds(json);
@@ -448,7 +447,11 @@ export async function discoverModels(
             };
           }
         }
-      } catch {}
+      } catch {
+      } finally {
+        // After the body is read: a stalled body still aborts on the timeout.
+        clearTimeout(timer);
+      }
 
       return fetchGeminiOpenAICompatModels(
   GEMINI_OPENAI_COMPAT_BASE_URL,
@@ -474,7 +477,6 @@ export async function discoverModels(
     const timer = setTimeout(() => controller.abort(), timeoutMs);
     try {
       const res = await fetch(url, { headers: { Accept: "application/json" }, signal: controller.signal });
-      clearTimeout(timer);
 
       if (res.status === 429) {
         return {
@@ -506,13 +508,14 @@ export async function discoverModels(
         discoverySupported: true,
       };
     } catch (err: any) {
-      clearTimeout(timer);
       return {
         models: getStaticCatalog("pollinations"),
         error: err?.name === "AbortError" ? "Timeout querying Pollinations (8s)" : err?.message || String(err),
         source: "catalog",
         discoverySupported: true,
       };
+    } finally {
+      clearTimeout(timer);
     }
   }
 
@@ -526,7 +529,6 @@ export async function discoverModels(
 
     try {
       const res = await fetch(url, { headers, signal: controller.signal });
-      clearTimeout(timer);
       if (res.ok) {
         const json: any = await res.json().catch(() => ({}));
         let models = extractModelIds(json);
@@ -550,13 +552,14 @@ export async function discoverModels(
         discoverySupported: true,
       };
     } catch (err: any) {
-      clearTimeout(timer);
       return {
         models: getStaticCatalog("openrouter"),
         error: err?.name === "AbortError" ? "Timeout querying OpenRouter (8s)" : err?.message || String(err),
         source: "catalog",
         discoverySupported: true,
       };
+    } finally {
+      clearTimeout(timer);
     }
   }
 
@@ -570,7 +573,6 @@ export async function discoverModels(
 
     try {
       const res = await fetch(url, { headers, signal: controller.signal });
-      clearTimeout(timer);
       if (res.ok) {
         const json: any = await res.json().catch(() => ({}));
         const models = extractModelIds(json);
@@ -590,13 +592,14 @@ export async function discoverModels(
         discoverySupported: true,
       };
     } catch (err: any) {
-      clearTimeout(timer);
       return {
         models: getStaticCatalog("deepseek"),
         error: err?.name === "AbortError" ? "Timeout querying DeepSeek (8s)" : err?.message || String(err),
         source: "catalog",
         discoverySupported: true,
       };
+    } finally {
+      clearTimeout(timer);
     }
   }
 
@@ -624,7 +627,6 @@ export async function discoverModels(
 
     try {
       const res = await proxiedFetch(url, { headers, signal: controller.signal }, proxyUrl, upstreamProxyUrl);
-      clearTimeout(timer);
       if (res.ok) {
         const json: any = await res.json().catch(() => ({}));
         const models = extractModelIds(json);
@@ -650,13 +652,14 @@ export async function discoverModels(
         discoverySupported: true,
       };
     } catch (err: any) {
-      clearTimeout(timer);
       return {
         models: getStaticCatalog(id),
         error: err?.name === "AbortError" ? "Timeout querying upstream (8s)" : err?.message || String(err),
         source: "catalog",
         discoverySupported: true,
       };
+    } finally {
+      clearTimeout(timer);
     }
   }
 

@@ -1023,13 +1023,11 @@ async function loadAdminConfig(env: EnvBindings): Promise<AdminConfig> {
         needsPersist = true;
       }
 
-      if (needsPersist && kv) {
-        try {
-          await kv.put(KV_ADMIN_KEY, JSON.stringify(merged));
-        } catch (putErr) {
-          console.error("[EdgeRouter Store] Error persisting migrated config:", putErr);
-        }
-      }
+      // Never `put` on the read path: `GET /api/admin/config` (the dashboard
+      // boot) must not rewrite the config, or a concurrent admin edit can be
+      // dropped by the `_seq` compare-and-set in `mutateAdminConfig`. The
+      // migration flags are persisted by the next real write instead.
+      if (needsPersist) syncPendingMigration(env, merged);
 
       cache = { data: merged, ts: now };
       return merged;
@@ -1041,6 +1039,28 @@ async function loadAdminConfig(env: EnvBindings): Promise<AdminConfig> {
   const def = cloneConfig(DEFAULT_ADMIN_CONFIG);
   cache = { data: def, ts: now };
   return def;
+}
+
+/**
+ * Migration flags produced by a read (`_keylessCombosMigrated`, version bump)
+ * are written with the *next* config mutation, outside of any read.
+ */
+const pendingMigrationByEnv = new WeakMap<object, AdminConfig>();
+
+function syncPendingMigration(env: EnvBindings, cfg: AdminConfig) {
+  pendingMigrationByEnv.set(env as unknown as object, cfg);
+}
+
+/** Applies the read-time migration flags to a config about to be saved. */
+export function takePendingMigration(env: EnvBindings, cfg: AdminConfig): AdminConfig {
+  const pending = pendingMigrationByEnv.get(env as unknown as object);
+  if (!pending) return cfg;
+  pendingMigrationByEnv.delete(env as unknown as object);
+  return {
+    ...cfg,
+    _keylessCombosMigrated: cfg._keylessCombosMigrated ?? pending._keylessCombosMigrated,
+    version: cfg.version ?? pending.version,
+  };
 }
 
 /** Returns an isolated copy. Use this in admin mutators. */
@@ -1059,6 +1079,7 @@ export async function getAdminConfigShared(env: EnvBindings): Promise<AdminConfi
 
 export async function saveAdminConfig(env: EnvBindings, cfg: AdminConfig): Promise<void> {
   const kv = env.OMNI_KEYS;
+  cfg = takePendingMigration(env, cfg);
   if (kv) await kv.put(KV_ADMIN_KEY, JSON.stringify(cfg));
   cache = { data: cloneConfig(cfg), ts: Date.now() };
 }

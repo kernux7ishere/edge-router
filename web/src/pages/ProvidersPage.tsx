@@ -80,6 +80,7 @@ export default function ProvidersPage({
   const [config, setConfig] = useState<AdminConfigResponse | null>(null);
   const [agyStatus, setAgyStatus] = useState<AntigravityStatusResponse | null>(null);
   const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState<string | null>(null);
 
   // Restore the list UI state that was saved before opening a provider detail.
   const [initialListState] = useState(() => {
@@ -132,6 +133,7 @@ export default function ProvidersPage({
   }, [loading]);
 
   const loadAll = async () => {
+    setLoadError(null);
     try {
       const [cfgRes, agyRes] = await Promise.all([
         apiFetch<AdminConfigResponse>("/api/admin/config"),
@@ -141,7 +143,7 @@ export default function ProvidersPage({
       setAgyStatus(agyRes);
       onConfigLoaded?.(cfgRes);
     } catch (err: any) {
-      notify("error", err.message || "Failed to load providers");
+      setLoadError(err?.message || "Failed to load providers");
     } finally {
       setLoading(false);
     }
@@ -496,7 +498,20 @@ export default function ProvidersPage({
 
       {/* Provider Sections */}
       {loading ? (
-        <div className="py-12 text-center text-sm text-text-muted">{t("common.loading")}</div>
+        <div className="flex flex-col items-center justify-center gap-3 py-16 text-sm text-text-muted">
+          <span className="material-symbols-outlined text-[28px] animate-spin">progress_activity</span>
+          {t("common.loading")}
+        </div>
+      ) : loadError ? (
+        <Card padding="lg">
+          <div className="text-center py-8 space-y-3">
+            <p className="text-sm text-red-500">{t("providers.listLoadFailed")}</p>
+            <p className="text-xs text-text-muted break-words">{loadError}</p>
+            <Button size="sm" icon="refresh" onClick={() => { setLoading(true); void loadAll(); }}>
+              {t("common.retry")}
+            </Button>
+          </div>
+        </Card>
       ) : sections.length === 0 ? (
         <Card padding="lg">
           <div className="text-center py-8 text-sm text-text-muted">

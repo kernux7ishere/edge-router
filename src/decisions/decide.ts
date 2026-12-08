@@ -31,6 +31,10 @@ const MAX_QUESTIONS = 64;
 const MAX_IMAGES = 4;
 const MAX_AUDIO = 4;
 const MAX_VIDEOS = 2;
+/** Per-question caps: the binding bills every character as input tokens. */
+export const MAX_INSTRUCTIONS_CHARS = 4096;
+export const MAX_CRITERIA_ENTRIES = 64;
+const MAX_CRITERIA_LABEL_CHARS = 4096;
 
 const notString = (value: unknown): boolean => typeof value !== "string" || value.trim() === "";
 
@@ -98,6 +102,15 @@ export function validateDecisionRequest(
     if (notString(question.instructions)) {
       return { ok: false, error: { message: `${field}.instructions is required.`, code: "question_invalid" } };
     }
+    if ((question.instructions as string).length > MAX_INSTRUCTIONS_CHARS) {
+      return {
+        ok: false,
+        error: {
+          message: `${field}.instructions exceeds ${MAX_INSTRUCTIONS_CHARS} characters.`,
+          code: "question_invalid",
+        },
+      };
+    }
     if (question.type === "choice") {
       const criteria = question.criteria;
       if (!criteria || typeof criteria !== "object" || Array.isArray(criteria) || Object.keys(criteria).length === 0) {
@@ -105,6 +118,25 @@ export function validateDecisionRequest(
           ok: false,
           error: {
             message: `${field}.criteria must be an object map (option -> description) for a "choice" question.`,
+            code: "question_invalid",
+          },
+        };
+      }
+      const entries = Object.entries(criteria as Record<string, unknown>);
+      if (entries.length > MAX_CRITERIA_ENTRIES) {
+        return {
+          ok: false,
+          error: {
+            message: `${field}.criteria accepts at most ${MAX_CRITERIA_ENTRIES} entries (got ${entries.length}).`,
+            code: "question_invalid",
+          },
+        };
+      }
+      if (entries.some(([, value]) => typeof value !== "string" || value.length > MAX_CRITERIA_LABEL_CHARS)) {
+        return {
+          ok: false,
+          error: {
+            message: `${field}.criteria values must be strings of at most ${MAX_CRITERIA_LABEL_CHARS} characters.`,
             code: "question_invalid",
           },
         };
@@ -117,6 +149,24 @@ export function validateDecisionRequest(
           ok: false,
           error: {
             message: `${field}.criteria must be a non-empty array of level labels for a "score" question.`,
+            code: "question_invalid",
+          },
+        };
+      }
+      if (criteria.length > MAX_CRITERIA_ENTRIES) {
+        return {
+          ok: false,
+          error: {
+            message: `${field}.criteria accepts at most ${MAX_CRITERIA_ENTRIES} entries (got ${criteria.length}).`,
+            code: "question_invalid",
+          },
+        };
+      }
+      if ((criteria as string[]).some((label) => label.length > MAX_CRITERIA_LABEL_CHARS)) {
+        return {
+          ok: false,
+          error: {
+            message: `${field}.criteria labels must be at most ${MAX_CRITERIA_LABEL_CHARS} characters.`,
             code: "question_invalid",
           },
         };

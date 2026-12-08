@@ -45,6 +45,59 @@ export function estimateCost(
   return inputCost + outputCost;
 }
 
+/**
+ * Minimum time between two KV writes for the same (scope, periodType) on this
+ * isolate (KV Free allows 1000 writes/day). Usage below the window is kept in
+ * memory and folded into the next write, so no accounting is lost — it is only
+ * reported later. `resetUsageThrottle()` clears the in-memory state (tests).
+ */
+export const USAGE_WRITE_WINDOW_MS = 30_000;
+
+interface PendingUsage {
+  promptTokens: number;
+  completionTokens: number;
+  estimatedCostUsd: number;
+  requestCount: number;
+}
+
+// `${scope}:${periodType}` -> pending delta + last successful write time.
+// `bucket` is keyed by period too, so a day/month rollover starts empty.
+const usageThrottle = new Map<string, { bucket: string; lastWrite: number; pending: PendingUsage }>();
+
+/** Test helper: drops the per-isolate write throttle (and any pending usage). */
+export function resetUsageThrottle(): void {
+  usageThrottle.clear();
+}
+
+function emptyUsage(): UsageRecord {
+  return {
+    promptTokens: 0,
+    completionTokens: 0,
+    totalTokens: 0,
+    estimatedCostUsd: 0,
+    requestCount: 0,
+    lastUpdated: 0,
+  };
+}
+
+async function flushUsage(
+  kv: KVNamespace,
+  key: string,
+  periodType: string,
+  delta: PendingUsage
+): Promise<void> {
+  const raw = await kv.get(key);
+  const record: UsageRecord = raw ? JSON.parse(raw) : emptyUsage();
+  record.promptTokens += delta.promptTokens;
+  record.completionTokens += delta.completionTokens;
+  record.totalTokens += delta.promptTokens + delta.completionTokens;
+  record.estimatedCostUsd += delta.estimatedCostUsd;
+  record.requestCount += delta.requestCount;
+  record.lastUpdated = Date.now();
+  const ttl = periodType === "day" ? 35 * 86400 : 400 * 86400;
+  await kv.put(key, JSON.stringify(record), { expirationTtl: ttl });
+}
+
 export async function recordUsage(
   env: EnvBindings,
   principal: AuthPrincipal,
@@ -58,30 +111,36 @@ export async function recordUsage(
   const cost = estimateCost(providerId, promptTokens, completionTokens);
   const periods = getCurrentPeriods();
   const scope = principal.kind === "virtual" ? principal.id : "master";
+  const now = Date.now();
 
   for (const [periodType, period] of Object.entries(periods)) {
-    const key = usageKey(scope, periodType, period);
+    const throttleKey = `${scope}:${periodType}`;
+    let state = usageThrottle.get(throttleKey);
+    if (!state || state.bucket !== period) {
+      state = { bucket: period, lastWrite: 0, pending: { promptTokens: 0, completionTokens: 0, estimatedCostUsd: 0, requestCount: 0 } };
+      usageThrottle.set(throttleKey, state);
+    }
+    state.pending.promptTokens += promptTokens;
+    state.pending.completionTokens += completionTokens;
+    state.pending.estimatedCostUsd += cost;
+    state.pending.requestCount += 1;
+
+    // Inside the window: keep accumulating, the next allowed write flushes it.
+    if (state.lastWrite !== 0 && now - state.lastWrite < USAGE_WRITE_WINDOW_MS) continue;
+
+    const delta = state.pending;
+    state.pending = { promptTokens: 0, completionTokens: 0, estimatedCostUsd: 0, requestCount: 0 };
     try {
-      const raw = await kv.get(key);
-      const record: UsageRecord = raw
-        ? JSON.parse(raw)
-        : {
-            promptTokens: 0,
-            completionTokens: 0,
-            totalTokens: 0,
-            estimatedCostUsd: 0,
-            requestCount: 0,
-            lastUpdated: 0,
-          };
-      record.promptTokens += promptTokens;
-      record.completionTokens += completionTokens;
-      record.totalTokens += promptTokens + completionTokens;
-      record.estimatedCostUsd += cost;
-      record.requestCount += 1;
-      record.lastUpdated = Date.now();
-      const ttl = periodType === "day" ? 35 * 86400 : 400 * 86400;
-      await kv.put(key, JSON.stringify(record), { expirationTtl: ttl });
-    } catch {}
+      await flushUsage(kv, usageKey(scope, periodType, period), periodType, delta);
+      state.lastWrite = Date.now();
+    } catch {
+      // Failed write: put the delta back so the next flush retries it.
+      state.pending.promptTokens += delta.promptTokens;
+      state.pending.completionTokens += delta.completionTokens;
+      state.pending.estimatedCostUsd += delta.estimatedCostUsd;
+      state.pending.requestCount += delta.requestCount;
+      state.lastWrite = 0;
+    }
   }
 }
 

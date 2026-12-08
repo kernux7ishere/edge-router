@@ -17,6 +17,8 @@ export async function searchWithSerper(
       "Content-Type": "application/json",
     },
     body: JSON.stringify({ q: req.query, num }),
+    // A stalled upstream must not hang /v1/search or the admin key check.
+    signal: AbortSignal.timeout(8000),
   });
 
   if (!res.ok) {

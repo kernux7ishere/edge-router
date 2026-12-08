@@ -36,6 +36,16 @@ function AppShell() {
   const [hasKV, setHasKV] = useState(false);
   const [hasAI, setHasAI] = useState(false);
 
+  /**
+   * Stable across renders: `ProviderDetailPage` fetches `/api/admin/config` in
+   * a `useCallback` that lists `onConfigLoaded` as a dependency, so an inline
+   * arrow re-triggers the fetch on every render (setState -> render -> fetch).
+   */
+  const handleConfigLoaded = useCallback((cfg: AdminConfigResponse) => {
+    setHasKV(Boolean(cfg.hasKV));
+    setHasAI(Boolean(cfg.hasAI));
+  }, []);
+
   const handleLock = useCallback(() => {
     setStoredToken("");
     setAuthState("locked");
@@ -140,18 +150,12 @@ function AppShell() {
           <ProviderDetailPage
             providerId={selectedProviderId}
             onBack={backToProviders}
-            onConfigLoaded={(cfg) => {
-              setHasKV(Boolean(cfg.hasKV));
-              setHasAI(Boolean(cfg.hasAI));
-            }}
+            onConfigLoaded={handleConfigLoaded}
           />
         ) : (
           <ProvidersPage
             onSelectProvider={navigateToProvider}
-            onConfigLoaded={(cfg) => {
-              setHasKV(Boolean(cfg.hasKV));
-              setHasAI(Boolean(cfg.hasAI));
-            }}
+            onConfigLoaded={handleConfigLoaded}
           />
         ))}
       {activePage === "proxy-pools" && <ProxyPoolsPage />}

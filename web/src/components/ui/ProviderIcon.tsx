@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 
 const ICON_ALIASES: Record<string, string> = {
   ag: "antigravity",
@@ -54,9 +54,14 @@ export default function ProviderIcon({
   const [attempt, setAttempt] = useState(0);
   const label = fallbackText || (providerId ? providerId.slice(0, 2).toUpperCase() : "?");
 
-  // Reset when the provider or its icon changes (after an icon refresh).
+  // Reset when the provider or its icon changes (after an icon refresh). The
+  // mount run is skipped: attempt already starts at 0, so setting it again
+  // would only cost an extra render for every icon on the page.
+  const lastIconRef = useRef<{ norm: string; version?: number | string } | null>(null);
   useEffect(() => {
-    setAttempt(0);
+    const last = lastIconRef.current;
+    lastIconRef.current = { norm, version };
+    if (last && (last.norm !== norm || last.version !== version)) setAttempt(0);
   }, [norm, version]);
 
   const src = candidates[attempt] || null;

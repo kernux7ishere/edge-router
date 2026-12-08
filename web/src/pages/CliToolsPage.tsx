@@ -274,11 +274,16 @@ export default function CliToolsPage() {
     [keyRestricted, selectedKey, allModelOptions]
   );
 
-  // When the key changes, keep the current model if the key still allows it,
-  // otherwise fall back to the first option the key allows.
+  // When the key (or the catalogue behind it) changes, keep the current model
+  // if the key still allows it, otherwise fall back to the first allowed one.
+  // The effect is keyed on stable primitives, not on the options array: a
+  // restricted key's options can be a fresh array on every render, which would
+  // make `[modelOptions]` re-fire forever.
+  const modelOptionsRef = useRef(modelOptions);
+  modelOptionsRef.current = modelOptions;
   useEffect(() => {
-    setSelectedModel((current) => pickValidModel(modelOptions, current));
-  }, [modelOptions]);
+    setSelectedModel((current) => pickValidModel(modelOptionsRef.current, current));
+  }, [selectedKeyId, keyRestricted]);
 
   const keyValue = selectedKey ? selectedKey.id : customKey.trim() || CUSTOM_KEY_VALUE;
 
