@@ -10,6 +10,7 @@ import {
 } from "@web/lib/api";
 import { useI18n } from "@web/i18n";
 import { useToast } from "@web/lib/toast";
+import { readQuotaAutoRefresh, writeQuotaAutoRefresh } from "@web/lib/cliModels";
 import Card from "@web/components/ui/Card";
 import Badge from "@web/components/ui/Badge";
 import Toggle from "@web/components/ui/Toggle";
@@ -175,7 +176,19 @@ export default function QuotaPage() {
   const [providerFilter, setProviderFilter] = useState("all");
   const [statusFilter, setStatusFilter] = useState<"all" | "active" | "disabled">("all");
   const [expiringFirst, setExpiringFirst] = useState(false);
-  const [autoRefresh, setAutoRefresh] = useState(true);
+  // P2-18: persisted (default on) so a reload keeps the admin's choice.
+  const storage = useMemo(
+    () => (typeof localStorage !== "undefined" ? localStorage : null),
+    [],
+  );
+  const [autoRefresh, setAutoRefreshState] = useState(() => readQuotaAutoRefresh(storage));
+  const setAutoRefresh = useCallback(
+    (value: boolean) => {
+      setAutoRefreshState(value);
+      writeQuotaAutoRefresh(value, storage);
+    },
+    [storage],
+  );
   const [countdown, setCountdown] = useState(60);
 
   const timerRef = useRef<ReturnType<typeof setInterval> | null>(null);
@@ -393,7 +406,7 @@ export default function QuotaPage() {
         <div className="flex items-center gap-2">
           <button
             type="button"
-            onClick={() => setAutoRefresh((prev) => !prev)}
+            onClick={() => setAutoRefresh(!autoRefresh)}
             className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-border bg-surface px-2.5 text-xs font-medium text-text-main hover:bg-surface-2 transition-colors cursor-pointer"
           >
             <span

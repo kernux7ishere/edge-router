@@ -52,7 +52,7 @@ export function splitModelValue(
     }
   }
 
-  // Combo wildcard without a matching provider, e.g. `omni-free/*`.
+  // Wildcard without a matching provider, e.g. `my-combo/*` or `some-gateway/*`.
   if (lower.endsWith("/*")) {
     return { providerId: trimmed.slice(0, -2), model: "*", isWildcard: true, isCombo: comboIds.has(lower.slice(0, -2)) };
   }

@@ -107,6 +107,42 @@ export function unknownCliModelValues(
   return unknownModelValues(values, buildKnownModelIndex(providers, combos));
 }
 
+// ---------------------------------------------------------------------------
+// Quota page: persisted auto-refresh toggle (P2-18)
+// ---------------------------------------------------------------------------
+
+/** localStorage key for the Quota page's auto-refresh toggle. */
+export const QUOTA_AUTO_REFRESH_STORAGE_KEY = "quota.autoRefresh";
+
+/** The subset of the Web Storage API the helper needs (node-test friendly). */
+export interface StringStorage {
+  getItem(key: string): string | null;
+  setItem(key: string, value: string): void;
+}
+
+/**
+ * Reads the persisted Quota auto-refresh flag. Absent / unreadable / any value
+ * other than the explicit `"false"` means on (the historical default).
+ */
+export function readQuotaAutoRefresh(storage?: StringStorage | null): boolean {
+  if (!storage) return true;
+  try {
+    return storage.getItem(QUOTA_AUTO_REFRESH_STORAGE_KEY) !== "false";
+  } catch {
+    return true;
+  }
+}
+
+/** Persists the Quota auto-refresh flag (`"true"` / `"false"`). */
+export function writeQuotaAutoRefresh(value: boolean, storage?: StringStorage | null): void {
+  if (!storage) return;
+  try {
+    storage.setItem(QUOTA_AUTO_REFRESH_STORAGE_KEY, value ? "true" : "false");
+  } catch {
+    // Storage full / disabled: the toggle keeps working for this session.
+  }
+}
+
 /**
  * Options for a restricted key with stale entries marked (P2-12): unknown
  * entries stay listed (removing them silently would hide the key's real state)
@@ -129,13 +165,15 @@ export function restrictedModelOptionsWithKnown(
 
 /**
  * Keeps the current selection when it is still valid, else takes the first
- * concrete (non-wildcard) option. P1-11: a pattern is only kept if it is
- * literally what the user picked; it is never chosen automatically.
+ * concrete (non-wildcard) option, else `""`. P1-11: a pattern is only kept if
+ * it is literally what the user picked; it is never chosen automatically.
+ * There is no built-in default combo any more, so an empty catalogue yields
+ * an empty selection (never a name that may not exist).
  */
 export function pickValidModel(
   options: CliModelOption[],
   previous: string,
-  fallback = "omni-free"
+  fallback = ""
 ): string {
   const current = (previous || "").trim();
   if (current && options.some((o) => o.value === current)) return current;

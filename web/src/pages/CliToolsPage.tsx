@@ -288,7 +288,9 @@ export default function CliToolsPage() {
   /** Selected virtual key id, or CUSTOM_KEY for manual entry. */
   const [selectedKeyId, setSelectedKeyId] = useState<string>(CUSTOM_KEY);
   const [customKey, setCustomKey] = useState(CUSTOM_KEY_VALUE);
-  const [selectedModel, setSelectedModel] = useState("omni-free");
+  // No built-in default combo: start empty and let the catalogue pick the first
+  // concrete option once it loads (`pickValidModel`).
+  const [selectedModel, setSelectedModel] = useState("");
   const [copied, setCopied] = useState(false);
   /** The key/model pickers are empty until this succeeds: show why. */
   const [dataError, setDataError] = useState<string | null>(null);

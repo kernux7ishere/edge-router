@@ -212,6 +212,11 @@ const EN = {
   "combos.deadStep": "provider has no usable credential — this step will fail",
   "combos.unknownModelStep": "model is not in this provider's list — this step will fail",
   "combos.saveWarningTitle": "Check these steps before saving",
+  "combos.saveWarningConfirm": "I understand — save anyway",
+  "combos.saveWarningConfirmHint":
+    "The combo saves as-is; the flagged steps above will fail at runtime.",
+  "combos.saveAnyway": "Save anyway",
+  "combos.emptyTitle": "No combos yet",
   "endpoint.unknownAllowedModel": "unknown model",
   "providers.connectGoogle": "Connect Google OAuth",
   "providers.oauthConfig": "OAuth Client Config",
@@ -327,7 +332,8 @@ const EN = {
   // Combos
   "combos.create": "Create Combo",
   "combos.edit": "Edit Combo",
-  "combos.empty": "No combos configured yet.",
+  "combos.empty":
+    "Combos are user-defined fallback pipelines — there are no built-in defaults. Create one to use as a model id.",
   "combos.name": "Combo ID / Name",
   "combos.description": "Description",
   "combos.strategy": "Routing Strategy",
@@ -335,7 +341,7 @@ const EN = {
   "combos.addTarget": "Add Target",
   "combos.testCombo": "Test Combo",
   "combos.deleteTitle": "Delete Combo",
-  "combos.deleteMsg": "Delete combo \"{name}\"? Built-in defaults stay deleted unless recreated.",
+  "combos.deleteMsg": "Delete combo \"{name}\"? This cannot be undone.",
   "combos.unverifiedModelStep": "provider has no known models — model unverified, check it before relying on it",
   "combos.noTargetsWarning": "Add at least one target: a combo without targets cannot serve requests.",
 
@@ -633,6 +639,11 @@ const VI: Record<TranslationKey, string> = {
   "combos.overwriteConfirm": "Đã có combo cùng tên. Ghi đè và thay toàn bộ các bước?",
   "combos.unknownModelStep": "model không có trong danh sách của provider — bước này sẽ lỗi",
   "combos.saveWarningTitle": "Kiểm tra các bước này trước khi lưu",
+  "combos.saveWarningConfirm": "Tôi đã hiểu — vẫn lưu",
+  "combos.saveWarningConfirmHint":
+    "Combo vẫn được lưu như hiện tại; các bước bị cảnh báo ở trên sẽ lỗi khi chạy.",
+  "combos.saveAnyway": "Vẫn lưu",
+  "combos.emptyTitle": "Chưa có combo",
   "endpoint.unknownAllowedModel": "model không tồn tại",
   "providers.connectGoogle": "Kết nối Google OAuth",
   "providers.oauthConfig": "Cấu hình OAuth Client",
@@ -746,7 +757,8 @@ const VI: Record<TranslationKey, string> = {
 
   "combos.create": "Tạo Combo",
   "combos.edit": "Sửa Combo",
-  "combos.empty": "Chưa có combo nào.",
+  "combos.empty":
+    "Combo là chuỗi dự phòng do bạn tự tạo — không còn combo mặc định. Tạo một combo để dùng làm model id.",
   "combos.name": "ID / Tên Combo",
   "combos.description": "Mô tả",
   "combos.strategy": "Chiến lược định tuyến",
@@ -754,7 +766,7 @@ const VI: Record<TranslationKey, string> = {
   "combos.addTarget": "Thêm đích",
   "combos.testCombo": "Kiểm tra Combo",
   "combos.deleteTitle": "Xóa Combo",
-  "combos.deleteMsg": "Xóa combo \"{name}\"? Combo mặc định đã xóa sẽ không tự khôi phục trừ khi tạo lại.",
+  "combos.deleteMsg": "Xóa combo \"{name}\"? Không thể hoàn tác.",
   "combos.unverifiedModelStep": "provider chưa có danh sách model — model chưa được xác minh, hãy kiểm tra trước khi dùng",
   "combos.noTargetsWarning": "Hãy thêm ít nhất một đích: combo không có đích sẽ không phục vụ được request nào.",
 

@@ -55,6 +55,12 @@ export default function CombosPage() {
   const [addProvider, setAddProvider] = useState("");
   const [addModel, setAddModel] = useState("");
   const [saving, setSaving] = useState(false);
+  /**
+   * P2-17: steps that cannot work are warned about inline in the modal. Saving
+   * with such steps is still allowed (warn, not block), but only after the
+   * admin explicitly confirms the warning shown in the modal.
+   */
+  const [issuesConfirmed, setIssuesConfirmed] = useState(false);
 
   // Test results per combo
   const [testingId, setTestingId] = useState<string | null>(null);
@@ -103,6 +109,18 @@ export default function CombosPage() {
     return (targets: ComboTarget[]) => comboIssuesFor(allProviders, targets);
   }, [allProviders]);
 
+  /**
+   * P2-17: the issues of the current draft, computed once per render so the
+   * inline warning and the save gate agree.
+   */
+  const formIssues = useMemo(
+    () =>
+      formTargets
+        .map((target, idx) => ({ target, issue: targetIssues(formTargets)[idx] }))
+        .filter(({ issue }) => issue?.dead || issue?.unknownModel || issue?.unverifiable),
+    [formTargets, targetIssues]
+  );
+
   const selectedProviderModels = useMemo(() => {
     const p =
       providers.find((item) => item.id === addProvider) ||
@@ -118,6 +136,7 @@ export default function CombosPage() {
     setFormStrategy("priority");
     setFormEnabled(true);
     setFormTargets([]);
+    setIssuesConfirmed(false);
     setModalOpen(true);
   };
 
@@ -130,6 +149,7 @@ export default function CombosPage() {
     // Older saved combos have no row ids; assign them on load so the list keys
     // stay stable across reorders.
     setFormTargets(assignTargetIds([...(combo.targets || [])]));
+    setIssuesConfirmed(false);
     setModalOpen(true);
   };
 
@@ -148,43 +168,34 @@ export default function CombosPage() {
         uiId: newTargetId(),
       },
     ]);
+    setIssuesConfirmed(false);
   };
 
   const moveTarget = (idx: number, dir: -1 | 1) => {
     setFormTargets((prev) =>
       moveItem(prev, idx, dir).map((item, i) => ({ ...item, priority: i + 1 }))
     );
+    setIssuesConfirmed(false);
   };
 
   const removeTarget = (idx: number) => {
     setFormTargets((prev) =>
       prev.filter((_, i) => i !== idx).map((item, i) => ({ ...item, priority: i + 1 }))
     );
+    setIssuesConfirmed(false);
   };
 
   const handleSaveCombo = async () => {
     if (!formName.trim()) return;
     // P2-13: a combo with no steps can never serve a request.
     if (formTargets.length === 0) return;
-    // Warn (do not block) about steps that cannot work, so a dead provider or a
-    // typo in a model id is visible before the combo ships.
-    const issues = formTargets
-      .map((target, idx) => ({ target, issue: targetIssues(formTargets)[idx] }))
-      .filter(({ issue }) => issue?.dead || issue?.unknownModel || issue?.unverifiable);
-    if (issues.length > 0) {
-      const summary = issues
-        .map(
-          ({ target, issue }) =>
-            `#${target.priority ?? 0} ${target.provider}/${target.model} — ${
-              issue?.dead
-                ? t("combos.deadStep")
-                : issue?.unverifiable
-                  ? t("combos.unverifiedModelStep")
-                  : t("combos.unknownModelStep")
-            }`
-        )
-        .join("\n");
-      notify("warning", `${t("combos.saveWarningTitle")}:\n${summary}`);
+    // P2-17: warn (do not block) about steps that cannot work — but only after
+    // the admin explicitly confirmed the inline warning in the modal.
+    if (formIssues.length > 0 && !issuesConfirmed) {
+      setIssuesConfirmed(false);
+      const el = typeof document !== "undefined" ? document.getElementById("combo-step-warning") : null;
+      el?.scrollIntoView?.({ block: "nearest" });
+      return;
     }
     setSaving(true);
     // P0-1: creating a combo whose name turns into an existing id replaced it
@@ -305,7 +316,18 @@ export default function CombosPage() {
       {loading ? (
         <div className="py-12 text-center text-sm text-text-muted">{t("common.loading")}</div>
       ) : combos.length === 0 ? (
-        <Card className="py-10 text-center text-sm text-text-muted">{t("combos.empty")}</Card>
+        <Card padding="lg">
+          <div className="text-center py-10 flex flex-col items-center gap-3">
+            <span className="material-symbols-outlined text-[48px] text-text-muted opacity-30">
+              route
+            </span>
+            <h3 className="text-base font-semibold text-text-main">{t("combos.emptyTitle")}</h3>
+            <p className="text-xs text-text-muted max-w-md">{t("combos.empty")}</p>
+            <Button size="sm" icon="add" onClick={openCreate}>
+              {t("combos.create")}
+            </Button>
+          </div>
+        </Card>
       ) : (
         <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
           {combos.map((combo) => {
@@ -453,9 +475,11 @@ export default function CombosPage() {
             <Button
               onClick={handleSaveCombo}
               loading={saving}
-              disabled={!formName.trim() || formTargets.length === 0}
+              disabled={!formName.trim() || formTargets.length === 0 || (formIssues.length > 0 && !issuesConfirmed)}
             >
-              {t("common.save")}
+              {formIssues.length > 0 && issuesConfirmed
+                ? t("combos.saveAnyway")
+                : t("common.save")}
             </Button>
           </>
         }
@@ -592,6 +616,44 @@ export default function CombosPage() {
                 {t("combos.addTarget")}
               </Button>
             </div>
+
+            {/* P2-17: dead / unverified steps are shown inline and must be
+                explicitly acknowledged before saving (warn, not block). */}
+            {formIssues.length > 0 && (
+              <div
+                id="combo-step-warning"
+                role="alert"
+                className="rounded-lg border border-amber-500/50 bg-amber-500/10 p-3 text-xs text-amber-600 dark:text-amber-400 flex flex-col gap-2"
+              >
+                <div className="flex items-start gap-2">
+                  <span className="material-symbols-outlined text-[16px] shrink-0">warning</span>
+                  <span className="font-medium">{t("combos.saveWarningTitle")}</span>
+                </div>
+                <ul className="flex flex-col gap-1 pl-6 list-disc">
+                  {formIssues.map(({ target, issue }, idx) => (
+                    <li key={`${targetKey(target, idx)}-warn`} className="font-mono break-all">
+                      #{target.priority ?? idx + 1} {target.provider}/{target.model} —{" "}
+                      {issue?.dead
+                        ? t("combos.deadStep")
+                        : issue?.unverifiable
+                          ? t("combos.unverifiedModelStep")
+                          : t("combos.unknownModelStep")}
+                    </li>
+                  ))}
+                </ul>
+                <div className="flex items-center justify-between gap-2 pt-1">
+                  <p className="text-[11px] text-text-muted">{t("combos.saveWarningConfirmHint")}</p>
+                  <label className="inline-flex items-center gap-1.5 cursor-pointer select-none shrink-0">
+                    <input
+                      type="checkbox"
+                      checked={issuesConfirmed}
+                      onChange={(e) => setIssuesConfirmed(e.target.checked)}
+                    />
+                    <span className="font-medium">{t("combos.saveWarningConfirm")}</span>
+                  </label>
+                </div>
+              </div>
+            )}
           </div>
         </div>
       </Modal>
