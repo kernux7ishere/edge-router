@@ -27,7 +27,11 @@ function cacheKv(): CacheKv {
   const store = new Map<string, string>();
   const puts: CacheKv["puts"] = [];
   const kv = {
-    get: async (key: string) => store.get(key) ?? null,
+    // Batch reads (`get([...])`) return a Map, like the real binding.
+    get: async (key: string | string[]) =>
+      Array.isArray(key)
+        ? new Map(key.map((name) => [name, store.get(name) ?? null]))
+        : (store.get(key) ?? null),
     put: async (key: string, value: string, opts?: { expirationTtl?: number }) => {
       store.set(key, value);
       puts.push({ key, value, ttl: opts?.expirationTtl });
@@ -35,6 +39,12 @@ function cacheKv(): CacheKv {
     delete: async (key: string) => {
       store.delete(key);
     },
+    // The usage reader discovers per-isolate shards through `list`.
+    list: async ({ prefix }: { prefix: string }) => ({
+      keys: [...store.keys()].filter((name) => name.startsWith(prefix)).map((name) => ({ name })),
+      list_complete: true,
+      cursor: undefined,
+    }),
   } as unknown as KVNamespace;
   return { store, puts, kv };
 }
@@ -113,9 +123,10 @@ describe("recordUsage write throttle", () => {
     await recordUsage(env, master, "deepseek", 1, 1);
     vi.setSystemTime(new Date("2026-12-09T00:00:01Z"));
     await recordUsage(env, master, "deepseek", 2, 0);
-    expect(puts.map((p) => p.key)).toContain("usage:master:day:2026-12-09");
-    const today = JSON.parse(puts.find((p) => p.key === "usage:master:day:2026-12-09")!.value);
-    expect(today.promptTokens).toBe(2);
+    // Writes land on the isolate's shard of the day's record (P1-C3).
+    const todayPut = puts.find((p) => p.key.startsWith("usage:master:day:2026-12-09"));
+    expect(todayPut).toBeTruthy();
+    expect(JSON.parse(todayPut!.value).promptTokens).toBe(2);
   });
 });
 

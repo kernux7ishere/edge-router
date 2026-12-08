@@ -16,13 +16,22 @@ import type { EnvBindings } from "@/types/provider";
 function cacheKv() {
   const store = new Map<string, string>();
   const kv = {
-    get: async (key: string) => store.get(key) ?? null,
+    // Batch reads return a Map; `list` exposes the usage shards (P1-C3).
+    get: async (key: string | string[]) =>
+      Array.isArray(key)
+        ? new Map(key.map((name) => [name, store.get(name) ?? null]))
+        : (store.get(key) ?? null),
     put: async (key: string, value: string) => {
       store.set(key, value);
     },
     delete: async (key: string) => {
       store.delete(key);
     },
+    list: async ({ prefix }: { prefix: string }) => ({
+      keys: [...store.keys()].filter((name) => name.startsWith(prefix)).map((name) => ({ name })),
+      list_complete: true,
+      cursor: undefined,
+    }),
   } as unknown as KVNamespace;
   return { store, kv };
 }

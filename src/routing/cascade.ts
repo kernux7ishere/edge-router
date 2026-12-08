@@ -650,7 +650,7 @@ export async function dispatchWithCascade(
           // tokens from its SSE `usage`, otherwise one request with unknown
           // tokens — so budgets/usage see stream traffic (the default).
           if (responseIsStream) {
-            return meterStreamResponse(env, principal, candidate.provider, response);
+            return meterStreamResponse(env, principal, candidate.provider, response, ctx);
           }
           const skipped = attempts.filter((a) => a.message === "Skipped: no usable credential");
           if (skipped.length > 0) {

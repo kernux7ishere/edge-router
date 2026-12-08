@@ -48,6 +48,11 @@ function fakeCtx(headers: Record<string, string>, query: Record<string, string> 
 function createMockEnv() {
   const kvStore = new Map<string, string>();
   const cache = new Map<string, string>();
+  const cacheList = async ({ prefix }: { prefix: string }) => ({
+    keys: [...cache.keys()].filter((name) => name.startsWith(prefix)).map((name) => ({ name })),
+    list_complete: true,
+    cursor: undefined,
+  });
   const env = {
     AUTH_TOKEN: "master-secret-1234",
     OMNI_KEYS: {
@@ -60,13 +65,16 @@ function createMockEnv() {
       },
     } as unknown as KVNamespace,
     OMNI_CACHE: {
-      get: async (key: string) => cache.get(key) ?? null,
+      // Batch reads return a Map; `list` exposes the usage shards (P1-C3).
+      get: async (key: string | string[]) =>
+        Array.isArray(key) ? new Map(key.map((name) => [name, cache.get(name) ?? null])) : (cache.get(key) ?? null),
       put: async (key: string, value: string) => {
         cache.set(key, value);
       },
       delete: async (key: string) => {
         cache.delete(key);
       },
+      list: cacheList,
     } as unknown as KVNamespace,
     ASSETS: {
       fetch: async () => new Response("<html>SPA</html>", { status: 200 }),

@@ -27,6 +27,69 @@ function usageKey(scope: string, id: string, period: string): string {
   return `usage:${scope}:${id}:${period}`;
 }
 
+/**
+ * Per-isolate shard of a usage record (P1-C3).
+ *
+ * KV has no atomic increment: two isolates flushing the same record read the
+ * same value and the second write wins, silently losing the first delta. Each
+ * isolate writes its own shard instead and `getUsageSummary`/`checkBudget` add
+ * the shards up. The shard id is stable for the isolate lifetime.
+ */
+const ISOLATE_ID =
+  (globalThis as { crypto?: { randomUUID?: () => string } }).crypto?.randomUUID?.().slice(0, 8) ||
+  Math.random().toString(36).slice(2, 10);
+
+function usageShardKey(scope: string, id: string, period: string): string {
+  return `${usageKey(scope, id, period)}:${ISOLATE_ID}`;
+}
+
+/** Sums a record and all its isolate shards (one batched read). */
+async function readUsageTotal(
+  kv: KVNamespace,
+  scope: string,
+  id: string,
+  period: string,
+): Promise<UsageRecord> {
+  const base = usageKey(scope, id, period);
+  const record = emptyUsage();
+  // `list` finds this record's shards; read them together with the base key in
+  // one batch. A binding without `list` (tests, old runtimes) simply sees the
+  // base key, which is also where a pre-shard record lives.
+  const names = new Set<string>([base]);
+  try {
+    const listed = await kv.list({ prefix: base, pagination: undefined } as never);
+    for (const key of listed.keys ?? []) {
+      const name = typeof key === "string" ? key : key.name;
+      if (name === base || name.startsWith(`${base}:`)) names.add(name);
+    }
+  } catch {
+    // No `list` support: the base key alone.
+  }
+  const values = await kv.get([...names]);
+  if (values instanceof Map) {
+    for (const raw of values.values()) addRecord(record, raw);
+  } else {
+    for (const raw of (values as unknown as Array<string | null>) ?? []) addRecord(record, raw);
+  }
+  return record;
+}
+
+/** Adds one stored record (JSON string) to `target`. */
+function addRecord(target: UsageRecord, raw: string | null | undefined): void {
+  if (!raw) return;
+  try {
+    const parsed = JSON.parse(raw) as Partial<UsageRecord>;
+    target.promptTokens += Number(parsed.promptTokens) || 0;
+    target.completionTokens += Number(parsed.completionTokens) || 0;
+    target.totalTokens += Number(parsed.totalTokens) || 0;
+    target.estimatedCostUsd += Number(parsed.estimatedCostUsd) || 0;
+    target.requestCount += Number(parsed.requestCount) || 0;
+    target.lastUpdated = Math.max(target.lastUpdated, Number(parsed.lastUpdated) || 0);
+  } catch {
+    // Corrupt record: ignore it rather than fail the whole summary.
+  }
+}
+
 function periodFor(periodType: string, date = new Date()): string {
   return periodType === "day" ? date.toISOString().slice(0, 10) : date.toISOString().slice(0, 7);
 }
@@ -144,6 +207,8 @@ async function flushUsage(
   periodType: string,
   delta: PendingUsage
 ): Promise<void> {
+  // The shard belongs to this isolate only, so its read-modify-write cannot
+  // race another isolate (P1-C3).
   const raw = await kv.get(key);
   let record: UsageRecord = emptyUsage();
   if (raw) {
@@ -179,7 +244,7 @@ async function writePending(
   state.pending = emptyPending();
   const bucket = state.bucket;
   try {
-    await flushUsage(kv, usageKey(scope, periodType, bucket), periodType, delta);
+    await flushUsage(kv, usageShardKey(scope, periodType, bucket), periodType, delta);
     state.lastWrite = Date.now();
   } catch {
     // Failed write: put the delta back so the next flush retries it.
@@ -188,7 +253,7 @@ async function writePending(
   }
 }
 
-function addUsage(env: EnvBindings, principal: AuthPrincipal, delta: PendingUsage): void {
+async function addUsage(env: EnvBindings, principal: AuthPrincipal, delta: PendingUsage): Promise<void> {
   const kv = env.OMNI_CACHE;
   if (!kv) return;
   const scope = principal.kind === "virtual" ? principal.id : "master";
@@ -206,7 +271,7 @@ function addUsage(env: EnvBindings, principal: AuthPrincipal, delta: PendingUsag
       // Rollover: the old bucket (e.g. yesterday's `day`) must be written
       // before the state is replaced, or its pending delta is dropped.
       const previous = state;
-      writes.push(writePending(kv, scope, periodType, previous).catch(() => {}));
+      writes.push(writePending(kv, scope, periodType, previous));
       usageThrottle.delete(throttleKey);
       state = undefined;
     }
@@ -220,11 +285,10 @@ function addUsage(env: EnvBindings, principal: AuthPrincipal, delta: PendingUsag
     if (state.lastWrite !== 0 && now - state.lastWrite < USAGE_WRITE_WINDOW_MS) continue;
     writes.push(writePending(kv, scope, periodType, state));
   }
-  if (writes.length > 0) {
-    // `writes` runs the throttled KV writes; a failure is already contained
-    // inside `writePending` (the delta is queued for the next flush).
-    void Promise.all(writes).catch(() => {});
-  }
+  // The returned promise covers every KV write this call started: callers
+  // `await` it (or hand it to `ctx.waitUntil`), so an isolate freeze after the
+  // response can no longer lose the usage (QA-ROUND3 item 1).
+  if (writes.length > 0) await Promise.allSettled(writes);
 }
 
 const virtualKeyCounterPending = new Map<string, { count: number; lastUsedAt: number }>();
@@ -334,7 +398,7 @@ export async function recordUsage(
   completionTokens: number
 ): Promise<void> {
   const cost = estimateCost(providerId, promptTokens, completionTokens);
-  addUsage(env, principal, {
+  await addUsage(env, principal, {
     promptTokens,
     completionTokens,
     estimatedCostUsd: cost,
@@ -351,18 +415,18 @@ export async function recordUsage(
  * Claude Code clients. Tokens are never invented: an upstream that sends no
  * `usage` records the request with 0 tokens / $0.
  */
-export function recordStreamUsage(
+export async function recordStreamUsage(
   env: EnvBindings,
   principal: AuthPrincipal | null | undefined,
   providerId: string,
   usage: StreamUsageSummary | { observed?: boolean; promptTokens?: number; completionTokens?: number } | null | undefined
-): void {
+): Promise<void> {
   if (!principal) return;
   const observed = usage?.observed === true;
   const prompt = observed ? Math.max(0, Math.floor(Number(usage?.promptTokens) || 0)) : 0;
   const completion = observed ? Math.max(0, Math.floor(Number(usage?.completionTokens) || 0)) : 0;
   const cost = observed ? estimateCost(providerId, prompt, completion) : 0;
-  addUsage(env, principal, {
+  await addUsage(env, principal, {
     promptTokens: prompt,
     completionTokens: completion,
     estimatedCostUsd: cost,
@@ -379,12 +443,18 @@ export function meterStreamResponse(
   env: EnvBindings,
   principal: AuthPrincipal | null | undefined,
   providerId: string,
-  response: Response
+  response: Response,
+  ctx?: ExecutionContext,
 ): Response {
   if (!principal) return response;
-  return meterSseUsage(response, {
-    onEnd: (summary) => recordStreamUsage(env, principal, providerId, summary),
-  });
+  // The write starts at the end of the stream; `waitUntil` keeps the isolate
+  // alive until it lands (`recordStreamUsage` now returns the real promise).
+  const record = (summary: unknown) => {
+    const done = recordStreamUsage(env, principal, providerId, summary as never);
+    if (ctx) ctx.waitUntil(done);
+    else void done;
+  };
+  return meterSseUsage(response, { onEnd: record });
 }
 
 /** A usable budget limit: a finite, strictly positive number. */
@@ -499,7 +569,7 @@ export async function reserveBudget(
   const reservation = Number.isFinite(reserveUsd) && reserveUsd > 0 ? reserveUsd : 0;
 
   const exceeds = async (periodType: "day" | "month", limit: number): Promise<boolean> => {
-    const stored = await readStoredCost(kv, usageKey(scope, periodType, periods[periodType]));
+    const stored = (await readUsageTotal(kv, scope, periodType, periods[periodType])).estimatedCostUsd;
     const pending = pendingFor(scope, periodType, periods[periodType]);
     // KV lags the in-memory delta by up to the throttle window: count both,
     // plus the estimate of the request being admitted right now.
@@ -595,10 +665,13 @@ export async function getUsageSummary(
   if (!kv) return { daily: null, monthly: null };
 
   const periods = getCurrentPeriods();
-  const [dailyRaw, monthlyRaw] = await Promise.all([
-    kv.get(usageKey(principalId, "day", periods.day)),
-    kv.get(usageKey(principalId, "month", periods.month)),
+  const [dailyRecord, monthlyRecord] = await Promise.all([
+    readUsageTotal(kv, principalId, "day", periods.day),
+    readUsageTotal(kv, principalId, "month", periods.month),
   ]);
+  const dailyRaw = dailyRecord.requestCount > 0 || dailyRecord.totalTokens > 0 ? JSON.stringify(dailyRecord) : null;
+  const monthlyRaw =
+    monthlyRecord.requestCount > 0 || monthlyRecord.totalTokens > 0 ? JSON.stringify(monthlyRecord) : null;
 
   const withPending = (raw: string | null, periodType: "day" | "month"): UsageRecord | null => {
     let record: UsageRecord | null = null;

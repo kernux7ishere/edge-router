@@ -42,7 +42,8 @@ function createTestEnv(
   const env: EnvBindings = {
     ...(envAuthToken !== undefined ? { AUTH_TOKEN: envAuthToken } : {}),
     OMNI_KEYS: {
-      get: async (key: string) => kvStore[key] ?? null,
+      get: async (key: string | string[]) =>
+        Array.isArray(key) ? new Map(key.map((name) => [name, kvStore[name] ?? null])) : (kvStore[key] ?? null),
       put: async (key: string, value: string) => {
         kvStore[key] = value;
       },
@@ -702,17 +703,19 @@ describe("Auth Precedence & Fail-Closed Security (KV vs Worker env.AUTH_TOKEN)",
       );
       const today = new Date().toISOString().slice(0, 10);
       const usageKey = `usage:${budgetedKey.id}:day:${today}`;
-      (env.OMNI_CACHE as any).get = async (k: string) =>
-        k === usageKey
-          ? JSON.stringify({
-              promptTokens: 1000,
-              completionTokens: 1000,
-              totalTokens: 2000,
-              estimatedCostUsd: 1.25,
-              requestCount: 5,
-              lastUpdated: Date.now(),
-            })
-          : null;
+      // The budget reads the record plus its isolate shards (P1-C3).
+      const usageRecord = JSON.stringify({
+        promptTokens: 1000,
+        completionTokens: 1000,
+        totalTokens: 2000,
+        estimatedCostUsd: 1.25,
+        requestCount: 5,
+        lastUpdated: Date.now(),
+      });
+      (env.OMNI_CACHE as any).get = async (k: string | string[]) => {
+        if (Array.isArray(k)) return new Map(k.map((name) => [name, name === usageKey ? usageRecord : null]));
+        return k === usageKey ? usageRecord : null;
+      };
 
       const res = await app.request(
         "/v1/chat/completions",

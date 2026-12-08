@@ -23,13 +23,23 @@ const master = { kind: "master", id: "master" } as AuthPrincipal;
 function cacheKv() {
   const store = new Map<string, string>();
   const kv = {
-    get: async (key: string) => store.get(key) ?? null,
+    // Batch reads (`get([...])`) return a Map, like the real binding.
+    get: async (key: string | string[]) =>
+      Array.isArray(key)
+        ? new Map(key.map((name) => [name, store.get(name) ?? null]))
+        : (store.get(key) ?? null),
     put: async (key: string, value: string) => {
       store.set(key, value);
     },
     delete: async (key: string) => {
       store.delete(key);
     },
+    // The usage reader discovers per-isolate shards through `list`.
+    list: async ({ prefix }: { prefix: string }) => ({
+      keys: [...store.keys()].filter((name) => name.startsWith(prefix)).map((name) => ({ name })),
+      list_complete: true,
+      cursor: undefined,
+    }),
   } as unknown as KVNamespace;
   return { store, kv };
 }
@@ -38,9 +48,27 @@ function makeEnv(OMNI_CACHE?: KVNamespace): EnvBindings {
   return { AUTH_TOKEN: "x", OMNI_CACHE } as unknown as EnvBindings;
 }
 
+/**
+ * Sums a usage record and its per-isolate shards (P1-C3: writes land on
+ * `usage:…:<isolate>`; the stored base may be absent).
+ */
 function usageOf(store: Map<string, string>, key: string) {
-  const raw = store.get(key);
-  return raw ? JSON.parse(raw) : null;
+  let found = false;
+  const total = {
+    promptTokens: 0,
+    completionTokens: 0,
+    totalTokens: 0,
+    estimatedCostUsd: 0,
+    requestCount: 0,
+    lastUpdated: 0,
+  };
+  for (const [k, raw] of store) {
+    if (k !== key && !k.startsWith(`${key}:`)) continue;
+    found = true;
+    const record = JSON.parse(raw) as typeof total;
+    for (const field of Object.keys(total) as Array<keyof typeof total>) total[field] += Number(record[field]) || 0;
+  }
+  return found ? total : null;
 }
 
 beforeEach(() => {
@@ -184,8 +212,8 @@ describe("P1-C2 usage throttle rollover", () => {
 
     const yesterday = usageOf(store, "usage:master:day:2026-12-08");
     const today = usageOf(store, "usage:master:day:2026-12-09");
-    expect(yesterday.promptTokens).toBe(20); // 10 written + 10 flushed on rollover
-    expect(today.promptTokens).toBe(1);
+    expect(yesterday!.promptTokens).toBe(20); // 10 written + 10 flushed on rollover
+    expect(today!.promptTokens).toBe(1);
   });
 
   it("keeps the month bucket across a day rollover", async () => {
@@ -197,8 +225,8 @@ describe("P1-C2 usage throttle rollover", () => {
     await flushPendingUsage(env);
     await flushPendingUsage(env);
     const month = usageOf(store, "usage:master:month:2026-12");
-    expect(month.requestCount).toBe(2);
-    expect(month.promptTokens).toBe(8);
+    expect(month!.requestCount).toBe(2);
+    expect(month!.promptTokens).toBe(8);
   });
 
   it("flushes the old bucket on a month rollover too", async () => {
@@ -209,8 +237,8 @@ describe("P1-C2 usage throttle rollover", () => {
     vi.setSystemTime(new Date("2027-01-01T00:00:01Z"));
     await recordUsage(env, master, "deepseek", 1, 0);
     await flushPendingUsage(env);
-    expect(usageOf(store, "usage:master:month:2026-12").promptTokens).toBe(8);
-    expect(usageOf(store, "usage:master:month:2027-01").promptTokens).toBe(1);
+    expect(usageOf(store, "usage:master:month:2026-12")!.promptTokens).toBe(8);
+    expect(usageOf(store, "usage:master:month:2027-01")!.promptTokens).toBe(1);
   });
 
   it("flushPendingUsage writes every queue without waiting for the window", async () => {
