@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import app from "@/index";
 import {
+  getAdminConfig,
   getStoredProviderCredentials,
   invalidateCache,
   mutateAdminConfig,
@@ -469,5 +470,95 @@ describe("sticky upstream proxies for service-binding egress", () => {
   proxyAssignments: { gemini: { poolId: "pool_a", strategy: "none" as const } },
   };
   expect(resolveRequestProxy(cfg, "gemini")).toEqual({});
+  });
+});
+
+describe("P2-22: editing a pool never wipes stored credentials", () => {
+  beforeEach(() => {
+    invalidateCache();
+  });
+
+  const auth = { Authorization: "Bearer master-secret-1234", "Content-Type": "application/json" };
+  async function createWithCredentials(env: EnvBindings) {
+    const res = await app.request(
+      "/api/admin/proxy-pools",
+      {
+        method: "POST",
+        headers: auth,
+        body: JSON.stringify({
+          name: "cred",
+          entries: [{ id: "e1", url: "socks5h://user:secret@proxy.example:1080", enabled: true }],
+        }),
+      },
+      env,
+    );
+    return ((await res.json()) as any).pool;
+  }
+  /** The stored pool as written to KV (the store is what must stay intact). */
+  async function storedPool(env: EnvBindings, id: string) {
+    return (await getAdminConfig(env)).proxyPools?.[id];
+  }
+
+  it("keeps the stored URL when a saved entry is resent unchanged (masked or cleared)", async () => {
+    const { env } = createMockEnv();
+    const pool = await createWithCredentials(env);
+    const before = await storedPool(env, pool.id);
+    const stored = before?.entries?.[0]?.url;
+    expect(stored).toBe("socks5h://user:secret@proxy.example:1080");
+
+    // The row was edited without touching the URL: the form sends the masked
+    // text (or an empty field) and a new label.
+    for (const resentUrl of ["", "socks5h://***:***@proxy.example:1080"]) {
+      const res = await app.request(
+        `/api/admin/proxy-pools/${pool.id}`,
+        {
+          method: "PUT",
+          headers: auth,
+          body: JSON.stringify({ name: "renamed", entries: [{ id: "e1", url: resentUrl, label: "L", enabled: true }] }),
+        },
+        env,
+      );
+      expect(res.status, resentUrl).toBe(200);
+      invalidateCache();
+      const saved = (await storedPool(env, pool.id))!;
+      expect(saved.entries[0].url, resentUrl).toBe("socks5h://user:secret@proxy.example:1080");
+      expect(saved.name).toBe("renamed");
+    }
+  });
+
+  it("accepts a real new URL and rejects a malformed one", async () => {
+    const { env } = createMockEnv();
+    const pool = await createWithCredentials(env);
+    const bad = await app.request(
+      `/api/admin/proxy-pools/${pool.id}`,
+      {
+        method: "PUT",
+        headers: auth,
+        body: JSON.stringify({ name: "cred", entries: [{ id: "e1", url: "ftp://nope", enabled: true }] }),
+      },
+      env,
+    );
+    expect(bad.status, await bad.clone().text()).toBe(400);
+    const ok = await app.request(
+      `/api/admin/proxy-pools/${pool.id}`,
+      {
+        method: "PUT",
+        headers: auth,
+        body: JSON.stringify({ name: "cred", entries: [{ id: "e1", url: "socks5h://user:newpass@proxy2.example:1080", enabled: true }] }),
+      },
+      env,
+    );
+    expect(ok.status).toBe(200);
+    invalidateCache();
+    expect((await storedPool(env, pool.id))?.entries[0].url).toBe("socks5h://user:newpass@proxy2.example:1080");
+  });
+
+  it("GET still masks the URL", async () => {
+    const { env } = createMockEnv();
+    await createWithCredentials(env);
+    const res = await app.request("/api/admin/proxy-pools", { headers: auth }, env);
+    const body = (await res.json()) as any;
+    expect(body.pools[0].entries[0].url).toContain("***");
+    expect(body.pools[0].entries[0].url).not.toContain("secret");
   });
 });

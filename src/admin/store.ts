@@ -916,7 +916,9 @@ export async function mutateAdminConfig(
       }
 
       await saveAdminConfig(env, cfg);
-      return cfg;
+      // Read-your-writes: the cache now holds exactly the copy just written,
+      // and the stored `_seq` is recorded as this isolate's known value.
+      return cloneConfigShallow(cfg);
     }
     // Still contended after the retries: replay the mutation on the latest
     // copy (never drop the caller's change silently).
@@ -925,7 +927,7 @@ export async function mutateAdminConfig(
     cfg._seq = (cfg._seq ?? 0) + 1;
     mutator(cfg);
     await saveAdminConfig(env, cfg);
-    return cfg;
+    return cloneConfigShallow(cfg);
   } finally {
     release();
   }
@@ -1380,7 +1382,12 @@ export async function upsertProxyPool(
         const previous = previousEntries.get(normalized.id);
         // The dashboard masks proxy credentials. A masked URL means the secret
         // was not changed, so keep the stored URL instead of saving asterisks.
-        if (previous && (normalized.url.includes("***") || normalized.url.includes("%2A%2A%2A"))) {
+        // The dashboard also renders `••••` for credentials, and a saved entry
+        // is resent unchanged when edited (P2-22): either marker restores the
+        // stored value. An empty URL on a saved entry keeps it as well, so a
+        // cleared field can never wipe a working proxy.
+        const restorable = previous && (normalized.url.includes("***") || normalized.url.includes("%2A%2A%2A") || normalized.url.includes("••••"));
+        if (restorable) {
           normalized.url = previous.url;
         }
         return normalized;

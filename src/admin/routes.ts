@@ -454,7 +454,9 @@ async function buildConfigResponse(c: any) {
         })(),
       })),
     })),
-    proxyAssignments: cfg.proxyAssignments || {},
+    proxyAssignments: Object.fromEntries(
+      Object.entries(cfg.proxyAssignments || {}).filter(([, a]) => a && a.poolId && a.poolId !== "none"),
+    ),
     proxyRelayUrl: cfg.gatewaySettings?.proxyRelayUrl || "",
     customProviders: Object.fromEntries(
       Object.entries(cfg.customProviders)
@@ -688,7 +690,11 @@ adminRouter.get("/proxy-pools", async (c) => {
         })(),
       })),
     })),
-    assignments: cfg.proxyAssignments || {},
+    // `poolId: "none"` is an explicit opt-out, not an assignment: presenting
+    // it as one made an "unassigned" provider look assigned again (P2-23).
+    assignments: Object.fromEntries(
+      Object.entries(cfg.proxyAssignments || {}).filter(([, a]) => a && a.poolId && a.poolId !== "none"),
+    ),
   });
 });
 
@@ -761,7 +767,25 @@ adminRouter.put("/proxy-pools/:id", async (c) => {
   if (!poolInput.pool) {
     return c.json({ error: { message: poolInput.error, type: "validation" } }, 400);
   }
-  const pool = await upsertProxyPool(c.env, { ...poolInput.pool, id });
+  // P2-22: the edit form resends saved entries it did not touch with their
+  // empty/stale URL (the stored one is masked). Fill those from the stored
+  // pool by id, so an untouched field keeps the working proxy and a cleared
+  // field can never wipe it.
+  const storedById = new Map((cfg.proxyPools[id]?.entries || []).map((entry) => [entry.id, entry]));
+  const touched = new Set<string>();
+  const entries: Array<{ id?: string; url?: string; label?: string; enabled?: boolean }> = (poolInput.pool.entries ?? []).map((entry) => {
+    if (entry.id) touched.add(entry.id);
+    const submitted = (entry.url || "").trim();
+    const stored = entry.id ? storedById.get(entry.id) : undefined;
+    if (stored && (!submitted || /\*\*\*|%2A%2A%2A|••••/i.test(submitted))) return { ...entry, url: stored.url };
+    return entry;
+  });
+  // An untouched row whose empty URL was dropped by the parser is still part
+  // of the pool: a save that only renames the pool must not delete proxies.
+  for (const [entryId, stored] of storedById) {
+    if (!touched.has(entryId)) entries.push(stored);
+  }
+  const pool = await upsertProxyPool(c.env, { ...poolInput.pool, entries, id });
   return c.json({ ok: true, pool });
 });
 
