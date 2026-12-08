@@ -1,8 +1,9 @@
-import { useMemo, useState } from "react";
+import { useCallback, useMemo, useState } from "react";
 import type { ComboConfig, ProviderItem } from "@web/lib/api";
 import { isProviderConfigured } from "@web/lib/availableModels";
 import { matchesSearch, parseSearchQuery } from "@web/lib/modelSearchFilter";
 import { modelValueProviderIds, splitModelValue } from "@web/lib/modelValue";
+import { addedValueSet, isValueSelected, partitionPickerItems, wildcardValueFor } from "@web/lib/modelPicker";
 import Modal from "@web/components/ui/Modal";
 import ProviderIcon from "@web/components/ui/ProviderIcon";
 
@@ -45,22 +46,81 @@ export default function ModelSelectModal({
   const [searchQuery, setSearchQuery] = useState("");
   const parsedQuery = useMemo(() => parseSearchQuery(searchQuery), [searchQuery]);
 
-  // A value typed by hand may carry the provider prefix (`river-ai/<model>`), so
-  // normalize it through the provider list before comparing.
-  const addedSet = useMemo(
-    () =>
-      new Set(
-        addedModelValues.map((v) => splitModelValue(v, providers, combos).model.toLowerCase())
-      ),
-    [addedModelValues, providers, combos]
-  );
+  // Allowlists store the canonical `provider/model` value, so the added-set
+  // holds full values (not the bare `.model`). Comparing the bare model id made
+  // `river/*` impossible to toggle and the same bare id under two providers
+  // collide. Also accept a bare model id that matches exactly one provider item
+  // (legacy/hand-typed entries), which is normalized to its canonical value.
+  const addedSet = useMemo(() => addedValueSet(addedModelValues), [addedModelValues]);
 
-  const isAddedValue = (val: string) => addedSet.has(val.toLowerCase());
+  const isAddedValue = (val: string) => isValueSelected(addedSet, val);
+
+  /**
+   * Canonical `provider/model` values an allowlist entry stands for. `river/*`
+   * and `<bare id>` are both mapped to the canonical provider/model form when
+   * exactly one provider serves that id; anything else is compared verbatim.
+   */
+  const canonicalAdded = useMemo(() => {
+    const bareToCanonical = new Map<string, string[]>();
+    for (const p of providers) {
+      for (const m of p.models || []) {
+        const bare = m.startsWith(`${p.id}/`) ? m.slice(p.id.length + 1) : m;
+        const canonical = `${p.id}/${bare}`;
+        bareToCanonical.set(canonical.toLowerCase(), [canonical]);
+        const list = bareToCanonical.get(bare.toLowerCase()) || [];
+        list.push(canonical);
+        bareToCanonical.set(bare.toLowerCase(), list);
+      }
+    }
+    for (const c of combos) bareToCanonical.set(c.id.toLowerCase(), [c.id]);
+    const out = new Set<string>();
+    for (const raw of addedModelValues) {
+      const value = (raw || "").trim();
+      if (!value) continue;
+      const lower = value.toLowerCase();
+      if (lower.endsWith("/*")) {
+        const provider = value.slice(0, -2).trim();
+        // Wildcard: select every model under that provider.
+        for (const p of providers) {
+          if (p.id.toLowerCase() !== provider.toLowerCase()) continue;
+          for (const m of p.models || []) {
+            const bare = m.startsWith(`${p.id}/`) ? m.slice(p.id.length + 1) : m;
+            out.add(`${p.id}/${bare}`.toLowerCase());
+          }
+        }
+        continue;
+      }
+      const exact = bareToCanonical.get(lower);
+      if (exact && exact.length === 1) {
+        out.add(exact[0].toLowerCase());
+        continue;
+      }
+      out.add(lower);
+    }
+    return out;
+  }, [addedModelValues, providers, combos]);
+
+  const isItemAdded = useCallback(
+    (providerId: string, bare: string) =>
+      isValueSelected(addedSet, `${providerId}/${bare}`) ||
+      canonicalAdded.has(`${providerId}/${bare}`.toLowerCase()),
+    [addedSet, canonicalAdded]
+  );
 
   const enabledCombos = useMemo(
     () => combos.filter((c) => c.enabled !== false),
     [combos]
   );
+
+  /**
+   * Every value an allowlist entry stands for, canonical form: combos by id,
+   * models as `provider/model`, wildcards as `provider/*`.
+   */
+  const combinedAddedSet = useMemo(() => {
+    const set = new Set<string>(canonicalAdded);
+    for (const v of addedValueSet(addedModelValues)) set.add(v);
+    return set;
+  }, [canonicalAdded, addedModelValues]);
 
   const filteredCombos = useMemo(() => {
     if (parsedQuery.isEmpty) return enabledCombos;
@@ -107,7 +167,9 @@ export default function ModelSelectModal({
           return {
             id: bare,
             name: displayLabel(p.id, bare, bareCounts.get(m.toLowerCase()) || 0),
-            value: bare,
+            // Canonical stored value: `provider/model`. Two providers serving
+            // the same bare id must stay distinct rows.
+            value: `${p.id}/${bare}`,
             providerId: p.id,
           };
         });
@@ -131,20 +193,30 @@ export default function ModelSelectModal({
           });
         }
 
-        const added = filteredItems
-          .filter((m) => isAddedValue(m.value))
-          .sort((a, b) => a.name.localeCompare(b.name));
-        const rest = filteredItems
-          .filter((m) => !isAddedValue(m.value))
-          .sort((a, b) => a.name.localeCompare(b.name));
+        const { added, rest } = partitionPickerItems(
+          filteredItems,
+          new Set(
+            filteredItems
+              .filter((item) => isItemAdded(p.id, item.id))
+              .map((item) => item.value.toLowerCase()),
+          ),
+        );
 
         return {
           provider: p,
-          models: [...added, ...rest],
+          models: [
+            ...added.sort((a, b) => a.name.localeCompare(b.name)),
+            ...rest.sort((a, b) => a.name.localeCompare(b.name)),
+          ],
         };
       })
       .filter((g) => g.models.length > 0);
-  }, [providers, parsedQuery, allowProviderWildcard, addedSet, combos, providerIds]);
+  }, [providers, parsedQuery, allowProviderWildcard, addedSet, canonicalAdded, combos, providerIds]);
+
+  const isModelAdded = useCallback(
+    (m: SelectableModelItem) => isItemAdded(m.providerId || "", m.id),
+    [addedSet, canonicalAdded]
+  );
 
   const visibleModels = useMemo(
     () => groupedProviders.flatMap((g) => g.models),
@@ -152,18 +224,22 @@ export default function ModelSelectModal({
   );
 
   const visibleUnadded = useMemo(
-    () => visibleModels.filter((m) => !isAddedValue(m.value)),
-    [visibleModels, addedSet]
+    () => visibleModels.filter((m) => !isModelAdded(m)),
+    [visibleModels, isModelAdded]
   );
 
   const visibleAdded = useMemo(
-    () => visibleModels.filter((m) => isAddedValue(m.value)),
-    [visibleModels, addedSet]
+    () => visibleModels.filter((m) => isModelAdded(m)),
+    [visibleModels, isModelAdded]
   );
 
   const handleToggleItem = (item: SelectableModelItem) => {
-    if (isAddedValue(item.value) && onDeselect) {
-      onDeselect(item);
+    // `item.value` is the canonical value for models (`provider/model`), the
+    // combo id for combos and `provider/*` for a provider wildcard.
+    if (isAddedValue(item.value) || (item.providerId && isModelAdded(item))) {
+      // The item's canonical form may not equal the stored entry (legacy
+      // casing / bare id); hand the parent the provider so it can drop it too.
+      onDeselect?.(item);
     } else {
       onSelect(item);
     }
@@ -285,7 +361,7 @@ export default function ModelSelectModal({
             </div>
             <div className="flex flex-wrap gap-1.5">
               {filteredCombos.map((combo) => {
-                const selected = isAddedValue(combo.id);
+                const selected = isValueSelected(combinedAddedSet, combo.id);
                 return (
                   <button
                     key={combo.id}
@@ -311,8 +387,11 @@ export default function ModelSelectModal({
         )}
 
         {groupedProviders.map(({ provider, models }) => {
-          const wildcardValue = `${provider.id}/*`;
-          const isWildcardAdded = allowProviderWildcard && isAddedValue(wildcardValue);
+          const wildcardValue = wildcardValueFor(provider.id);
+          // The wildcard is stored verbatim (`river/*`), so compare the full
+          // value, not the bare `.model` part — that could never match.
+          const isWildcardAdded =
+            allowProviderWildcard && (isAddedValue(wildcardValue) || isValueSelected(combinedAddedSet, wildcardValue));
 
           return (
             <div key={provider.id}>

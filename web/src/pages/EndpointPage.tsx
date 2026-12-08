@@ -10,6 +10,7 @@ import { useI18n } from "@web/i18n";
 import { useToast } from "@web/lib/toast";
 import { splitModelValue } from "@web/lib/modelValue";
 import { buildKnownModelIndex, unknownModelValues } from "@web/lib/modelValidation";
+import { validateKeyForm } from "@web/lib/keyBudgetValidation";
 import Card from "@web/components/ui/Card";
 import Button from "@web/components/ui/Button";
 import Input from "@web/components/ui/Input";
@@ -157,6 +158,7 @@ export default function EndpointPage() {
   const [providers, setProviders] = useState<ProviderItem[]>([]);
   const [combos, setCombos] = useState<ComboConfig[]>([]);
   const [loading, setLoading] = useState(true);
+  const [loadErrors, setLoadErrors] = useState<{ keys?: string; aux?: string }>({});
   const [copiedId, setCopiedId] = useState("");
   const [visibleKeys, setVisibleKeys] = useState<Set<string>>(new Set());
   const [expandedModelKeys, setExpandedModelKeys] = useState<Set<string>>(new Set());
@@ -180,20 +182,33 @@ export default function EndpointPage() {
   const [deleting, setDeleting] = useState(false);
 
   const loadAll = async () => {
-    try {
-      const [keysRes, cfgRes, combosRes] = await Promise.all([
-        apiFetch<{ keys: ApiKeyItem[] }>("/api/admin/virtual-keys"),
-        apiFetch<AdminConfigResponse>("/api/admin/config"),
-        apiFetch<{ combos: ComboConfig[] }>("/api/admin/combos"),
-      ]);
-      setKeys(keysRes.keys || []);
-      setProviders(cfgRes.providers || []);
-      setCombos(combosRes.combos || []);
-    } catch (err: any) {
-      notify("error", err.message || "Failed to load API keys");
-    } finally {
-      setLoading(false);
+    setLoading(true);
+    // Three independent sources: one failing must not hide the others (a single
+    // `Promise.all` made a config/combos error render "No API keys yet").
+    const [keysRes, cfgRes, combosRes] = await Promise.allSettled([
+      apiFetch<{ keys: ApiKeyItem[] }>("/api/admin/virtual-keys"),
+      apiFetch<AdminConfigResponse>("/api/admin/config"),
+      apiFetch<{ combos: ComboConfig[] }>("/api/admin/combos"),
+    ]);
+    const errors: { keys?: string; aux?: string } = {};
+    if (keysRes.status === "fulfilled") setKeys(keysRes.value.keys || []);
+    else errors.keys = (keysRes.reason as any)?.message || "Failed to load API keys";
+
+    const auxMessage = cfgRes.status === "rejected" || combosRes.status === "rejected"
+      ? ((cfgRes.status === "rejected" ? cfgRes.reason : (combosRes as PromiseRejectedResult).reason) as any)?.message ||
+        "Failed to load providers and combos"
+      : null;
+    if (cfgRes.status === "fulfilled") setProviders(cfgRes.value.providers || []);
+    if (combosRes.status === "fulfilled") setCombos(combosRes.value.combos || []);
+
+    if (errors.keys) notify("error", errors.keys);
+    if (auxMessage) {
+      errors.aux = auxMessage;
+      // The allowlist picker degrades (no providers/combos) but still works.
+      notify("warning", auxMessage);
     }
+    setLoadErrors(errors);
+    setLoading(false);
   };
 
   useEffect(() => {
@@ -273,9 +288,19 @@ export default function EndpointPage() {
   );
 
   const handleSaveKey = async () => {
-    const rpmLimit = formRpm.trim() ? Number(formRpm) : undefined;
-    const dailyBudgetUsd = formDailyBudget.trim() ? Number(formDailyBudget) : undefined;
-    const monthlyBudgetUsd = formMonthlyBudget.trim() ? Number(formMonthlyBudget) : undefined;
+    // Reject a budget that is not positive (RPM not a positive integer) instead
+    // of saving it: `-5` passes the input `min` it never enforces and the server
+    // treats any non-zero limit as active, bricking the key with a 402.
+    const validated = validateKeyForm({
+      rpm: formRpm,
+      dailyBudget: formDailyBudget,
+      monthlyBudget: formMonthlyBudget,
+    });
+    if (!validated.ok) {
+      notify("error", t(`endpoint.keyError.${validated.code}` as never));
+      return;
+    }
+    const { rpmLimit, dailyBudgetUsd, monthlyBudgetUsd } = validated;
     const allowedModels = formRestricted
       ? formAllowedModels.filter((m) => m && m !== "*")
       : ["*"];
@@ -470,6 +495,17 @@ export default function EndpointPage() {
       >
         {loading ? (
           <div className="py-8 text-center text-sm text-text-muted">{t("common.loading")}</div>
+        ) : loadErrors.keys ? (
+          <div className="py-10 text-center border border-dashed border-red-500/40 rounded-xl">
+            <div className="inline-flex items-center justify-center w-12 h-12 rounded-full bg-red-500/10 text-red-500 mb-3">
+              <span className="material-symbols-outlined text-[24px]">error</span>
+            </div>
+            <p className="text-sm font-medium text-text-main mb-1">{t("endpoint.keysLoadFailed")}</p>
+            <p className="text-xs text-text-muted break-words max-w-md mx-auto mb-3">{loadErrors.keys}</p>
+            <Button size="sm" icon="refresh" onClick={() => void loadAll()}>
+              {t("common.retry")}
+            </Button>
+          </div>
         ) : keys.length === 0 ? (
           <div className="py-10 text-center border border-dashed border-border rounded-xl">
             <div className="inline-flex items-center justify-center w-12 h-12 rounded-full bg-primary/10 text-primary mb-3">
@@ -482,6 +518,19 @@ export default function EndpointPage() {
           </div>
         ) : (
           <div className="divide-y divide-border-subtle">
+            {loadErrors.aux && (
+              <div className="mb-2 flex flex-wrap items-center gap-2 rounded-lg border border-amber-500/40 bg-amber-500/5 px-3 py-2 text-xs text-amber-700 dark:text-amber-300">
+                <span className="material-symbols-outlined text-[16px]">warning</span>
+                <span className="min-w-0 break-words">{loadErrors.aux}</span>
+                <button
+                  type="button"
+                  onClick={() => void loadAll()}
+                  className="ml-auto rounded px-2 py-0.5 font-medium text-primary hover:bg-primary/10 cursor-pointer"
+                >
+                  {t("common.retry")}
+                </button>
+              </div>
+            )}
             {keys.map((vk) => {
               const fullKey = vk.key || vk.id;
               const isVisible = visibleKeys.has(vk.id);

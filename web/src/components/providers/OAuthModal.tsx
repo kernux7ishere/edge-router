@@ -5,6 +5,7 @@ import Modal from "@web/components/ui/Modal";
 import Button from "@web/components/ui/Button";
 import Input from "@web/components/ui/Input";
 import Badge from "@web/components/ui/Badge";
+import { isTransientPollError, pollBackoffMs, shouldRetryPoll } from "@web/lib/oauthPoll";
 
 type StartResponse =
   | {
@@ -136,9 +137,13 @@ export default function OAuthModal({
   useEffect(() => {
     if (!isOpen || step !== "waiting" || flowType !== "device_code" || !deviceCode) return;
     let cancelled = false;
+    // Consecutive transient failures (network/timeout) for the current wait;
+    // a successful poll resets it.
+    let failures = 0;
 
     const pollOnce = async () => {
       if (cancelled) return;
+      let delayMs = pollIntervalSec * 1000;
       try {
         const res = await apiFetch<{
           ok: boolean;
@@ -150,12 +155,14 @@ export default function OAuthModal({
           body: JSON.stringify({ deviceCode }),
         });
         if (cancelled) return;
+        failures = 0;
         if (res.status === "connected") {
           setSuccessMsg(res.message || `${providerName} connected successfully.`);
           setStep("success");
           await onSuccessRef.current();
           return;
         }
+        // Only an explicit server verdict is terminal.
         if (res.status === "error") {
           setError(res.error || "Authorization failed");
           setStep("error");
@@ -163,12 +170,19 @@ export default function OAuthModal({
         }
       } catch (err: any) {
         if (cancelled) return;
-        setError(err.message || "Polling failed");
-        setStep("error");
-        return;
+        // A fetch/timeout failure is not an authorization failure: retry with
+        // backoff a few times, only give up after N consecutive errors.
+        if (isTransientPollError(err) && shouldRetryPoll(failures + 1)) {
+          failures += 1;
+          delayMs = pollBackoffMs(pollIntervalSec * 1000, failures);
+        } else {
+          setError(err?.message || "Polling failed");
+          setStep("error");
+          return;
+        }
       }
       if (!cancelled) {
-        pollTimerRef.current = setTimeout(pollOnce, pollIntervalSec * 1000);
+        pollTimerRef.current = setTimeout(pollOnce, delayMs);
       }
     };
 

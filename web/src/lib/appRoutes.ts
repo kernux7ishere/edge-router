@@ -46,7 +46,15 @@ export function routeFromPath(pathname: string): { page: PageId; providerId: str
   const stripped = clean.replace(/^dashboard\//i, "");
   const providerMatch = stripped.match(/^providers\/([^/]+)$/i);
   if (providerMatch) {
-    return { page: "providers", providerId: decodeURIComponent(providerMatch[1]) };
+    // A malformed escape (`/providers/%E0%A4%A`) throws URIError. This runs on
+    // the initial render and in the `popstate` handler, where an uncaught throw
+    // either crashes the dashboard or silently breaks back/forward. Fall back
+    // to the provider list rather than spin the ErrorBoundary.
+    try {
+      return { page: "providers", providerId: decodeURIComponent(providerMatch[1]) };
+    } catch {
+      return { page: "providers", providerId: null };
+    }
   }
   const lower = stripped.toLowerCase();
   if (PAGE_ALIASES[lower]) {

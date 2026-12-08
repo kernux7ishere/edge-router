@@ -8,8 +8,7 @@ import {
 } from "@web/lib/api";
 import { useI18n } from "@web/i18n";
 import { useToast } from "@web/lib/toast";
-import { isProviderConfigured } from "@web/lib/availableModels";
-import { deadProviderIds } from "@web/lib/credentialHealth";
+import { comboIssuesFor, comboProviderChoices } from "@web/lib/comboValidation";
 import {
   assignTargetIds,
   moveItem,
@@ -66,51 +65,51 @@ export default function CombosPage() {
   const [deleting, setDeleting] = useState(false);
 
   const loadData = async () => {
-    try {
-      const [combosRes, cfgRes] = await Promise.all([
-        apiFetch<{ combos: ComboConfig[] }>("/api/admin/combos"),
-        apiFetch<AdminConfigResponse>("/api/admin/config"),
-      ]);
-      setCombos(combosRes.combos || []);
-      const connectedProviders = (cfgRes.providers || []).filter(isProviderConfigured);
-      setProviders(connectedProviders);
-      setAllProviders(cfgRes.providers || []);
-      if (!addProvider && connectedProviders.length) {
-        setAddProvider(connectedProviders[0].id);
-        setAddModel(connectedProviders[0].models?.[0] || "");
+    // P2-18: fetch both endpoints independently — one failing must not throw
+    // away the other's result (an empty combo list looked like "no combos").
+    const [combosRes, cfgRes] = await Promise.allSettled([
+      apiFetch<{ combos: ComboConfig[] }>("/api/admin/combos"),
+      apiFetch<AdminConfigResponse>("/api/admin/config"),
+    ]);
+    if (combosRes.status === "fulfilled") setCombos(combosRes.value.combos || []);
+    else notify("error", combosRes.reason?.message || "Failed to load combos");
+
+    if (cfgRes.status === "fulfilled") {
+      const all = cfgRes.value.providers || [];
+      // P1-14: the target model field is free text, so any provider with a
+      // usable credential can be added — even one with no catalogued models.
+      const usable = comboProviderChoices(all);
+      setProviders(usable);
+      setAllProviders(all);
+      if (!addProvider && usable.length) {
+        setAddProvider(usable[0].id);
+        setAddModel(usable[0].models?.[0] || "");
       }
-    } catch (err: any) {
-      notify("error", err.message || "Failed to load combos");
-    } finally {
-      setLoading(false);
+    } else {
+      notify("error", cfgRes.reason?.message || "Failed to load providers");
     }
+    setLoading(false);
   };
 
   useEffect(() => {
     loadData();
   }, []);
 
-  /** Providers that cannot serve anything (no enabled credential). */
-  const deadProviders = useMemo(() => deadProviderIds(allProviders), [allProviders]);
-
-  /** Steps that will fail: dead provider, or a model missing from its list. */
+  /**
+   * Steps that will fail: dead provider, a model missing from its list, or a
+   * provider with no known models (unverified — P1-15).
+   */
   const targetIssues = useMemo(() => {
-    const byId = new Map(allProviders.map((p) => [p.id, p]));
-    return (targets: ComboTarget[]) =>
-      targets.map((target) => {
-        const provider = byId.get(target.provider);
-        const dead = !provider || deadProviders.has(target.provider);
-        const models = [...(provider?.models || []), ...(provider?.allModels || [])];
-        const unknownModel = Boolean(provider) && models.length > 0 && !models.includes(target.model);
-        return { dead, unknownModel };
-      });
-  }, [allProviders, deadProviders]);
+    return (targets: ComboTarget[]) => comboIssuesFor(allProviders, targets);
+  }, [allProviders]);
 
   const selectedProviderModels = useMemo(() => {
-    const p = providers.find((item) => item.id === addProvider);
+    const p =
+      providers.find((item) => item.id === addProvider) ||
+      allProviders.find((item) => item.id === addProvider);
     // Only offer enabled models; disabled ones are managed on the provider page.
     return p?.models || [];
-  }, [providers, addProvider]);
+  }, [providers, allProviders, addProvider]);
 
   const openCreate = () => {
     setEditingCombo(null);
@@ -165,17 +164,23 @@ export default function CombosPage() {
 
   const handleSaveCombo = async () => {
     if (!formName.trim()) return;
+    // P2-13: a combo with no steps can never serve a request.
+    if (formTargets.length === 0) return;
     // Warn (do not block) about steps that cannot work, so a dead provider or a
     // typo in a model id is visible before the combo ships.
     const issues = formTargets
       .map((target, idx) => ({ target, issue: targetIssues(formTargets)[idx] }))
-      .filter(({ issue }) => issue?.dead || issue?.unknownModel);
+      .filter(({ issue }) => issue?.dead || issue?.unknownModel || issue?.unverifiable);
     if (issues.length > 0) {
       const summary = issues
         .map(
           ({ target, issue }) =>
             `#${target.priority ?? 0} ${target.provider}/${target.model} — ${
-              issue?.dead ? t("combos.deadStep") : t("combos.unknownModelStep")
+              issue?.dead
+                ? t("combos.deadStep")
+                : issue?.unverifiable
+                  ? t("combos.unverifiedModelStep")
+                  : t("combos.unknownModelStep")
             }`
         )
         .join("\n");
@@ -256,7 +261,7 @@ export default function CombosPage() {
     try {
       const res = await apiFetch<{ results: ModelTestResult[] }>("/api/admin/combos/test", {
         method: "POST",
-        body: JSON.stringify({ comboId: combo.id, targets: combo.targets }),
+        body: JSON.stringify({ comboId: combo.id, targets: combo.targets || [] }),
       });
       setTestResults((prev) => ({ ...prev, [combo.id]: res.results || [] }));
       const okCount = (res.results || []).filter((r) => r.success).length;
@@ -312,7 +317,7 @@ export default function CombosPage() {
                     <div className="flex items-center gap-2 flex-wrap">
                       <code className="text-sm font-bold font-mono text-text-main">{combo.id}</code>
                       <Badge variant="primary" size="sm">
-                        {combo.strategy}
+                        {combo.strategy || "priority"}
                       </Badge>
                       <Badge variant={combo.enabled ? "success" : "default"} size="sm" dot>
                         {combo.enabled ? t("common.active") : t("common.inactive")}
@@ -330,19 +335,21 @@ export default function CombosPage() {
                 </div>
 
                 <div className="flex flex-col gap-1.5">
-                  {combo.targets.length === 0 ? (
+                  {(combo.targets || []).length === 0 ? (
                     <p className="text-xs text-text-muted italic">No targets configured.</p>
                   ) : (
-                    combo.targets.map((target, idx) => {
+                    (combo.targets || []).map((target, idx) => {
                       const tr = results?.find(
                         (r) => r.provider === target.provider && r.model === target.model
                       );
-                      const issue = targetIssues(combo.targets)[idx];
+                      const issue = targetIssues(combo.targets || [])[idx];
                       const issueText = issue?.dead
                         ? t("combos.deadStep")
                         : issue?.unknownModel
                           ? t("combos.unknownModelStep")
-                          : "";
+                          : issue?.unverifiable
+                            ? t("combos.unverifiedModelStep")
+                            : "";
                       return (
                         <div
                           key={targetKey(target, idx)}
@@ -378,10 +385,11 @@ export default function CombosPage() {
 
                 {combo.enabled !== false &&
                   (() => {
-                    const issues = targetIssues(combo.targets);
+                    const issues = targetIssues(combo.targets || []);
                     const deadCount = issues.filter((i) => i.dead).length;
                     const unknownCount = issues.filter((i) => i.unknownModel).length;
-                    if (deadCount === 0 && unknownCount === 0) return null;
+                    const unverifiedCount = issues.filter((i) => i.unverifiable).length;
+                    if (deadCount === 0 && unknownCount === 0 && unverifiedCount === 0) return null;
                     return (
                       <div className="flex items-start gap-1.5 rounded-lg border border-amber-500/40 bg-amber-500/10 px-2.5 py-1.5 text-[11px] text-amber-600 dark:text-amber-400">
                         <span className="material-symbols-outlined text-[14px] shrink-0">warning</span>
@@ -389,6 +397,9 @@ export default function CombosPage() {
                           {[
                             deadCount > 0 ? `${deadCount} × ${t("combos.deadStep")}` : "",
                             unknownCount > 0 ? `${unknownCount} × ${t("combos.unknownModelStep")}` : "",
+                            unverifiedCount > 0
+                              ? `${unverifiedCount} × ${t("combos.unverifiedModelStep")}`
+                              : "",
                           ]
                             .filter(Boolean)
                             .join(" · ")}
@@ -439,7 +450,11 @@ export default function CombosPage() {
             <Button variant="ghost" onClick={() => setModalOpen(false)}>
               {t("common.cancel")}
             </Button>
-            <Button onClick={handleSaveCombo} loading={saving} disabled={!formName.trim()}>
+            <Button
+              onClick={handleSaveCombo}
+              loading={saving}
+              disabled={!formName.trim() || formTargets.length === 0}
+            >
               {t("common.save")}
             </Button>
           </>
@@ -456,7 +471,13 @@ export default function CombosPage() {
             />
             <Select
               label={t("combos.strategy")}
-              options={STRATEGY_OPTIONS}
+              // P2-19: a strategy saved by an older build (or forged) is shown
+              // as its own option instead of an empty field.
+              options={
+                STRATEGY_OPTIONS.some((o) => o.value === formStrategy)
+                  ? STRATEGY_OPTIONS
+                  : [...STRATEGY_OPTIONS, { value: formStrategy, label: formStrategy }]
+              }
               value={formStrategy}
               onChange={(e) => setFormStrategy(e.target.value as ComboConfig["strategy"])}
             />
@@ -473,6 +494,11 @@ export default function CombosPage() {
 
           <div className="border-t border-border-subtle pt-3 flex flex-col gap-2.5">
             <label className="text-sm font-medium text-text-main">{t("combos.targets")}</label>
+            {formTargets.length === 0 && (
+              <p className="text-[11px] text-amber-600 dark:text-amber-400">
+                {t("combos.noTargetsWarning")}
+              </p>
+            )}
 
             {formTargets.length > 0 && (
               <div className="flex flex-col gap-1.5 max-h-52 overflow-y-auto custom-scrollbar">
@@ -482,7 +508,9 @@ export default function CombosPage() {
                     ? t("combos.deadStep")
                     : issue?.unknownModel
                       ? t("combos.unknownModelStep")
-                      : "";
+                      : issue?.unverifiable
+                        ? t("combos.unverifiedModelStep")
+                        : "";
                   return (
                   <div
                     key={targetKey(target, idx)}
@@ -539,7 +567,9 @@ export default function CombosPage() {
                 onChange={(e) => {
                   const nextId = e.target.value;
                   setAddProvider(nextId);
-                  const nextProv = providers.find((p) => p.id === nextId);
+                  const nextProv =
+                    providers.find((p) => p.id === nextId) ||
+                    allProviders.find((p) => p.id === nextId);
                   setAddModel(nextProv?.models?.[0] || "");
                 }}
               />

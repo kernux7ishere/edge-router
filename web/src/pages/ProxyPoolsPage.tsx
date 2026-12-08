@@ -7,7 +7,7 @@ import Button from "@web/components/ui/Button";
 import Input from "@web/components/ui/Input";
 import Badge from "@web/components/ui/Badge";
 import Toggle from "@web/components/ui/Toggle";
-import Modal from "@web/components/ui/Modal";
+import Modal, { ConfirmModal } from "@web/components/ui/Modal";
 
 type ProbeResult = { okProbe: boolean; ip?: string; latencyMs?: number; error?: string };
 type PoolDraft = { id?: string; name: string; enabled: boolean; entries: ProxyPoolEntry[] };
@@ -36,6 +36,10 @@ export default function ProxyPoolsPage() {
   const [relayUrl, setRelayUrl] = useState("");
   const [relayDraft, setRelayDraft] = useState("");
   const [loading, setLoading] = useState(true);
+  /** P1-20: a failed load is an error state, not "you have no pools". */
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const [deleteTarget, setDeleteTarget] = useState<ProxyPool | null>(null);
+  const [deleting, setDeleting] = useState(false);
   const [savingRelay, setSavingRelay] = useState(false);
   const [modalOpen, setModalOpen] = useState(false);
   const [draft, setDraft] = useState<PoolDraft>(blankDraft());
@@ -46,12 +50,14 @@ export default function ProxyPoolsPage() {
   const [probing, setProbing] = useState<string | null>(null);
   const load = useCallback(async () => {
     setLoading(true);
+    setLoadError(null);
     try {
       const result = await apiFetch<{ pools: ProxyPool[]; relayUrl: string }>("/api/admin/proxy-pools");
       setPools(result.pools || []);
       setRelayUrl(result.relayUrl || "");
       setRelayDraft(result.relayUrl || "");
     } catch (err: any) {
+      setLoadError(err.message || "Failed to load proxy pools");
       notify("error", err.message || "Failed to load proxy pools");
     } finally {
       setLoading(false);
@@ -160,14 +166,20 @@ export default function ProxyPoolsPage() {
     }
   };
 
-  const deletePool = async (pool: ProxyPool) => {
-    if (!window.confirm(`Delete proxy pool “${pool.name}”?`)) return;
+  // P2-27: use the shared ConfirmModal like every other destructive action.
+  const deletePool = async () => {
+    const pool = deleteTarget;
+    if (!pool) return;
+    setDeleting(true);
     try {
       await apiFetch(`/api/admin/proxy-pools/${encodeURIComponent(pool.id)}`, { method: "DELETE" });
       setPools((current) => current.filter((item) => item.id !== pool.id));
+      setDeleteTarget(null);
       notify("success", "Proxy pool deleted");
     } catch (err: any) {
       notify("error", err.message || "Failed to delete proxy pool");
+    } finally {
+      setDeleting(false);
     }
   };
 
@@ -209,8 +221,10 @@ export default function ProxyPoolsPage() {
             variant="secondary"
             icon="playlist_add"
             onClick={() => {
+              // P2-27: never pre-fill importable text — the placeholder shows
+              // the format, but a stray "Import" click must not save a fake proxy.
               openCreate();
-              setBatchText("socks5h://user:password@host:1080, Proxy 1");
+              setBatchText("");
             }}
           >
             Batch Import
@@ -262,6 +276,13 @@ export default function ProxyPoolsPage() {
 
       {loading ? (
         <div className="py-16 text-center text-text-muted"><span className="material-symbols-outlined animate-spin text-3xl">progress_activity</span></div>
+      ) : loadError ? (
+        <Card padding="lg" className="text-center">
+          <div className="mx-auto mb-4 flex size-14 items-center justify-center rounded-2xl bg-red-500/10 text-red-500"><span className="material-symbols-outlined text-3xl">error</span></div>
+          <h2 className="text-lg font-semibold text-text-main">{t("proxyPools.loadFailedTitle")}</h2>
+          <p className="mt-1 text-sm text-red-600 dark:text-red-400 break-words">{loadError}</p>
+          <Button className="mt-4" icon="refresh" onClick={() => void load()}>{t("common.retry")}</Button>
+        </Card>
       ) : filteredPools.length === 0 ? (
         <Card padding="lg" className="text-center">
           <div className="mx-auto mb-4 flex size-14 items-center justify-center rounded-2xl bg-brand-500/10 text-brand-500"><span className="material-symbols-outlined text-3xl">router</span></div>
@@ -296,7 +317,7 @@ export default function ProxyPoolsPage() {
                   <span className="text-xs text-text-muted">{pool.enabled ? "Pool active" : "Pool disabled"} · proxies assigned per provider or connection</span>
                   <div className="flex gap-2">
                     <Button size="sm" variant="secondary" icon="edit" onClick={() => openEdit(pool)}>{t("common.edit")}</Button>
-                    <Button size="sm" variant="danger" icon="delete" onClick={() => void deletePool(pool)}>{t("common.delete")}</Button>
+                    <Button size="sm" variant="danger" icon="delete" onClick={() => setDeleteTarget(pool)}>{t("common.delete")}</Button>
                   </div>
                 </div>
               </div>
@@ -332,6 +353,17 @@ export default function ProxyPoolsPage() {
           </div>
         </div>
       </Modal>
+
+      <ConfirmModal
+        isOpen={Boolean(deleteTarget)}
+        onClose={() => setDeleteTarget(null)}
+        onConfirm={deletePool}
+        title={t("proxyPools.deleteTitle")}
+        message={t("proxyPools.deleteMsg", { name: deleteTarget?.name || "" })}
+        confirmText={t("common.delete")}
+        cancelText={t("common.cancel")}
+        loading={deleting}
+      />
     </div>
   );
 }

@@ -4,7 +4,9 @@ import { useI18n } from "@web/i18n";
 import { useToast } from "@web/lib/toast";
 import {
   filterCliModels,
+  hasConcreteModel,
   isKeyRestricted,
+  keyOptionLabel,
   listCliModelOptions,
   pickValidModel,
   restrictedModelOptions,
@@ -131,12 +133,16 @@ function ModelCombobox({
   value,
   onChange,
   emptyHint,
+  wildcardBadge,
+  wildcardHint,
 }: {
   label: string;
   options: CliModelOption[];
   value: string;
   onChange: (value: string) => void;
   emptyHint?: string;
+  wildcardBadge: string;
+  wildcardHint: string;
 }) {
   const [open, setOpen] = useState(false);
   const [query, setQuery] = useState("");
@@ -208,13 +214,21 @@ function ModelCombobox({
                   setOpen(false);
                   setQuery("");
                 }}
-                className={`block w-full truncate px-3 py-1.5 text-left text-xs font-mono ${
+                className={`flex w-full items-center justify-between gap-2 truncate px-3 py-1.5 text-left text-xs font-mono ${
                   option.value === value
                     ? "bg-primary/10 text-primary"
                     : "text-text-main hover:bg-surface-2"
                 }`}
               >
-                {option.label}
+                <span className="truncate">{option.label}</span>
+                {option.wildcard && (
+                  <span
+                    className="shrink-0 rounded bg-amber-500/15 px-1.5 py-0.5 text-[10px] font-sans font-medium text-amber-600 dark:text-amber-400"
+                    title={wildcardHint}
+                  >
+                    {wildcardBadge}
+                  </span>
+                )}
               </button>
             ))
           )}
@@ -287,27 +301,33 @@ export default function CliToolsPage() {
   );
 
   // When the key (or the catalogue behind it) changes, keep the current model
-  // if the key still allows it, otherwise fall back to the first allowed one.
+  // if the key still allows it, otherwise fall back to the first concrete one.
   // The effect is keyed on stable primitives, not on the options array: a
   // restricted key's options can be a fresh array on every render, which would
-  // make `[modelOptions]` re-fire forever.
+  // make `[modelOptions]` re-fire forever. `catalogueKey` changes when the
+  // loaded data first arrives (P2-8), so a model that no longer exists after
+  // the catalogue loads is re-validated; a wildcard is never auto-picked.
+  const catalogueKey = `${keyItems.length}:${combos.length}:${providers.length}`;
   const modelOptionsRef = useRef(modelOptions);
   modelOptionsRef.current = modelOptions;
   useEffect(() => {
     setSelectedModel((current) => pickValidModel(modelOptionsRef.current, current));
-  }, [selectedKeyId, keyRestricted]);
+  }, [selectedKeyId, keyRestricted, catalogueKey]);
 
   const keyValue = selectedKey ? selectedKey.id : customKey.trim() || CUSTOM_KEY_VALUE;
 
+  /** P2-7: with no concrete model there is nothing a snippet could call. */
+  const noUsableModel = modelOptions.length === 0 || !hasConcreteModel(modelOptions);
+
   const snippet = useMemo(() => {
-    if (!selectedTool) return "";
+    if (!selectedTool || noUsableModel) return "";
     return selectedTool.buildSnippet({
       baseUrl: `${origin}/v1`,
       rootUrl: origin,
       apiKey: keyValue,
-      model: selectedModel.trim() || "omni-free",
+      model: selectedModel.trim(),
     });
-  }, [selectedTool, origin, keyValue, selectedModel]);
+  }, [selectedTool, origin, keyValue, selectedModel, noUsableModel]);
 
   const handleCopy = async () => {
     try {
@@ -320,10 +340,9 @@ export default function CliToolsPage() {
   };
 
   const keyOptions = [
-    ...keyItems.map((k) => ({
-      value: k.id,
-      label: `${k.name} — ${k.keyPreview}${isKeyRestricted(k) ? ` (${(k.allowedModels || []).length} models)` : ""}`,
-    })),
+    // P2-9: a disabled key stays selectable (its snippet is still useful for
+    // rotation) but is marked, as on the Endpoint page.
+    ...keyItems.map((k) => ({ value: k.id, label: keyOptionLabel(k) })),
     { value: CUSTOM_KEY, label: t("cli.customKeyOption") },
   ];
 
@@ -427,6 +446,8 @@ export default function CliToolsPage() {
                 value={selectedModel}
                 onChange={setSelectedModel}
                 emptyHint={t("cli.noModelsForKey")}
+                wildcardBadge={t("cli.wildcardBadge")}
+                wildcardHint={t("cli.wildcardHint")}
               />
             </div>
 
@@ -440,13 +461,27 @@ export default function CliToolsPage() {
                   variant="secondary"
                   icon={copied ? "check" : "content_copy"}
                   onClick={handleCopy}
+                  disabled={noUsableModel}
                 >
                   {copied ? t("common.copied") : t("common.copy")}
                 </Button>
               </div>
-              <pre className="max-h-72 overflow-auto rounded-xl border border-border-subtle bg-bg p-3 text-[11px] leading-relaxed font-mono text-text-main whitespace-pre-wrap break-all">
-                {snippet}
-              </pre>
+              {noUsableModel ? (
+                // P2-7/P1-11: never render (or copy) a snippet whose model the
+                // key cannot call.
+                <div className="rounded-xl border border-amber-500/40 bg-amber-500/10 p-3 text-xs text-amber-600 dark:text-amber-400 flex items-start gap-2">
+                  <span className="material-symbols-outlined text-[16px] shrink-0">warning</span>
+                  <span>
+                    {modelOptions.length === 0
+                      ? t("cli.snippetNoModels")
+                      : t("cli.snippetOnlyWildcards")}
+                  </span>
+                </div>
+              ) : (
+                <pre className="max-h-72 overflow-auto rounded-xl border border-border-subtle bg-bg p-3 text-[11px] leading-relaxed font-mono text-text-main whitespace-pre-wrap break-all">
+                  {snippet}
+                </pre>
+              )}
             </div>
           </div>
         )}

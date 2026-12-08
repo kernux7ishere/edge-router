@@ -51,6 +51,33 @@ export default function KeyAccessControls({
     setAllow(allow.filter((e) => e.toLowerCase() !== val.toLowerCase()));
   };
 
+  /**
+   * Picker deselect for a model row: remove the canonical `provider/model`
+   * entry, plus a legacy bare-id entry when exactly one provider serves it
+   * (older allowlists stored the bare model id).
+   */
+  const removePickedItem = (item: SelectableModelItem) => {
+    const providerId = item.providerId;
+    if (!providerId) {
+      removeValue(item.value);
+      return;
+    }
+    const canonical = `${providerId}/${item.id}`.toLowerCase();
+    const bare = item.id.toLowerCase();
+    // A legacy bare-id entry can only be dropped unambiguously when no other
+    // provider serves the same bare model id (it would be a different model).
+    const bareEntryIsAmbiguous = providers.some(
+      (p) =>
+        p.id.toLowerCase() !== providerId.toLowerCase() &&
+        (p.models || []).some(
+          (m) => (m.startsWith(`${p.id}/`) ? m.slice(p.id.length + 1) : m).toLowerCase() === bare
+        )
+    );
+    const drop = new Set([canonical]);
+    if (!bareEntryIsAmbiguous) drop.add(bare);
+    setAllow(allow.filter((e) => !drop.has(e.toLowerCase())));
+  };
+
   const addBatch = (items: SelectableModelItem[]) => {
     const existing = new Set(allow.map((e) => e.toLowerCase()));
     const next = [...allow];
@@ -160,7 +187,7 @@ export default function KeyAccessControls({
           isOpen={pickerOpen}
           onClose={() => setPickerOpen(false)}
           onSelect={addItem}
-          onDeselect={(item) => removeValue(item.value)}
+          onDeselect={(item) => removePickedItem(item)}
           onSelectBatch={addBatch}
           onDeselectBatch={removeBatch}
           providers={providers}

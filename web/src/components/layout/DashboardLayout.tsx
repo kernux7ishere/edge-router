@@ -94,8 +94,10 @@ export default function DashboardLayout({
     }
   }, [sidebarOpen]);
 
+  // h-dvh: 100vh includes the mobile URL bar, so the layout jittered as the
+  // browser chrome appeared/disappeared. dvh tracks the real viewport.
   return (
-    <div className="flex h-screen w-full overflow-hidden bg-bg">
+    <div className="flex h-dvh w-full overflow-hidden bg-bg">
       {/* Toast Stack */}
       <div className="fixed top-4 right-4 z-[80] flex w-[min(92vw,380px)] flex-col gap-2 pointer-events-none">
         {toasts.map((n) => {

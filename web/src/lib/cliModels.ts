@@ -6,6 +6,8 @@ export interface CliModelOption {
   value: string;
   label: string;
   kind: "combo" | "model";
+  /** Allowlist pattern such as `river/*`: shown, but never a snippet model. */
+  wildcard?: boolean;
 }
 
 /** Canonical value for a provider's model: `provider/model` (keeps @cf/ ids as-is). */
@@ -51,16 +53,40 @@ export function isKeyRestricted(key: { restricted?: boolean; allowedModels?: str
 }
 
 /**
- * Options for a restricted key: its allowlist entries as-is (wildcards such as
- * `omni-best-tools/*` stay literal, they are not expanded).
+ * An allowlist entry that is a pattern (`river/*`, `gemini/*`, a lone `*`),
+ * not a model id a client can send. P1-11: such entries must never end up in
+ * a generated snippet.
+ */
+export function isWildcardModel(entry: string): boolean {
+  const value = (entry || "").trim();
+  return value === "*" || value.includes("*");
+}
+
+/**
+ * Options for a restricted key: its allowlist entries as-is, wildcards kept so
+ * the picker can show them (marked via `wildcard`) and never auto-select them.
+ * P2-7: a lone `*` is not a usable model either — it is left out entirely.
  */
 export function restrictedModelOptions(key: { allowedModels?: string[] } | null): CliModelOption[] {
   return (key?.allowedModels || [])
-    .filter((entry) => entry && entry !== "*")
-    .map((entry) => ({ value: entry, label: entry, kind: entry.endsWith("/*") ? "combo" : "model" }));
+    .filter((entry) => entry && entry.trim())
+    .map((entry): CliModelOption => {
+      const wildcard = isWildcardModel(entry);
+      return {
+        value: entry,
+        label: entry,
+        kind: entry.endsWith("/*") ? "combo" : "model",
+        wildcard,
+      };
+    })
+    .filter((option) => !(option.wildcard && option.value.trim() === "*"));
 }
 
-/** Keeps the current selection when it is still valid, else takes the first option. */
+/**
+ * Keeps the current selection when it is still valid, else takes the first
+ * concrete (non-wildcard) option. P1-11: a pattern is only kept if it is
+ * literally what the user picked; it is never chosen automatically.
+ */
 export function pickValidModel(
   options: CliModelOption[],
   previous: string,
@@ -68,8 +94,27 @@ export function pickValidModel(
 ): string {
   const current = (previous || "").trim();
   if (current && options.some((o) => o.value === current)) return current;
-  if (options.length > 0) return options[0].value;
+  const concrete = options.find((o) => !o.wildcard);
+  if (concrete) return concrete.value;
   return fallback;
+}
+
+/** True when the catalogue has nothing a snippet could legitimately use. */
+export function hasConcreteModel(options: CliModelOption[]): boolean {
+  return options.some((o) => !o.wildcard);
+}
+
+/** Option for the key picker: disabled keys stay listed, clearly marked (P2-9). */
+export function keyOptionLabel(key: {
+  name: string;
+  keyPreview: string;
+  restricted?: boolean;
+  allowedModels?: string[];
+  enabled?: boolean;
+}): string {
+  const restricted = isKeyRestricted(key);
+  const disabled = key.enabled === false ? " (disabled)" : "";
+  return `${key.name} — ${key.keyPreview}${restricted ? ` (${(key.allowedModels || []).length} models)` : ""}${disabled}`;
 }
 
 /** Case-insensitive search across the option id (not the "Combo:" label prefix). */

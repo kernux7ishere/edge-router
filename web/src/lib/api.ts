@@ -114,7 +114,12 @@ export async function apiFetchNdjson<T = any>(
   // A stream is not a short request: wait for the first line (headers can take
   // a while on a 40-model batch), then watch the gap between lines.
   const controller = new AbortController();
-  const res = await fetchWithTimeout(path, {
+  // Two distinct deadlines: one for the response headers (a Worker that never
+  // answers) and the per-line watchdog below (a stream that goes silent mid-way).
+  const firstByte = setTimeout(() => controller.abort(), API_STREAM_IDLE_TIMEOUT_MS);
+  let res: Response;
+  try {
+    res = await fetchWithTimeout(path, {
     ...rest,
     headers: {
       Accept: "application/x-ndjson",
@@ -122,7 +127,15 @@ export async function apiFetchNdjson<T = any>(
       ...(token ? { Authorization: `Bearer ${token}` } : {}),
       ...(headers || {}),
     },
-  }, API_STREAM_IDLE_TIMEOUT_MS, controller);
+    }, API_STREAM_IDLE_TIMEOUT_MS, controller);
+  } catch (err) {
+    // The abort above surfaces as the same ApiError the caller already handles.
+    throw err instanceof ApiError
+      ? err
+      : new ApiError(`Test stream did not start within ${API_STREAM_IDLE_TIMEOUT_MS / 1000}s`, API_TIMEOUT_STATUS);
+  } finally {
+    clearTimeout(firstByte);
+  }
   if (!res.ok) {
     if (res.status === 401 && !tokenOverride && onUnauthorizedHandler) {
       onUnauthorizedHandler();

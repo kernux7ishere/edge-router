@@ -25,7 +25,8 @@ import ProviderIcon from "@web/components/ui/ProviderIcon";
 import OAuthModal from "@web/components/providers/OAuthModal";
 import AddApiKeyModal from "@web/components/providers/AddApiKeyModal";
 import EditConnectionModal, { type EditableConnection } from "@web/components/providers/EditConnectionModal";
-import { CAP_BITS, KIND_BITS, canonLookupKey, capsList, ctxLabel, decodeMeta, kindName } from "@web/lib/modelMeta";
+import { CAP_BITS, KIND_BITS, SRC_UNCLASSIFIED, canonLookupKey, capsList, ctxLabel, decodeMeta, metaKindLabel } from "@web/lib/modelMeta";
+import { formatModelTestError } from "@web/lib/modelTestError";
 import { disableCandidates, isTestableMeta, setCapBit, testableModels, unknownCaps } from "@web/lib/modelTesting";
 
 export default function ProviderDetailPage({
@@ -692,21 +693,52 @@ export default function ProviderDetailPage({
     if (!provider) return;
     const known = provider.allModels || provider.models || [];
     if (known.length === 0) return;
+    // Only send the rows whose state actually changes.
+    const toChange = known.filter(
+      (m) => (modelStates[`${provider.id}/${m}`]?.enabled !== false) !== enabled
+    );
+    if (toChange.length === 0) {
+      notify("info", enabled ? "All models are already enabled" : "All models are already disabled");
+      return;
+    }
     setBatchToggling(true);
     try {
-      for (const m of known) {
-        const current = modelStates[`${provider.id}/${m}`]?.enabled !== false;
-        if (current !== enabled) {
-          await apiFetch("/api/admin/models/toggle", {
-            method: "POST",
-            body: JSON.stringify({ provider: provider.id, model: m, enabled }),
-          });
-        }
-      }
+      // One request: the per-model loop sent hundreds of sequential POSTs (a
+      // slow phone link timed out halfway) and could not report which models
+      // failed.
+      const res = await apiFetch<{ ok: boolean; disabled?: string[]; error?: string; failed?: string[] }>(
+        "/api/admin/models/toggle-batch",
+        {
+          method: "POST",
+          body: JSON.stringify({ provider: provider.id, models: toChange, enabled }),
+        },
+      );
+      const changed = enabled ? toChange.filter((m) => !(res?.disabled ?? []).includes(m)) : (res?.disabled ?? []);
+      const failed: string[] =
+        res?.failed && res.failed.length > 0
+          ? res.failed
+          : changed.length < toChange.length
+            ? toChange.filter((m) => !changed.includes(m))
+            : [];
+      if (res && res.ok === false) throw new Error(res.error || "Failed to update models");
       await loadAll();
-      notify("success", enabled ? "All models enabled" : "All models disabled");
+      if (failed.length > 0) {
+        const verb = enabled ? "enabled" : "disabled";
+        notify(
+          "warning",
+          `${changed.length} of ${toChange.length} model(s) ${verb}; ${failed.length} failed: ${failed.slice(0, 5).join(", ")}${failed.length > 5 ? "…" : ""}`,
+        );
+      } else {
+        notify("success", enabled ? "All models enabled" : "All models disabled");
+      }
     } catch (err: any) {
-      notify("error", err.message || "Failed to update models");
+      // The batch endpoint may have applied part of the change before failing;
+      // re-read state so the switches reflect what the server actually holds.
+      await Promise.resolve(loadAll()).catch(() => {});
+      notify(
+        "error",
+        `${err?.message || "Failed to update models"} — some models may not have been updated; retry to finish.`,
+      );
     } finally {
       setBatchToggling(false);
     }
@@ -1223,6 +1255,9 @@ export default function ProviderDetailPage({
                               name: acc.name || acc.email || `Account #${acc.index + 1}`,
                               priority,
                               email: acc.email,
+                              // The status summary does not carry the pool yet;
+                              // do not wipe an existing override with `""`.
+                              proxyPoolId: (acc as { proxyPoolId?: string }).proxyPoolId,
                             })
                           }
                           className="p-1.5 rounded-lg text-text-muted hover:text-text-main hover:bg-surface-2 transition-colors cursor-pointer"
@@ -1358,6 +1393,7 @@ export default function ProviderDetailPage({
                             index: cred.index,
                             name: cred.name,
                             priority: cred.priority,
+                            proxyPoolId: cred.proxyPoolId,
                           })
                         }
                         className="p-1.5 rounded-lg text-text-muted hover:text-text-main hover:bg-surface-2 transition-colors cursor-pointer"
@@ -1971,11 +2007,14 @@ export default function ProviderDetailPage({
 
                 // The badge reads `model:meta`, which only exists once a row has
                 // been classified. An explicit override sets `src = 0`, so when
-                // nothing is found the modal opens in "not routable" (nothing
-                // auto-applies) instead of showing a misleading "default".
-                const meta = metaFor(provider.id, m) ?? { kind: KIND_BITS.none, caps: 0, ctx: 0, src: 5 };
+                // nothing is found the modal opens with kind 0 (nothing
+                // auto-applies), but the label says "unclassified": missing
+                // data is not the same as a known "not routable" tuple.
+                const realMeta = metaFor(provider.id, m);
+                const meta = realMeta ?? { kind: KIND_BITS.none, caps: 0, ctx: 0, src: SRC_UNCLASSIFIED };
                 // Rows without meta (unclassified) stay testable.
                 const testable = isTestableMeta(metaFor(provider.id, m));
+                const testError = tr && !tr.success && tr.error ? formatModelTestError(tr.error) : null;
 
                 return (
                   <div
@@ -2010,8 +2049,8 @@ export default function ProviderDetailPage({
                             title={t("providers.editOverride")}
                             className="inline-flex items-center gap-1 rounded-full border border-border-subtle bg-surface-2 px-2 py-0.5 text-[10px] font-mono text-text-muted hover:border-primary/40 hover:text-primary cursor-pointer"
                           >
-                            <span className="font-semibold text-text-main">{kindName(meta.kind)}</span>
-                            {!supportsKind(provider, meta.kind) && (
+                            <span className="font-semibold text-text-main">{metaKindLabel(realMeta)}</span>
+                            {!supportsKind(provider, meta.kind) && tr?.success !== true && (
                               <span
                                 className="rounded px-1 bg-surface-3 text-text-muted"
                                 title={t("providers.kindNotTested")}
@@ -2027,7 +2066,7 @@ export default function ProviderDetailPage({
                               className={`rounded px-1 ${
                                 meta.src === 0
                                   ? "bg-amber-500/15 text-amber-600 dark:text-amber-400"
-                                  : meta.src === 5
+                                  : meta.src === SRC_UNCLASSIFIED
                                     ? "bg-surface-3 text-text-muted italic"
                                     : "bg-surface-3 text-text-muted"
                               }`}
@@ -2043,10 +2082,25 @@ export default function ProviderDetailPage({
                         )}
                       </div>
                       {tr?.output && (
-                        <p className="text-[11px] text-text-muted truncate mt-0.5">{tr.output}</p>
+                        <p className="text-[11px] text-text-muted truncate mt-0.5" title={tr.output}>{tr.output}</p>
                       )}
-                      {tr?.error && (
-                        <p className="text-[11px] text-red-500 truncate mt-0.5">{tr.error}</p>
+                      {testError && testError.message && (
+                        <div className="mt-1 text-[11px] text-red-500">
+                          {/* Nested JSON errors are unwrapped to `.error.message` and
+                              wrapped (never truncated on one line); the full text
+                              stays available behind "details". */}
+                          <p className="whitespace-pre-wrap break-words">{testError.message}</p>
+                          {testError.hasDetails && (
+                            <details className="mt-0.5">
+                              <summary className="cursor-pointer select-none text-text-muted hover:text-text-main">
+                                {t("providers.errorDetails")}
+                              </summary>
+                              <pre className="mt-1 max-h-48 overflow-auto whitespace-pre-wrap break-all rounded-md bg-surface-2 p-2 text-[10px] text-text-muted custom-scrollbar">
+                                {testError.details}
+                              </pre>
+                            </details>
+                          )}
+                        </div>
                       )}
                     </div>
 
@@ -2118,6 +2172,7 @@ export default function ProviderDetailPage({
         isOAuth={isAntigravity || (hasOAuth && !supportsApiKey)}
         maxPriority={isAntigravity ? sortedAgyAccounts.length : sortedCredentials.length}
         connection={editingConnection}
+        proxyPools={proxyPools}
         onSaved={loadAll}
         onClose={() => setEditingConnection(null)}
       />

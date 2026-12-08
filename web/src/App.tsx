@@ -9,6 +9,7 @@ import {
 import { ThemeProvider } from "@web/lib/theme";
 import { I18nProvider } from "@web/i18n";
 import { ToastProvider } from "@web/lib/toast";
+import { SESSION_LOCK_EVENT } from "@web/lib/sessionLock";
 import { ApiError } from "@web/lib/api";
 import { ErrorBoundary } from "@web/components/ErrorBoundary";
 import DashboardLayout from "@web/components/layout/DashboardLayout";
@@ -65,6 +66,19 @@ function AppShell() {
   useEffect(() => {
     setUnauthorizedHandler(handleLock);
     return () => setUnauthorizedHandler(null);
+  }, [handleLock]);
+
+  // P1-18: a page that deliberately dropped this browser's token (e.g.
+  // "Revert to Env Token") asks the app to show the login gate immediately,
+  // instead of leaving a dead token behind for the next request to 401 on.
+  useEffect(() => {
+    const onLocked = (event: Event) => {
+      const detail = (event as CustomEvent<{ message?: string }>).detail;
+      if (detail?.message) setBootError(detail.message);
+      handleLock();
+    };
+    window.addEventListener(SESSION_LOCK_EVENT, onLocked);
+    return () => window.removeEventListener(SESSION_LOCK_EVENT, onLocked);
   }, [handleLock]);
 
   useEffect(() => {

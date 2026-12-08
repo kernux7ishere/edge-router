@@ -43,6 +43,21 @@ export const SRC_LABELS: Record<number, string> = {
   4: "default",
 };
 
+/** `src` code used by the UI for a row with no `model:meta` entry at all. */
+export const SRC_UNCLASSIFIED = 5;
+
+/**
+ * Badge label for a model row. "No classification data" is not the same thing
+ * as "classified as not routable": a row with no meta (or the UI's synthetic
+ * `src = 5` placeholder, kind 0) reads "unclassified", while a real kind-0
+ * tuple (an explicit/dictionary "not routable") keeps its label.
+ */
+export function metaKindLabel(meta: { kind: number; src?: number } | null): string {
+  if (!meta) return "unclassified";
+  if (meta.src === SRC_UNCLASSIFIED) return "unclassified";
+  return kindName(meta.kind);
+}
+
 /**
  * The `?kind=` name of a model's primary kind. A route may serve several
  * endpoints (kind is a bitmask), so the label comes from the bits rather than an

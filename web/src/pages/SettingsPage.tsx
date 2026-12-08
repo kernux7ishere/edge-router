@@ -7,6 +7,7 @@ import {
 } from "@web/lib/api";
 import { useI18n } from "@web/i18n";
 import { useToast } from "@web/lib/toast";
+import { lockSession } from "@web/lib/sessionLock";
 import Card from "@web/components/ui/Card";
 import Button from "@web/components/ui/Button";
 import Input from "@web/components/ui/Input";
@@ -80,23 +81,41 @@ export default function SettingsPage() {
 
   const loadAll = async () => {
     setLoadError(null);
+    // P2-28: each card loads on its own — a failing auth-token call must not
+    // leave the routing card stuck on a skeleton, nor hide a good response.
     try {
-      const [tokRes, setRes, searchRes] = await Promise.all([
+      const [tokRes, setRes, searchRes] = await Promise.allSettled([
         apiFetch<{ hasCustomToken: boolean; preview: string | null }>("/api/admin/settings/auth-token"),
         apiFetch<{ settings: GatewaySettings }>("/api/admin/settings"),
         apiFetch<{ searchConfig: SearchConfig }>("/api/admin/search"),
       ]);
-      setHasCustomToken(tokRes.hasCustomToken);
-      setTokenPreview(tokRes.preview);
-      setSettings(setRes.settings ?? null);
-      if (searchRes.searchConfig) setSearchCfg(searchRes.searchConfig);
+      const failures: string[] = [];
+      if (tokRes.status === "fulfilled") {
+        setHasCustomToken(tokRes.value.hasCustomToken);
+        setTokenPreview(tokRes.value.preview);
+      } else {
+        failures.push(tokRes.reason?.message || "auth token");
+      }
+      if (setRes.status === "fulfilled") {
+        setSettings(setRes.value.settings ?? null);
+      } else {
+        failures.push(setRes.reason?.message || "settings");
+      }
+      if (searchRes.status === "fulfilled") {
+        if (searchRes.value.searchConfig) setSearchCfg(searchRes.value.searchConfig);
+      } else {
+        failures.push(searchRes.reason?.message || "search config");
+      }
+      // Only an all-out failure blocks the routing card with an error.
+      setLoadError(
+        failures.length === 3 ? failures.join(" · ") || "Failed to load settings" : null
+      );
+      if (failures.length > 0) {
+        notify("error", failures[0]);
+      }
       // The test query/results are session state: start clean on every load.
       setTestQuery("");
       setSearchResults(null);
-    } catch (err: any) {
-      // Without this the routing card's skeleton pulses forever.
-      setLoadError(err?.message || "Failed to load settings");
-      notify("error", err.message || "Failed to load settings");
     } finally {
       setLoadingSettings(false);
     }
@@ -136,7 +155,13 @@ export default function SettingsPage() {
       await apiFetch("/api/admin/settings/auth-token", { method: "DELETE" });
       setHasCustomToken(false);
       setTokenPreview(null);
-      notify("info", "Reverted to Worker env AUTH_TOKEN");
+      // P1-18: the KV token is gone, so the token this browser holds is dead.
+      // Clear it and lock deliberately — otherwise the next API call 401s and
+      // drops the user on the login screen as if the session had crashed.
+      const message =
+        "Reverted to Worker env AUTH_TOKEN. Sign in again with the env token.";
+      notify("info", message);
+      lockSession({ message });
     } catch (err: any) {
       notify("error", err.message || "Failed to revert token");
     } finally {
@@ -145,6 +170,8 @@ export default function SettingsPage() {
   };
 
   const updateGatewaySettings = async (patch: Partial<GatewaySettings>) => {
+    // P1-19: keep the last confirmed value so a failed PATCH rolls back.
+    const previous = settings;
     const next = { ...(settings ?? ({} as GatewaySettings)), ...patch };
     setSettings(next);
     setSavingSettings(true);
@@ -155,6 +182,7 @@ export default function SettingsPage() {
       });
       notify("success", "Gateway settings updated");
     } catch (err: any) {
+      setSettings(previous);
       notify("error", err.message || "Failed to save settings");
     } finally {
       setSavingSettings(false);

@@ -43,6 +43,10 @@ export default function EditConnectionModal({
   const [name, setName] = useState("");
   const [priority, setPriority] = useState("1");
   const [proxyPoolId, setProxyPoolId] = useState("");
+  // The value the connection held when the modal opened. The pool override is
+  // only sent when the user actually changed it, so editing the name/priority
+  // never resets a saved per-connection pool back to "Inherit".
+  const [initialProxyPoolId, setInitialProxyPoolId] = useState("");
   const [apiKey, setApiKey] = useState("");
   const [validating, setValidating] = useState(false);
   const [validationResult, setValidationResult] = useState<"success" | "failed" | null>(null);
@@ -58,6 +62,7 @@ export default function EditConnectionModal({
       setName(connection.name || "");
       setPriority(String(connection.priority || 1));
       setProxyPoolId(connection.proxyPoolId || "");
+      setInitialProxyPoolId(connection.proxyPoolId || "");
       setApiKey("");
       setValidationResult(null);
       setValidationError("");
@@ -95,6 +100,7 @@ export default function EditConnectionModal({
     setSaving(true);
     try {
       const parsedPriority = Math.max(1, Number.parseInt(priority, 10) || 1);
+      const poolChanged = proxyPoolId.trim() !== initialProxyPoolId;
       await apiFetch(`/api/admin/providers/${encodeURIComponent(providerId)}/keys`, {
         method: "PATCH",
         body: JSON.stringify({
@@ -102,7 +108,8 @@ export default function EditConnectionModal({
           index: connection.index,
           name: name.trim() || connection.name,
           priority: parsedPriority,
-  proxyPoolId,
+          // Send only when changed; an empty value means "Inherit" explicitly.
+          ...(poolChanged ? { proxyPoolId: proxyPoolId.trim() } : {}),
           ...(!isOAuth && apiKey.trim() ? { apiKey: apiKey.trim() } : {}),
         }),
       });
@@ -148,15 +155,15 @@ export default function EditConnectionModal({
         />
 
   <Select
-  label="Proxy pool for this connection"
-  value={proxyPoolId}
-  onChange={(event) => setProxyPoolId(event.target.value)}
-  options={[
-  { value: "", label: "Inherit provider setting" },
-  { value: "none", label: "None — direct connection" },
-  ...proxyPools.map((pool) => ({ value: pool.id, label: pool.name })),
-  ]}
-  hint="A connection override takes priority over the provider assignment."
+    label={t("providers.proxyPoolOverride")}
+    value={proxyPoolId}
+    onChange={(event) => setProxyPoolId(event.target.value)}
+    options={[
+      { value: "", label: t("providers.proxyPoolInherit") },
+      { value: "none", label: t("providers.proxyPoolNone") },
+      ...proxyPools.map((pool) => ({ value: pool.id, label: pool.name })),
+    ]}
+    hint={t("providers.proxyPoolOverrideHint")}
   />
 
         {!isOAuth && (

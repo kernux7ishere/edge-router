@@ -86,6 +86,10 @@ const EN = {
   "endpoint.createKey": "Create Key",
   "endpoint.editKey": "Edit API Key",
   "endpoint.noKeys": "No API keys yet",
+  "endpoint.keysLoadFailed": "Could not load API keys.",
+  "endpoint.keyError.rpm": "RPM limit must be a positive whole number.",
+  "endpoint.keyError.budget": "Daily and monthly budgets must be positive numbers.",
+  "endpoint.keyError.monthlyBelowDaily": "The monthly budget cannot be lower than the daily budget.",
   "endpoint.keyCreatedTitle": "API Key Created — Copy Now",
   "endpoint.keyCreatedDesc": "Copy your key now or view it anytime from the list below.",
   "endpoint.keyName": "Key Name",
@@ -184,6 +188,11 @@ const EN = {
   "providers.manage": "Manage",
   "providers.addApiKey": "Add {name} API Key",
   "providers.editConnection": "Edit Connection",
+  "providers.proxyPoolOverride": "Proxy pool for this connection",
+  "providers.proxyPoolInherit": "Inherit provider setting",
+  "providers.proxyPoolNone": "None — direct connection",
+  "providers.proxyPoolOverrideHint": "A connection override takes priority over the provider assignment.",
+  "providers.errorDetails": "Show full error details",
   "providers.single": "Single",
   "providers.bulkAdd": "Bulk Add",
   "providers.keyName": "Name",
@@ -270,6 +279,11 @@ const EN = {
     "These connections are configured but their provider does not expose a quota API. They may still serve requests normally.",
   "quota.unsupportedEmpty": "All configured connections expose quota data.",
   "quota.noQuotaProviders": "Waiting for connections with quota data…",
+  "quota.loadFailedTitle": "Could not load the quota tracker",
+  "quota.noMatchesTitle": "No connections match the current filters",
+  "quota.noMatchesDesc": "Every configured connection is hidden by the provider or status filter.",
+  "quota.clearFilters": "Clear filters",
+  "quota.noQuotaDataTitle": "No quota data available yet",
 
   // Combos
   "combos.create": "Create Combo",
@@ -283,6 +297,8 @@ const EN = {
   "combos.testCombo": "Test Combo",
   "combos.deleteTitle": "Delete Combo",
   "combos.deleteMsg": "Delete combo \"{name}\"? Built-in defaults stay deleted unless recreated.",
+  "combos.unverifiedModelStep": "provider has no known models — model unverified, check it before relying on it",
+  "combos.noTargetsWarning": "Add at least one target: a combo without targets cannot serve requests.",
 
   // Usage & Circuits
   "usage.totalRequests": "Total Requests (Monthly)",
@@ -298,6 +314,8 @@ const EN = {
   "usage.resetCircuit": "Reset",
   "usage.daily": "Daily",
   "usage.monthly": "Monthly",
+  "usage.noUsageYet": "No usage recorded yet.",
+  "usage.noCircuits": "No provider circuits yet.",
 
   // CLI Tools
   "cli.selectEndpoint": "Gateway Endpoint",
@@ -309,6 +327,10 @@ const EN = {
   "cli.unrestrictedKeyHint": "This key allows every model; pick any model or combo.",
   "cli.noModelsForKey": "This key allows no models.",
   "cli.snippet": "Configuration Snippet",
+  "cli.wildcardBadge": "wildcard",
+  "cli.wildcardHint": "Wildcard allowlist entry: it matches models but is not a model ID. Pick a concrete model for the snippet.",
+  "cli.snippetNoModels": "This key allows no models — no snippet can be generated.",
+  "cli.snippetOnlyWildcards": "This key only allows wildcard entries (e.g. river/*), which are not model IDs. Pick any allowed model concretely.",
 
   // Settings
   "settings.securityTitle": "Gateway Authentication (AUTH_TOKEN)",
@@ -341,6 +363,10 @@ const EN = {
   "settings.mediaDesc": "Built-in OpenAI-compatible image and audio endpoints powered by Cloudflare Workers AI.",
   "settings.saveSearchConfig": "Save Search Engine",
   "settings.clearTestResults": "Clear results",
+  "settings.revertTokenNotice": "Reverted to Worker env AUTH_TOKEN. Sign in again with the env token.",
+  "proxyPools.loadFailedTitle": "Could not load proxy pools",
+  "proxyPools.deleteTitle": "Delete Proxy Pool",
+  "proxyPools.deleteMsg": "Delete proxy pool \"{name}\"? Providers and keys assigned to it fall back to direct egress.",
 } as const;
 
 export type TranslationKey = keyof typeof EN;
@@ -423,6 +449,10 @@ const VI: Record<TranslationKey, string> = {
   "endpoint.createKey": "Tạo khóa",
   "endpoint.editKey": "Sửa khóa API",
   "endpoint.noKeys": "Chưa có khóa API nào",
+  "endpoint.keysLoadFailed": "Không tải được danh sách khóa API.",
+  "endpoint.keyError.rpm": "Giới hạn RPM phải là số nguyên dương.",
+  "endpoint.keyError.budget": "Ngân sách ngày và tháng phải là số dương.",
+  "endpoint.keyError.monthlyBelowDaily": "Ngân sách tháng không được thấp hơn ngân sách ngày.",
   "endpoint.keyCreatedTitle": "Đã tạo khóa API — Sao chép ngay",
   "endpoint.keyCreatedDesc": "Sao chép khóa ngay hoặc xem lại bất cứ lúc nào trong danh sách bên dưới.",
   "endpoint.keyName": "Tên khóa",
@@ -520,6 +550,11 @@ const VI: Record<TranslationKey, string> = {
   "providers.manage": "Quản lý",
   "providers.addApiKey": "Thêm API Key {name}",
   "providers.editConnection": "Sửa kết nối",
+  "providers.proxyPoolOverride": "Proxy pool cho kết nối này",
+  "providers.proxyPoolInherit": "Kế thừa cài đặt provider",
+  "providers.proxyPoolNone": "Không — kết nối trực tiếp",
+  "providers.proxyPoolOverrideHint": "Override ở cấp kết nối ưu tiên hơn proxy pool của provider.",
+  "providers.errorDetails": "Xem chi tiết lỗi đầy đủ",
   "providers.single": "Thêm lẻ",
   "providers.bulkAdd": "Thêm hàng loạt",
   "providers.keyName": "Tên",
@@ -605,6 +640,11 @@ const VI: Record<TranslationKey, string> = {
     "Các kết nối này đã được cấu hình nhưng nhà cung cấp không cung cấp API quota. Chúng vẫn có thể phục vụ request bình thường.",
   "quota.unsupportedEmpty": "Tất cả kết nối đã cấu hình đều có dữ liệu quota.",
   "quota.noQuotaProviders": "Đang chờ kết nối có dữ liệu quota…",
+  "quota.loadFailedTitle": "Không tải được Quota Tracker",
+  "quota.noMatchesTitle": "Không có kết nối nào khớp bộ lọc hiện tại",
+  "quota.noMatchesDesc": "Bộ lọc nhà cung cấp hoặc trạng thái đang ẩn toàn bộ kết nối đã cấu hình.",
+  "quota.clearFilters": "Xóa bộ lọc",
+  "quota.noQuotaDataTitle": "Chưa có dữ liệu quota",
 
   "combos.create": "Tạo Combo",
   "combos.edit": "Sửa Combo",
@@ -617,6 +657,8 @@ const VI: Record<TranslationKey, string> = {
   "combos.testCombo": "Kiểm tra Combo",
   "combos.deleteTitle": "Xóa Combo",
   "combos.deleteMsg": "Xóa combo \"{name}\"? Combo mặc định đã xóa sẽ không tự khôi phục trừ khi tạo lại.",
+  "combos.unverifiedModelStep": "provider chưa có danh sách model — model chưa được xác minh, hãy kiểm tra trước khi dùng",
+  "combos.noTargetsWarning": "Hãy thêm ít nhất một đích: combo không có đích sẽ không phục vụ được request nào.",
 
   "usage.totalRequests": "Tổng yêu cầu (Tháng)",
   "usage.inputTokens": "Token đầu vào",
@@ -631,6 +673,8 @@ const VI: Record<TranslationKey, string> = {
   "usage.resetCircuit": "Đặt lại",
   "usage.daily": "Hôm nay",
   "usage.monthly": "Tháng này",
+  "usage.noUsageYet": "Chưa ghi nhận lượt dùng nào.",
+  "usage.noCircuits": "Chưa có circuit breaker nhà cung cấp nào.",
 
   "cli.selectEndpoint": "Endpoint cổng",
   "cli.selectKey": "Khóa API / Token",
@@ -641,6 +685,10 @@ const VI: Record<TranslationKey, string> = {
   "cli.unrestrictedKeyHint": "Khoá này cho phép mọi model; chọn bất kỳ model hoặc combo nào.",
   "cli.noModelsForKey": "Khoá này không cho phép model nào.",
   "cli.snippet": "Đoạn cấu hình",
+  "cli.wildcardBadge": "wildcard",
+  "cli.wildcardHint": "Mục allowlist dạng wildcard: khớp nhiều model nhưng không phải ID model. Chọn một model cụ thể cho snippet.",
+  "cli.snippetNoModels": "Khoá này không cho phép model nào — không thể tạo snippet.",
+  "cli.snippetOnlyWildcards": "Khoá này chỉ cho phép các mục wildcard (vd river/*), không phải ID model. Hãy chọn một model cụ thể được phép.",
 
   "settings.securityTitle": "Xác thực cổng (AUTH_TOKEN)",
   "settings.securityDesc": "Lưu master token tuỳ chỉnh để giữ nguyên qua các lần deploy lại.",
@@ -672,6 +720,10 @@ const VI: Record<TranslationKey, string> = {
   "settings.mediaDesc": "Các endpoint tạo ảnh và xử lý âm thanh tương thích OpenAI chạy trên Cloudflare Workers AI.",
   "settings.saveSearchConfig": "Lưu công cụ tìm kiếm",
   "settings.clearTestResults": "Xoá kết quả",
+  "settings.revertTokenNotice": "Đã quay về AUTH_TOKEN từ biến môi trường Worker. Hãy đăng nhập lại bằng token môi trường.",
+  "proxyPools.loadFailedTitle": "Không tải được nhóm proxy",
+  "proxyPools.deleteTitle": "Xóa nhóm Proxy",
+  "proxyPools.deleteMsg": "Xóa nhóm proxy \"{name}\"? Các provider và khoá đang gán sẽ quay về dùng kết nối trực tiếp.",
 };
 
 const DICTS: Record<Locale, Record<TranslationKey, string>> = { en: EN, vi: VI };

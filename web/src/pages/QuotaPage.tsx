@@ -168,6 +168,9 @@ export default function QuotaPage() {
   const [usageSummaries, setUsageSummaries] = useState<UsageSummaryItem[]>([]);
   const [initialLoading, setInitialLoading] = useState(true);
   const [refreshingAll, setRefreshingAll] = useState(false);
+  /** P1-13: the first load failed — show an error card, not an empty state. */
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const [loadedOnce, setLoadedOnce] = useState(false);
 
   const [providerFilter, setProviderFilter] = useState("all");
   const [statusFilter, setStatusFilter] = useState<"all" | "active" | "disabled">("all");
@@ -176,7 +179,6 @@ export default function QuotaPage() {
   const [countdown, setCountdown] = useState(60);
 
   const timerRef = useRef<ReturnType<typeof setInterval> | null>(null);
-  const countdownRef = useRef<ReturnType<typeof setInterval> | null>(null);
 
   const fetchSingleQuota = useCallback(async (conn: QuotaConnectionSummary) => {
     setLoadingMap((prev) => ({ ...prev, [conn.connectionId]: true }));
@@ -207,52 +209,67 @@ export default function QuotaPage() {
     }
   }, []);
 
+  /**
+   * P1-12: `GET /api/admin/quotas` already live-probes every supported
+   * connection and returns fresh `quotas` per connection, so the list load
+   * must not fire a second upstream fetch per card. `fetchSingleQuota` is only
+   * used by the per-card refresh button.
+   */
   const loadAll = useCallback(async () => {
     setRefreshingAll(true);
     setCountdown(60);
     try {
-      const [quotasRes, keysRes, usageRes] = await Promise.all([
+      // P2-18: the three panels are independent; one failing endpoint must not
+      // discard the others.
+      const [quotasRes, keysRes, usageRes] = await Promise.allSettled([
         apiFetch<QuotaConnectionsResponse>("/api/admin/quotas"),
         apiFetch<{ keys: ApiKeyItem[] }>("/api/admin/virtual-keys"),
         apiFetch<{ summaries: UsageSummaryItem[] }>("/api/admin/usage"),
       ]);
-      const list = quotasRes.connections || [];
-      setConnections(list);
-      setUnsupportedConnections(quotasRes.unsupported || []);
-      setKeyItems(keysRes.keys || []);
-      setUsageSummaries(usageRes.summaries || []);
-      setInitialLoading(false);
-
-      await Promise.all(list.map((conn) => fetchSingleQuota(conn)));
-    } catch (err: any) {
-      notify("error", err.message || "Failed to load quota tracker");
-      setInitialLoading(false);
+      if (quotasRes.status === "fulfilled") {
+        setConnections(quotasRes.value.connections || []);
+        setUnsupportedConnections(quotasRes.value.unsupported || []);
+        setLoadError(null);
+        setLoadedOnce(true);
+      } else {
+        const message = quotasRes.reason?.message || "Failed to load quota tracker";
+        setLoadError(message);
+        notify("error", message);
+      }
+      if (keysRes.status === "fulfilled") setKeyItems(keysRes.value.keys || []);
+      if (usageRes.status === "fulfilled") setUsageSummaries(usageRes.value.summaries || []);
     } finally {
+      setInitialLoading(false);
       setRefreshingAll(false);
     }
-  }, [fetchSingleQuota, notify]);
+  }, [notify]);
 
   useEffect(() => {
     loadAll();
   }, [loadAll]);
 
+  // P2-21: a single 60s timer drives both the refresh and the countdown;
+  // while a refresh is in flight the countdown is hidden instead of ticking.
   useEffect(() => {
     if (!autoRefresh) {
       if (timerRef.current) clearInterval(timerRef.current);
-      if (countdownRef.current) clearInterval(countdownRef.current);
+      timerRef.current = null;
+      setCountdown(60);
       return;
     }
     timerRef.current = setInterval(() => {
-      if (!document.hidden) loadAll();
-    }, 60000);
-    countdownRef.current = setInterval(() => {
-      if (!document.hidden) {
-        setCountdown((prev) => (prev <= 1 ? 60 : prev - 1));
-      }
+      if (document.hidden) return;
+      setCountdown((prev) => {
+        if (prev <= 1) {
+          void loadAll();
+          return 60;
+        }
+        return prev - 1;
+      });
     }, 1000);
     return () => {
       if (timerRef.current) clearInterval(timerRef.current);
-      if (countdownRef.current) clearInterval(countdownRef.current);
+      timerRef.current = null;
     };
   }, [autoRefresh, loadAll]);
 
@@ -279,6 +296,13 @@ export default function QuotaPage() {
     }
     return Array.from(map.entries()).map(([id, name]) => ({ id, name }));
   }, [connections]);
+
+  const filtersActive = providerFilter !== "all" || statusFilter !== "all";
+
+  const clearFilters = () => {
+    setProviderFilter("all");
+    setStatusFilter("all");
+  };
 
   const visibleConnections = useMemo(() => {
     const filtered = connections.filter((c) => {
@@ -380,14 +404,14 @@ export default function QuotaPage() {
               {autoRefresh ? "toggle_on" : "toggle_off"}
             </span>
             <span>{t("quota.autoRefresh")}</span>
-            {autoRefresh && (
+            {autoRefresh && !refreshingAll && (
               <span className="text-[10px] text-text-muted tabular-nums">({countdown}s)</span>
             )}
           </button>
 
           <button
             type="button"
-            onClick={loadAll}
+            onClick={() => void loadAll()}
             disabled={refreshingAll}
             className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-border bg-surface px-2.5 text-xs font-medium text-text-main hover:bg-surface-2 transition-colors cursor-pointer disabled:opacity-50"
             title={t("quota.refreshAll")}
@@ -405,7 +429,68 @@ export default function QuotaPage() {
       </div>
 
       {/* Connection Quota Cards */}
-      {visibleConnections.length === 0 ? (
+      {loadError && !loadedOnce && connections.length === 0 ? (
+        // P1-13: a failed first load is an error, not "no connections".
+        <Card padding="lg">
+          <div className="text-center py-10 flex flex-col items-center gap-3">
+            <span className="material-symbols-outlined text-[48px] text-red-500/60">error</span>
+            <h3 className="text-base font-semibold text-text-main">{t("quota.loadFailedTitle")}</h3>
+            <p className="text-xs text-red-600 dark:text-red-400 max-w-md mx-auto break-words">
+              {loadError}
+            </p>
+            <button
+              type="button"
+              onClick={() => {
+                setInitialLoading(true);
+                void loadAll();
+              }}
+              disabled={refreshingAll}
+              className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-border bg-surface px-3 text-xs font-medium text-text-main hover:bg-surface-2 transition-colors cursor-pointer disabled:opacity-50"
+            >
+              <span className="material-symbols-outlined text-[16px]">refresh</span>
+              {t("common.retry")}
+            </button>
+          </div>
+        </Card>
+      ) : visibleConnections.length === 0 && connections.length > 0 && filtersActive ? (
+        // P1-13: filters hide everything — say so and offer to clear them.
+        <Card padding="lg">
+          <div className="text-center py-10 flex flex-col items-center gap-3">
+            <span className="material-symbols-outlined text-[48px] text-text-muted opacity-30">
+              filter_alt_off
+            </span>
+            <h3 className="text-base font-semibold text-text-main">
+              {t("quota.noMatchesTitle")}
+            </h3>
+            <p className="mt-1 text-xs text-text-muted max-w-md mx-auto">
+              {t("quota.noMatchesDesc")}
+            </p>
+            <button
+              type="button"
+              onClick={clearFilters}
+              className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-border bg-surface px-3 text-xs font-medium text-text-main hover:bg-surface-2 transition-colors cursor-pointer"
+            >
+              <span className="material-symbols-outlined text-[16px]">filter_alt_off</span>
+              {t("quota.clearFilters")}
+            </button>
+          </div>
+        </Card>
+      ) : visibleConnections.length === 0 && connections.length > 0 ? (
+        // Only connections that never returned quota buckets exist: not empty.
+        <Card padding="lg">
+          <div className="text-center py-10">
+            <span className="material-symbols-outlined text-[48px] text-text-muted opacity-30">
+              data_usage
+            </span>
+            <h3 className="mt-3 text-base font-semibold text-text-main">
+              {t("quota.noQuotaDataTitle")}
+            </h3>
+            <p className="mt-1 text-xs text-text-muted max-w-md mx-auto">
+              {t("quota.noQuotaProviders")}
+            </p>
+          </div>
+        </Card>
+      ) : visibleConnections.length === 0 ? (
         <Card padding="lg">
           <div className="text-center py-10">
             <span className="material-symbols-outlined text-[48px] text-text-muted opacity-30">
