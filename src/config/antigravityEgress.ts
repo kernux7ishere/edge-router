@@ -1,6 +1,7 @@
 import type { EnvBindings } from "@/types/provider";
 import { encodeRelayProxy, proxiedFetch } from "./upstreamProxy";
 import { stickyIndex } from "./sticky";
+import { egressFetchWithFallback, type EgressSetting } from "@/routing/egress";
 
 export interface AntigravityEgress {
   env: EnvBindings;
@@ -8,6 +9,8 @@ export interface AntigravityEgress {
   relayUrl?: string;
   /** Upstream HTTP/SOCKS5 proxy a relay (Proxy Pool / Egress Relay) dials. */
   upstreamProxyUrl?: string;
+  /** Per-provider Durable-Object egress setting (used only without a proxy). */
+  doSetting?: EgressSetting;
 }
 
 /**
@@ -54,12 +57,12 @@ export function resolveAntigravityEgress(
  *   1. A manual relay URL (legacy Egress Proxy / Proxy Pool) wins.
  *   2. Plain `fetch` (direct egress; highest ban risk, only when no relay).
  */
-export function antigravityFetch(
+export async function antigravityFetch(
   targetUrl: string,
   init: RequestInit,
   egress: AntigravityEgress
 ): Promise<Response> {
-  const { env, relayUrl, upstreamProxyUrl } = egress;
+  const { env, relayUrl, upstreamProxyUrl, doSetting } = egress;
 
   if (relayUrl) {
     return proxiedFetch(targetUrl, init, relayUrl, upstreamProxyUrl);
@@ -78,5 +81,7 @@ export function antigravityFetch(
     );
   }
 
-  return fetch(targetUrl, init);
+  // No manual egress: the provider's own setting decides (default: direct —
+  // Antigravity is not geo-restricted like Gemini).
+  return (await egressFetchWithFallback(env, "antigravity", targetUrl, init, undefined, doSetting)).response;
 }

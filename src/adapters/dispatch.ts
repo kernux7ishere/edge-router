@@ -1,6 +1,7 @@
 import { getProviderConfig } from "@/config/providers";
 import { normalizeProviderId } from "@/config/providerAliases";
 import { selectAntigravityProxy, type AntigravityEgress } from "@/config/antigravityEgress";
+import { egressFetchWithFallback, type EgressSetting } from "@/routing/egress";
 import { getValidAntigravityAccessToken } from "@/oauth/antigravity";
 import { getValidProviderAccessToken } from "@/oauth/config";
 import type { ChatCompletionRequest } from "@/types/openai";
@@ -24,6 +25,12 @@ export async function executeProviderRequest(opts: {
   /** Optional HTTP/SOCKS5 upstream proxy the relay should dial. */
   upstreamProxyUrl?: string;
   /**
+   * Per-provider egress setting (`providerSettings[id].egressMode` /
+   * `egressRegion`). Undefined keeps the historical default: `gemini` through
+   * the Durable Object, everything else direct.
+   */
+  egressSetting?: EgressSetting;
+  /**
    * Raw JSON body of the original request. When present and the provider is a
    * plain OpenAI-compatible surface needing no body rewrite, the adapter sends
    * this (with only `model` swapped) instead of re-serializing `request`.
@@ -32,7 +39,7 @@ export async function executeProviderRequest(opts: {
   signal?: AbortSignal;
 }): Promise<Response> {
   const providerId = normalizeProviderId(opts.providerId);
-  const { request, env, modelName, customBaseUrl, customProtocol, proxyUrl, upstreamProxyUrl, rawBody, signal } = opts;
+  const { request, env, modelName, customBaseUrl, customProtocol, proxyUrl, upstreamProxyUrl, rawBody, signal, egressSetting } = opts;
 
   if (providerId === "cloudflare-ai") {
     return executeCloudflareAI(request, env.AI, modelName);
@@ -53,6 +60,8 @@ export async function executeProviderRequest(opts: {
       env,
       relayUrl: opts.proxyUrl,
       upstreamProxyUrl,
+      // Only used when no manual relay/proxy wins (see `antigravityFetch`).
+      doSetting: egressSetting,
     };
 
     const antigravResult = await getValidAntigravityAccessToken(
@@ -87,12 +96,14 @@ export async function executeProviderRequest(opts: {
       effectiveKey,
       modelName,
       customBaseUrl || provCfg?.baseUrl,
-      signal
+      signal,
+      env,
+      egressSetting
     );
   }
 
   if (providerId === "github") {
-    return executeGithubCopilotRequest(request, env, effectiveKey, modelName, customBaseUrl, signal);
+    return executeGithubCopilotRequest(request, env, effectiveKey, modelName, customBaseUrl, signal, egressSetting);
   }
 
   return executeOpenAICompatible(
@@ -106,6 +117,7 @@ export async function executeProviderRequest(opts: {
     proxyUrl,
     upstreamProxyUrl,
     rawBody,
-    env
+    env,
+    egressSetting
   );
 }

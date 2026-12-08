@@ -16,7 +16,7 @@
  */
 
 import type { Context } from "hono";
-import { getAdminConfigShared, getStoredProviderCredentials } from "@/admin/store";
+import { egressSettingFor, getAdminConfigShared, getStoredProviderCredentials } from "@/admin/store";
 import type { AdminConfig } from "@/admin/store";
 import { getProviderConfig } from "@/config/providers";
 import { normalizeProviderId } from "@/config/providerAliases";
@@ -698,6 +698,7 @@ export async function dispatchRoutedTargets(
           customProtocol: adminCfg.customProviders?.[providerId]?.protocol,
           proxyUrl: relayUrl,
           upstreamProxyUrl,
+          egressSetting: egressSettingFor(adminCfg, providerId),
           signal,
         });
       }

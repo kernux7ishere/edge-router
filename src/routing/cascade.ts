@@ -6,7 +6,7 @@ import { executeProviderRequest } from "@/adapters/dispatch";
 import { markKeyModelUnavailable, markKeyRateLimited, selectCredentialForAttempt } from "./keyPool";
 import { resolveRequestProxy } from "./proxyResolver";
 import { classifyUpstreamFailure } from "./errorScope";
-import { getAdminConfigShared } from "@/admin/store";
+import { egressSettingFor, getAdminConfigShared } from "@/admin/store";
 import { getProviderConfig, isBuiltInProvider, registerCustomProvider, PROVIDER_REGISTRY } from "@/config/providers";
 import { normalizeProviderId } from "@/config/providerAliases";
 import { applyRoutingStrategy, recordCandidateSuccess, type TargetCandidate } from "./strategies";
@@ -611,6 +611,8 @@ export async function dispatchWithCascade(
               customProtocol,
               proxyUrl,
               upstreamProxyUrl,
+              // A manual relay/proxy still wins inside the adapters.
+              egressSetting: egressSettingFor(adminCfg, candidate.provider),
               rawBody: reuseRaw,
               signal,
             });

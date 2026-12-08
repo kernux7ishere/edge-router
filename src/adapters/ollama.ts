@@ -1,4 +1,6 @@
 import type { ChatCompletionRequest, ChatCompletionResponse } from "@/types/openai";
+import type { EnvBindings } from "@/types/provider";
+import { egressFetchWithFallback, type EgressSetting } from "@/routing/egress";
 
 function extractOllamaContent(content: unknown): { text: string; images: string[] } {
   if (typeof content === "string") return { text: content, images: [] };
@@ -226,7 +228,9 @@ export async function executeOllamaRequest(
   apiKey: string,
   modelName: string,
   baseUrl = "https://ollama.com/api/chat",
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  env?: EnvBindings,
+  egressSetting?: EgressSetting
 ): Promise<Response> {
   const cleanModel = modelName.replace(/^ollama\//, "");
   const url = baseUrl.replace(/\/+$/, "").endsWith("/api/chat")
@@ -234,7 +238,7 @@ export async function executeOllamaRequest(
     : `${baseUrl.replace(/\/+$/, "")}/api/chat`;
 
   const payload = formatOpenAIToOllamaRequest(request, cleanModel);
-  const res = await fetch(url, {
+  const init: RequestInit = {
     method: "POST",
     headers: {
       "Content-Type": "application/json",
@@ -242,7 +246,10 @@ export async function executeOllamaRequest(
     },
     body: JSON.stringify(payload),
     signal,
-  });
+  };
+  const res = env
+    ? (await egressFetchWithFallback(env, "ollama", url, init, undefined, egressSetting)).response
+    : await fetch(url, init);
 
   if (!res.ok) {
     const errText = await res.text().catch(() => "");

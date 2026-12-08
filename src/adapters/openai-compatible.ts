@@ -13,7 +13,12 @@ import { executeResponsesUpstream } from "./responses";
 import { aggregateOpenAISseToJson } from "./sseAggregate";
 import type { ChatCompletionRequest } from "@/types/openai";
 import type { EnvBindings } from "@/types/provider";
-import { EGRESS_HEADER, egressFetchWithFallback, tagEgressHeaders } from "@/routing/egress";
+import {
+  EGRESS_HEADER,
+  EGRESS_LOCATION_HEADER,
+  egressFetchWithFallback,
+  tagEgressHeaders,
+} from "@/routing/egress";
 
 /** `Object.entries`-like iteration that skips inherited members (e.g. `toString`). */
 export function ownEntries<T>(table: Record<string, T> | undefined): Array<[string, T]> {
@@ -99,6 +104,18 @@ function applyBodyQuirks(
 /**
  * Executes requests against OpenAI-compatible, Anthropic-compatible, Responses API, or Google Gemini REST providers.
  */
+/** The egress diagnostic headers of an upstream answer, carried onto the reply. */
+function diagnosticHeaders(upstream: Response): Record<string, string> {
+  const out: Record<string, string> = {
+    "Content-Type": upstream.headers.get("Content-Type") || "application/json",
+  };
+  const egress = upstream.headers.get(EGRESS_HEADER);
+  if (egress) out[EGRESS_HEADER] = egress;
+  const location = upstream.headers.get(EGRESS_LOCATION_HEADER);
+  if (location) out[EGRESS_LOCATION_HEADER] = location;
+  return out;
+}
+
 export async function executeOpenAICompatible(
   request: ChatCompletionRequest,
   providerId: string,
@@ -110,7 +127,8 @@ export async function executeOpenAICompatible(
   proxyUrl?: string,
   upstreamProxyUrl?: string,
   rawBody?: string,
-  env?: EnvBindings
+  env?: EnvBindings,
+  egressSetting?: import("@/routing/egress").EgressSetting
 ): Promise<Response> {
   providerId = normalizeProviderId(providerId);
   const provider = getProviderConfig(providerId);
@@ -194,7 +212,7 @@ export async function executeOpenAICompatible(
         providerId,
       );
     } else {
-      const routed = await egressFetchWithFallback(env, providerId, url, geminiInit);
+      const routed = await egressFetchWithFallback(env, providerId, url, geminiInit, undefined, egressSetting);
       res = tagEgressHeaders(routed.response, routed.egress, providerId);
     }
 
@@ -444,23 +462,39 @@ export async function executeOpenAICompatible(
     serializedBody = JSON.stringify(applyBodyQuirks(rawPayload, provider?.quirks));
   }
 
-  const upstreamResponse = await proxiedFetch(endpoint, {
-    method: "POST",
-    headers: {
-      ...headers,
-      Accept: streamValue ? "text/event-stream" : "application/json",
-    },
-    body: serializedBody,
-    signal,
-  }, proxyUrl, upstreamProxyUrl);
+  // No manual relay/proxy: the provider's egress setting decides (default
+  // `gemini` → DO, everyone else → direct). The diagnostic headers are added
+  // here because the answer below re-wraps the body with fresh headers.
+  let upstreamResponse: Response;
+  if (proxyUrl || upstreamProxyUrl) {
+    upstreamResponse = await proxiedFetch(endpoint, {
+      method: "POST",
+      headers: {
+        ...headers,
+        Accept: streamValue ? "text/event-stream" : "application/json",
+      },
+      body: serializedBody,
+      signal,
+    }, proxyUrl, upstreamProxyUrl);
+    upstreamResponse = tagEgressHeaders(upstreamResponse, "direct", providerId);
+  } else {
+    const routed = await egressFetchWithFallback(env, providerId, endpoint, {
+      method: "POST",
+      headers: {
+        ...headers,
+        Accept: streamValue ? "text/event-stream" : "application/json",
+      },
+      body: serializedBody,
+      signal,
+    }, undefined, egressSetting);
+    upstreamResponse = tagEgressHeaders(routed.response, routed.egress, providerId);
+  }
 
   if (!upstreamResponse.ok) {
     const errBody = await upstreamResponse.text().catch(() => "");
     return new Response(errBody, {
       status: upstreamResponse.status,
-      headers: {
-        "Content-Type": upstreamResponse.headers.get("Content-Type") || "application/json",
-      },
+      headers: diagnosticHeaders(upstreamResponse),
     });
   }
 
@@ -471,6 +505,7 @@ export async function executeOpenAICompatible(
         "Content-Type": "text/event-stream",
         "Cache-Control": "no-cache",
         Connection: "keep-alive",
+        ...diagnosticHeaders(upstreamResponse),
       },
     });
     if (request.stream) return sseRes;
@@ -484,7 +519,7 @@ export async function executeOpenAICompatible(
       if (parsed && parsed.success === true && parsed.data && typeof parsed.data === "object") {
         return new Response(JSON.stringify(parsed.data), {
           status: upstreamResponse.status,
-          headers: { "Content-Type": "application/json" },
+          headers: diagnosticHeaders(upstreamResponse),
         });
       }
     } catch {}
@@ -492,8 +527,6 @@ export async function executeOpenAICompatible(
 
   return new Response(respText, {
     status: upstreamResponse.status,
-    headers: {
-      "Content-Type": upstreamResponse.headers.get("Content-Type") || "application/json",
-    },
+    headers: diagnosticHeaders(upstreamResponse),
   });
 }

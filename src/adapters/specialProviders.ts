@@ -1,5 +1,6 @@
 import type { ChatCompletionRequest } from "@/types/openai";
 import type { EnvBindings } from "@/types/provider";
+import { egressFetchWithFallback, type EgressSetting } from "@/routing/egress";
 import {
   createAnthropicToOpenAITransformStream,
   formatAnthropicToOpenAIResponse,
@@ -61,7 +62,8 @@ export async function executeGithubCopilotRequest(
   rawCredential: string,
   modelName: string,
   overrideBaseUrl?: string,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  egressSetting?: EgressSetting
 ): Promise<Response> {
   const cred = parseJsonCred(rawCredential);
   const ghToken = cred.accessToken || cred.apiKey || "";
@@ -86,12 +88,14 @@ export async function executeGithubCopilotRequest(
   if (/claude/i.test(cleanModel)) {
     const url = "https://api.githubcopilot.com/v1/messages";
     const body = formatOpenAIToAnthropicRequest(request, cleanModel);
-    const res = await fetch(url, {
-      method: "POST",
-      headers: { ...headers, Accept: request.stream ? "text/event-stream" : "application/json" },
-      body: JSON.stringify(body),
-      signal,
-    });
+    const res = (
+      await egressFetchWithFallback(env, "github", url, {
+        method: "POST",
+        headers: { ...headers, Accept: request.stream ? "text/event-stream" : "application/json" },
+        body: JSON.stringify(body),
+        signal,
+      }, undefined, egressSetting)
+    ).response;
     if (!res.ok) {
       return new Response(await res.text(), {
         status: res.status,
@@ -111,12 +115,14 @@ export async function executeGithubCopilotRequest(
   }
 
   const chatUrl = overrideBaseUrl || "https://api.githubcopilot.com/chat/completions";
-  const res = await fetch(chatUrl, {
-    method: "POST",
-    headers: { ...headers, Accept: request.stream ? "text/event-stream" : "application/json" },
-    body: JSON.stringify({ ...request, model: cleanModel }),
-    signal,
-  });
+  const res = (
+    await egressFetchWithFallback(env, "github", chatUrl, {
+      method: "POST",
+      headers: { ...headers, Accept: request.stream ? "text/event-stream" : "application/json" },
+      body: JSON.stringify({ ...request, model: cleanModel }),
+      signal,
+    }, undefined, egressSetting)
+  ).response;
 
   if (res.status === 400 && !/gemini|claude/i.test(cleanModel)) {
     const errPeek = await res.clone().text().catch(() => "");

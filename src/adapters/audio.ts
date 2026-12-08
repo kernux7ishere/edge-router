@@ -1,5 +1,7 @@
 import type { Context } from "hono";
 import type { EnvBindings } from "@/types/provider";
+import { getAdminConfigShared } from "@/admin/store";
+import { egressFetchWithFallback } from "@/routing/egress";
 
 /** Largest `/v1/audio/speech` input accepted (chars). */
 export const MAX_SPEECH_INPUT_CHARS = 4_096;
@@ -214,12 +216,25 @@ async function translateWithOpenAi(
   form.set("model", model);
   // The OpenAI audio API translates with the `translate` task (whisper-1 only).
   form.set("task", "translate");
-  const res = await fetch(`${base}/audio/translations`, {
-    method: "POST",
-    headers: { Authorization: `Bearer ${apiKey}` },
-    body: form,
-    signal: AbortSignal.timeout(60_000),
-  });
+  // Same egress funnel as every other provider (direct unless the operator
+  // configured a Durable Object for `openai`).
+  const ps = (await getAdminConfigShared(env)).providerSettings?.openai;
+  const setting = ps ? { mode: ps.egressMode, region: ps.egressRegion } : undefined;
+  const res = (
+    await egressFetchWithFallback(
+      env,
+      "openai",
+      `${base}/audio/translations`,
+      {
+        method: "POST",
+        headers: { Authorization: `Bearer ${apiKey}` },
+        body: form,
+        signal: AbortSignal.timeout(60_000),
+      },
+      undefined,
+      setting,
+    )
+  ).response;
   const text = await res.text();
   let payload: string;
   try {

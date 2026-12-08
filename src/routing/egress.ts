@@ -8,10 +8,13 @@
  * custom providers); sending an Asian provider through the US would add a
  * round trip for nothing.
  *
- * So only geo-restricted providers are detoured, and only into the US:
+ * Which provider egresses where is **configuration**, not code: each provider
+ * has a `providerSettings[id].egressMode` ("direct" | "do") and, when it uses a
+ * Durable Object, an `egressRegion` (a Cloudflare location hint). With no
+ * setting at all the historical behaviour is kept, so nothing needs migrating:
  *
- *   gemini ──► EgressDO (name "gemini-wnam", locationHint "wnam") ─► upstream
- *   others ──► direct fetch from this Worker
+ *   gemini        ──► EgressDO (name "gemini-<region>") ──► upstream
+ *   every other   ──► direct fetch from this Worker
  *
  * The Durable Object is a pure pass-through: the request stream (JSON body or
  * multi-MB upload) is handed to `fetch` untouched and the upstream `Response`
@@ -26,8 +29,65 @@
 
 import type { EnvBindings } from "@/types/provider";
 
-/** Providers that must not egress from the Worker's colo. */
-const GEO_RESTRICTED_PROVIDERS: ReadonlySet<string> = new Set(["gemini"]);
+/** How one provider reaches its upstream. */
+export type EgressMode = "direct" | "do";
+
+/** Where a request actually egressed from (diagnostic header value). */
+export type EgressPath = `do-${string}` | "direct";
+
+export interface EgressSetting {
+  mode?: EgressMode;
+  region?: string;
+}
+
+/**
+ * Cloudflare Durable Object location hints (the documented set). Anything else
+ * is rejected when the admin saves the provider.
+ */
+export const EGRESS_REGIONS = [
+  "wnam",
+  "enam",
+  "sam",
+  "weur",
+  "eeur",
+  "apac",
+  "apac-ne",
+  "apac-se",
+  "oc",
+  "afr",
+  "me",
+] as const;
+
+export type EgressRegion = (typeof EGRESS_REGIONS)[number];
+
+const EGRESS_REGION_SET: ReadonlySet<string> = new Set(EGRESS_REGIONS);
+
+export function isEgressRegion(value: string | undefined | null): value is EgressRegion {
+  return typeof value === "string" && EGRESS_REGION_SET.has(value);
+}
+
+export function isEgressMode(value: unknown): value is EgressMode {
+  return value === "direct" || value === "do";
+}
+
+/** Location hint used when a provider asks for the DO without naming one. */
+export const DEFAULT_EGRESS_REGION: EgressRegion = "wnam";
+
+/** Providers that used to be pinned to the DO before the setting existed. */
+const LEGACY_DO_PROVIDERS: ReadonlySet<string> = new Set(["gemini"]);
+
+/**
+ * The effective egress route of a provider: its stored setting, or the
+ * historical default (`gemini` → DO in `wnam`, everything else → direct).
+ */
+export function resolveEgress(providerId: string, setting?: EgressSetting): {
+  mode: EgressMode;
+  region: EgressRegion;
+} {
+  const mode = isEgressMode(setting?.mode) ? setting.mode : LEGACY_DO_PROVIDERS.has(providerId) ? "do" : "direct";
+  const region = isEgressRegion(setting?.region) ? setting.region : DEFAULT_EGRESS_REGION;
+  return { mode, region };
+}
 
 /** DO namespace names are per-target so two targets never share a location. */
 function egressDoName(providerId: string, regionHint: string): string {
@@ -38,16 +98,16 @@ function egressDoName(providerId: string, regionHint: string): string {
 export const EGRESS_HEADER = "X-EdgeRouter-Egress";
 export const EGRESS_LOCATION_HEADER = "X-EdgeRouter-Egress-Location";
 
-/** Location hint used for the geo-restricted provider (US West). */
-export const GEO_EGRESS_LOCATION = "wnam";
+/** Kept for callers that need the legacy default location (US West). */
+export const GEO_EGRESS_LOCATION = DEFAULT_EGRESS_REGION;
 
 /**
  * Send `request` to `targetUrl` through the funnel that is correct for
  * `providerId`.
  *
- * - geo-restricted provider + EGRESS binding (or the Cloudflare `ctx.exports`
- *   entrypoint, which works in local dev and Wrangler versions where the DO
- *   binding is not surfaced on `env`) → Durable Object pinned to `wnam`
+ * - setting `do` + EGRESS binding (or the Cloudflare `ctx.exports` entrypoint,
+ *   which works in local dev and Wrangler versions where the DO binding is not
+ *   surfaced on `env`) → Durable Object pinned to the configured region
  * - anything else → direct fetch
  *
  * `directFetch` is injectable so tests can assert the routing decision without
@@ -59,13 +119,15 @@ export async function egressFetch(
   targetUrl: string,
   init: RequestInit,
   directFetch: typeof fetch = fetch,
-): Promise<{ response: Response; egress: "do-wnam" | "direct" }> {
+  setting?: EgressSetting,
+): Promise<{ response: Response; egress: EgressPath }> {
   const egress = env?.EGRESS ?? env?.ctx?.exports?.EgressDO;
-  if (GEO_RESTRICTED_PROVIDERS.has(providerId) && egress) {
-    const stub = egress.getByName(egressDoName(providerId, GEO_EGRESS_LOCATION), {
-      locationHint: GEO_EGRESS_LOCATION,
+  const route = resolveEgress(providerId, setting);
+  if (route.mode === "do" && egress) {
+    const stub = egress.getByName(egressDoName(providerId, route.region), {
+      locationHint: route.region,
     });
-    return { response: await stub.fetch(targetUrl, init), egress: "do-wnam" };
+    return { response: await stub.fetch(targetUrl, init), egress: `do-${route.region}` };
   }
   return { response: await directFetch(targetUrl, init), egress: "direct" };
 }
@@ -73,13 +135,13 @@ export async function egressFetch(
 /** Adds the diagnostic headers to a response without touching its body. */
 export function tagEgressHeaders(
   response: Response,
-  egress: "do-wnam" | "direct",
-  providerId?: string,
+  egress: EgressPath,
+  _providerId?: string,
 ): Response {
   // A 101/204 response has no body; re-wrapping it is still safe.
   const headers = new Headers(response.headers);
   headers.set(EGRESS_HEADER, egress);
-  if (egress === "do-wnam") headers.set(EGRESS_LOCATION_HEADER, GEO_EGRESS_LOCATION);
+  if (egress.startsWith("do-")) headers.set(EGRESS_LOCATION_HEADER, egress.slice(3));
   return new Response(response.body, {
     status: response.status,
     statusText: response.statusText,
@@ -98,9 +160,10 @@ export async function egressFetchWithFallback(
   targetUrl: string,
   init: RequestInit,
   directFetch: typeof fetch = fetch,
-): Promise<{ response: Response; egress: "do-wnam" | "direct" }> {
+  setting?: EgressSetting,
+): Promise<{ response: Response; egress: EgressPath }> {
   try {
-    return await egressFetch(env, providerId, targetUrl, init, directFetch);
+    return await egressFetch(env, providerId, targetUrl, init, directFetch, setting);
   } catch (err) {
     if (!env?.EGRESS && !env?.ctx?.exports?.EgressDO) throw err;
     console.error(`[egress] ${providerId} Durable Object failed, falling back to direct:`, err);
