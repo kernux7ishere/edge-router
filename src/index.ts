@@ -42,6 +42,7 @@ import { executeMcpTool, handleMcpSse, MCP_TOOLS_LIST } from "./mcp/server";
 import { adminRouter } from "./admin/routes";
 import { getSearchProviderDefinition } from "./config/searchProviders";
 import { guardApiRequest, handleRoutedRequest } from "./models/readPath";
+import { handleDecisions } from "./decisions/route";
 import {
   buildModelsBody,
   buildModelsBodyForKinds,
@@ -49,13 +50,6 @@ import {
   parseListKinds,
 } from "./models/routeCache";
 import { readSynced } from "./models/compile";
-import {
-  DECISION_MODEL,
-  decisionBindingInput,
-  decisionInputTokens,
-  validateDecisionRequest,
-} from "./decisions/decide";
-import { recordUsage } from "./routing/costTracker";
 import { fromBase64, getStoredProviderIcon } from "./admin/providerIcons";
 import { APP_VERSION, APP_COMMIT_SHA, APP_BUILD_TIME } from "./config/version";
 import { BUILD_COMMIT_FULL } from "./config/buildInfo";
@@ -663,115 +657,20 @@ app.post("/v1/web/fetch", async (c) => {
   }
 });
 
-// POST /v1/decide — decision models (clef-omni) via the native Workers AI
-// binding. No cascade: the model exists on this provider only.
-/** Largest `/v1/decide` body accepted (bytes); the state field has its own cap. */
-export const MAX_DECIDE_BODY_BYTES = 256 * 1024;
-export const MAX_DECIDE_STATE_BYTES = 64 * 1024;
+// POST /v1/decisions — the single decision endpoint (clef-omni + any other
+// decision model through its compiled route). `/v1/decide` was removed.
+app.post("/v1/decisions", async (c) => handleDecisions(c as never));
 
-/** 413 in the OpenAI error shape. */
-function bodyTooLarge(message: string, limitBytes: number): Response {
-  return Response.json(
-    { error: { message, type: "invalid_request_error", code: "request_too_large", limit_bytes: limitBytes } },
-    { status: 413 },
-  );
-}
+/** Kept for existing imports; the values live with the handler. */
+export { MAX_DECISIONS_BODY_BYTES as MAX_DECIDE_BODY_BYTES, MAX_DECISIONS_STATE_BYTES as MAX_DECIDE_STATE_BYTES } from "./decisions/route";
 
-app.post("/v1/decide", async (c) => {
-  if (!c.env.AI) {
-    return c.json(
-      { error: { message: "Cloudflare Workers AI binding (env.AI) is not configured on this Worker.", type: "workers_ai_unavailable" } },
-      502,
-    );
-  }
-  // Reject by declared length before reading, and by actual length after
-  // (chunked bodies have no Content-Length).
-  const declaredLength = Number(c.req.header("Content-Length") || "");
-  if (Number.isFinite(declaredLength) && declaredLength > MAX_DECIDE_BODY_BYTES) {
-    return bodyTooLarge(`Request body exceeds ${MAX_DECIDE_BODY_BYTES} bytes`, MAX_DECIDE_BODY_BYTES);
-  }
-  let rawText: string;
-  try {
-    rawText = await c.req.text();
-  } catch {
-    return c.json({ error: { message: "Invalid request body", type: "invalid_request_error" } }, 400);
-  }
-  if (new TextEncoder().encode(rawText).length > MAX_DECIDE_BODY_BYTES) {
-    return bodyTooLarge(`Request body exceeds ${MAX_DECIDE_BODY_BYTES} bytes`, MAX_DECIDE_BODY_BYTES);
-  }
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(rawText);
-  } catch {
-    return c.json({ error: { message: "Invalid JSON body", type: "invalid_request_error" } }, 400);
-  }
-  const body = (parsed ?? {}) as Record<string, unknown>;
-  if (body.state !== undefined && body.state !== null) {
-    const stateSize =
-      typeof body.state === "string"
-        ? new TextEncoder().encode(body.state).length
-        : new TextEncoder().encode(JSON.stringify(body.state)).length;
-    if (stateSize > MAX_DECIDE_STATE_BYTES) {
-      return bodyTooLarge(`Field 'state' exceeds ${MAX_DECIDE_STATE_BYTES} bytes`, MAX_DECIDE_STATE_BYTES);
-    }
-  }
-  const checked = validateDecisionRequest(body);
-  if (!checked.ok) {
-    return c.json({ error: { message: checked.error.message, type: "invalid_request_error", code: checked.error.code } }, 400);
-  }
-  const request = checked.request;
-  const principal = c.get("principal");
-  // Allowlist + RPM + budget (the endpoint bypasses the cascade).
-  const decidedRefused = await guardApiRequest(c, request.model);
-  if (decidedRefused) return decidedRefused;
-  if (principal && !isModelAllowed(principal, request.model)) return forbidden(request.model);
-
-  try {
-    const startedAt = Date.now();
-    const result = await c.env.AI.run(DECISION_MODEL as any, decisionBindingInput(request) as any);
-    const promptTokens = decisionInputTokens(result);
-    if (principal && promptTokens > 0) {
-      // Same bookkeeping path as chat (`recordUsage` prices the provider); the
-      // decision model bills input only.
-      const usage = recordUsage(c.env, principal, "cloudflare-ai", promptTokens, 0);
-      try {
-        c.executionCtx.waitUntil(usage);
-      } catch {
-        await usage; // no ExecutionContext outside a Worker invocation (tests)
-      }
-    }
-    return c.json(
-      { object: "decision", model: request.model, decision: result, latency_ms: Date.now() - startedAt },
-      200,
-      { "X-EdgeRouter-Model": request.model },
-    );
-  } catch (err: unknown) {
-    const detail = err instanceof Error ? err.message : String(err);
-    const badInput = /Bad input|required properties|invalid/i.test(detail);
-    return c.json(
-      {
-        error: {
-          message: badInput
-            ? `Workers AI rejected the decision payload: ${detail}`
-            : `Workers AI decision call failed: ${detail}`,
-          type: badInput ? "invalid_request_error" : "workers_ai_error",
-          code: badInput ? "decision_input_invalid" : "decision_failed",
-        },
-      },
-      badInput ? 400 : 502,
-    );
-  }
-});
-
-// Images & Audio. These handlers predate the cascade and never saw the
-// principal: gate them like the routed endpoints (allowlist + RPM + budget) so
-// a restricted key cannot generate images / call speech with someone else's
-// provider credentials. The body's optional `model` is checked too.
+/**
+ * Images/audio predate the cascade and never saw the principal: gate them like
+ * the routed endpoints (allowlist + RPM + budget) so a restricted key cannot
+ * use someone else's provider credentials.
+ */
 function guardedMediaHandler(handler: (c: any) => Promise<Response>) {
   return async (c: any) => {
-    // No body read here: the endpoint's `model` is optional and the handlers
-    // build their own payloads. The gate enforces the allowlist (key/allowed
-    // providers), RPM and budget, which these handlers used to skip entirely.
     const refused = await guardApiRequest(c);
     if (refused) return refused;
     return handler(c);

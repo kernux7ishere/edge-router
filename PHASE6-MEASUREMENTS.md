@@ -47,7 +47,7 @@ Workers AI 23 + registry các provider), ước lượng trung bình:
 | Test trong combo / chat | **1** | `recordUsage` (1 key/ngày/period) |
 | Sync provider X (30 model) | **~63** | ~2.1/model |
 | Sync toàn bộ (160 model) | **344** | chỉ khi điều kiện |
-| `/v1/decide` | **~1** | usage per period |
+| `/v1/decisions` | **~1** | usage per period |
 
 **Lưu ý quan trọng (đo được):** `Sync routes` / `Test all` lặp tới hết danh sách của
 **mọi provider**, dù chỉ 1 provider thay đổi → 1 lần bấm = 344 write. Với 1.000/ngày,
@@ -77,7 +77,7 @@ khi bạn deploy nhánh này:
    - **Đọc route, cache hit** (chat/embeddings).
    - **Đọc route, cache miss** (isolate mới).
    - **`/v1/models`** (có `model:synced`).
-   - **`POST /v1/decide`** (clef-omni, 306 input tokens như brief).
+   - **`POST /v1/decisions`** (clef-omni, 306 input tokens như brief).
 3. Ngưỡng đạt: **< 5 ms** mỗi trường hợp (biên so 10 ms Free). Nếu vượt: ghi số liệu và
    đề xuất, không tự đổi kiến trúc.
 
@@ -103,7 +103,7 @@ mình có thể thêm một script `scripts/measure-kv.ts` tái sử dụng.
 | `auto-combo`/`latency` | ✅ + test `tests/strategies-latency.test.ts` |
 | Catalog Workers AI hiện hành + adapter báo lỗi rõ | ✅ + `tests/cloudflare-catalog.test.ts` |
 | QA3 Bug 26 (Test Models chia lô 40) | ✅ + test `qa-20261201-round2` |
-| CLEF F7 `POST /v1/decide` | ✅ + `tests/decide.test.ts` |
+| CLEF F7 `POST /v1/decisions` | ✅ + `tests/decide.test.ts` |
 | CLEF F8 (badge kind, message endpoint, not-tested cho non-chat) | ✅ (badge có từ Phase 5, message + chip mới) |
 | QA3 F6 (cron health scan) | ❓ chờ quyết định (spec cấu trúc cấm Cron) |
 
@@ -112,7 +112,7 @@ mình có thể thêm một script `scripts/measure-kv.ts` tái sử dụng.
 1. **QA3 F6**: dùng Cron Trigger (trái spec chính) hay dựa vào Admin "Test all" + Sync cursor?
 2. **`melotts`/`whisper`**: chuyển sang `aura-1`/`nova-3`/`whisper-large-v3-turbo` ngay
    hay giữ để tương thích client cũ tới sát ngày retire?
-3. **`/v1/decide`**: envelope hiện `{object:"decision", model, decision, latency_ms}`;
+3. **`/v1/decisions`**: envelope hiện `{object:"decision", model, decision, latency_ms}`;
    có cần đặt `answers` ở top-level như gợi ý "wrapped result" không?
 4. **Phạm vi Sync**: có nên thêm "Sync chỉ provider đã đổi" (1 key/provider) thay vì
    Sync toàn bộ 344 write không?

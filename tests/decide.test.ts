@@ -11,7 +11,7 @@ import {
 import type { EnvBindings } from "@/types/provider";
 
 /**
- * CLEF Feature 7 (`POST /v1/decide`) + the Feature 8 kind message.
+ * CLEF Feature 7 (`POST /v1/decisions`) + the Feature 8 kind message.
  */
 
 function createMockEnv(extra: Record<string, unknown> = {}) {
@@ -127,14 +127,14 @@ describe("decision request validation", () => {
   });
 });
 
-describe("POST /v1/decide", () => {
+describe("POST /v1/decisions", () => {
   it("calls the native binding and returns its answers", async () => {
     const { env } = createMockEnv();
     // `app.request` cannot see a bare `env` argument for nested handlers; the
     // binding is reachable through `c.env` only, so mount it on the mock env.
     const { AI, runs } = stubAI();
     (env as any).AI = AI;
-    const res = await app.request("/v1/decide", { method: "POST", headers: auth, body: JSON.stringify(WIFI_PAYLOAD) }, env);
+    const res = await app.request("/v1/decisions", { method: "POST", headers: auth, body: JSON.stringify(WIFI_PAYLOAD) }, env);
     expect(res.status).toBe(200);
     const body = (await res.json()) as any;
     expect(body.object).toBe("decision");
@@ -150,7 +150,7 @@ describe("POST /v1/decide", () => {
     const { env } = createMockEnv();
     const { AI } = stubAI();
     const res = await app.request(
-      "/v1/decide",
+      "/v1/decisions",
       { method: "POST", headers: auth, body: JSON.stringify({ ...WIFI_PAYLOAD, questions: { q: { type: "choice", instructions: "x" } } }) },
       { ...env, AI } as EnvBindings,
     );
@@ -161,22 +161,25 @@ describe("POST /v1/decide", () => {
     expect(AI.run).not.toHaveBeenCalled();
   });
 
-  it("returns 400 for another model id", async () => {
+  it("answers 404 listing the decision models for a non-decision model", async () => {
     const { env } = createMockEnv();
     const { AI } = stubAI();
     const res = await app.request(
-      "/v1/decide",
+      "/v1/decisions",
       { method: "POST", headers: auth, body: JSON.stringify({ ...WIFI_PAYLOAD, model: "@cf/meta/llama-3.3-70b-instruct-fp8-fast" }) },
       { ...env, AI } as EnvBindings,
     );
-    expect(res.status).toBe(400);
-    expect(((await res.json()) as any).error.code).toBe("model_not_decision");
+    // The unified endpoint never answers a bare 404: it names what is served.
+    expect(res.status).toBe(404);
+    const body = (await res.json()) as any;
+    expect(body.error.code).toBe("model_not_found");
+    expect(String(body.error.message)).toContain("@cf/cloudflare/clef-omni");
   });
 
   it("maps a binding failure to 502 (not cascade_exhausted)", async () => {
     const { env } = createMockEnv();
     const AI = { run: vi.fn(async () => { throw new Error("AiError: upstream unavailable"); }) };
-    const res = await app.request("/v1/decide", { method: "POST", headers: auth, body: JSON.stringify(WIFI_PAYLOAD) }, { ...env, AI } as EnvBindings);
+    const res = await app.request("/v1/decisions", { method: "POST", headers: auth, body: JSON.stringify(WIFI_PAYLOAD) }, { ...env, AI } as EnvBindings);
     expect(res.status).toBe(502);
     const body = (await res.json()) as any;
     expect(body.error.type).toBe("workers_ai_error");
@@ -186,14 +189,14 @@ describe("POST /v1/decide", () => {
   it("maps the binding's bad-input error to 400", async () => {
     const { env } = createMockEnv();
     const AI = { run: vi.fn(async () => { throw new Error("AiError: Bad input: required properties at '/' are 'model,state,questions'"); }) };
-    const res = await app.request("/v1/decide", { method: "POST", headers: auth, body: JSON.stringify(WIFI_PAYLOAD) }, { ...env, AI } as EnvBindings);
+    const res = await app.request("/v1/decisions", { method: "POST", headers: auth, body: JSON.stringify(WIFI_PAYLOAD) }, { ...env, AI } as EnvBindings);
     expect(res.status).toBe(400);
     expect(((await res.json()) as any).error.code).toBe("decision_input_invalid");
   });
 
   it("answers 502 when the AI binding is missing", async () => {
     const { env } = createMockEnv();
-    const res = await app.request("/v1/decide", { method: "POST", headers: auth, body: JSON.stringify(WIFI_PAYLOAD) }, env);
+    const res = await app.request("/v1/decisions", { method: "POST", headers: auth, body: JSON.stringify(WIFI_PAYLOAD) }, env);
     expect(res.status).toBe(502);
     expect(((await res.json()) as any).error.type).toBe("workers_ai_unavailable");
   });
@@ -217,7 +220,7 @@ describe("chat guard names the kind (Feature 8)", () => {
     const body = (await res.json()) as any;
     expect(body.error.code).toBe("model_not_supported_on_endpoint");
     expect(body.error.message).toContain('kind "decision"');
-    expect(body.error.message).toContain("POST /v1/decide");
+    expect(body.error.message).toContain("POST /v1/decisions");
   });
 
   it("names embedding models and their endpoint", async () => {

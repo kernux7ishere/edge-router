@@ -41,7 +41,8 @@ import {
   retryAfterSeconds,
   routeSupportsEndpoint,
 } from "./routeCache";
-import { routeTargetsForBit, type CompiledRoute } from "./compile";
+import { routeTargetsForBit, upstreamModelId, type CompiledRoute, type ModelTargetInput } from "./compile";
+import { canonicalId } from "./normalize";
 import { isModelAllowed, isPrincipalRestricted } from "@/admin/auth";
 
 /** Number of times the read path fell back to the legacy handlers. */
@@ -158,7 +159,7 @@ export const KIND_GATED_SURFACES = new Set(["/v1/messages", "/v1/responses"]);
 /** The endpoint a model of this kind should be called on, if any. */
 function endpointForKind(kind: number): string | null {
   if (kind & KIND.CHAT) return "/v1/chat/completions";
-  if (kind & KIND.DECISION) return "/v1/decide";
+  if (kind & KIND.DECISION) return "/v1/decisions";
   if (kind & KIND.EMBEDDING) return "/v1/embeddings";
   if (kind & KIND.RERANK) return "/v1/rerank";
   if (kind & KIND.IMAGE) return "/v1/images/generations";
@@ -293,6 +294,24 @@ function forbiddenTargets(model: string): Response {
   );
 }
 
+/**
+ * Peek a clone of `request`. The replay stream it returns is the body the
+ * routed dispatch forwards; the original request keeps its own untouched body
+ * for the legacy fallthrough.
+ */
+async function peekForEndpointClone(
+  request: Request,
+  path: string,
+): Promise<{ model: string | null; body: ReadableStream<Uint8Array> | null } | null> {
+  let clone: Request;
+  try {
+    clone = request.clone();
+  } catch {
+    return null;
+  }
+  return peekForEndpoint(clone, path);
+}
+
 /** Reads the model for the endpoint without parsing the body. */
 async function peekForEndpoint(
   request: Request,
@@ -333,6 +352,16 @@ export function workersAiEmbeddingInput(input: unknown): Record<string, unknown>
   return out;
 }
 
+/**
+ * Workers AI rejects unknown properties (`Additional or unevaluated properties
+ * '/model'`): fields that only served routing (`model`) must not reach the
+ * binding (unify brief §4).
+ */
+export function stripRoutingFields(input: Record<string, unknown>): Record<string, unknown> {
+  const { model: _model, ...rest } = input;
+  return rest;
+}
+
 /** Native payload for one provider; URLs (e.g. `/v1/embeddings`) keep `/v1`. */
 const NATIVE_URL_PATHS: Record<string, string> = {
   "/v1/embeddings": "/embeddings",
@@ -371,7 +400,10 @@ async function forwardNative(
     const parsed: unknown = text ? JSON.parse(text) : {};
     let input: Record<string, unknown>;
     try {
-      input = path === "/v1/embeddings" ? workersAiEmbeddingInput(parsed) : (parsed as Record<string, unknown>);
+      input =
+        path === "/v1/embeddings"
+          ? workersAiEmbeddingInput(parsed)
+          : stripRoutingFields((parsed ?? {}) as Record<string, unknown>);
     } catch (err: unknown) {
       return errorBody(400, err instanceof Error ? err.message : String(err), "input_invalid");
     }
@@ -420,6 +452,46 @@ async function forwardNative(
 }
 
 /**
+ * Route lookup that is independent of the string form the client used.
+ *
+ * `@cf/baai/bge-large-en-v1.5` (bare), `cloudflare-ai/@cf/baai/...` and the
+ * canonical short id all resolve to the same compiled row (unify brief §4).
+ * Tries the name as given, then each equivalent form, then the canonical id
+ * across the providers that serve it.
+ */
+export async function getRouteNormalized(
+  kv: import("./dict").DictKv,
+  model: string,
+  ctx?: { waitUntil(p: Promise<unknown>): void },
+): Promise<CompiledRoute | null> {
+  const trimmed = model.trim();
+  if (!trimmed) return null;
+  const forms = new Set<string>([trimmed, trimmed.toLowerCase()]);
+  const stripped = trimmed.replace(/^cloudflare-ai\//i, "").replace(/^cf\//i, "");
+  forms.add(stripped);
+  if (!stripped.startsWith("@cf/") && /^[a-z0-9._-]+$/i.test(stripped) && stripped.includes("/") === false) {
+    forms.add(`@cf/${stripped}`);
+  }
+  for (const form of forms) {
+    const route = await getRoute(kv, form, ctx);
+    if (route) return route;
+  }
+  // Canonical id: `llama-3.1-8b-instruct-fp8` → `llama-3.1-8b-instruct`. Any
+  // provider's pinned route for that canonical id is equivalent for routing
+  // (the fallback group picks the targets).
+  const canonical = canonicalId(trimmed, []);
+  if (canonical && canonical !== trimmed.toLowerCase()) {
+    const route = await getRoute(kv, canonical, ctx);
+    if (route) return route;
+    if (!canonical.startsWith("@cf/")) {
+      const routeCf = await getRoute(kv, `@cf/${canonical}`, ctx);
+      if (routeCf) return routeCf;
+    }
+  }
+  return null;
+}
+
+/**
  * Handles a request through the compiled routes.
  *
  * Returns `null` when the legacy handler should take over (unknown route,
@@ -442,7 +514,14 @@ export async function handleRoutedRequest(c: Context<{ Bindings: EnvBindings; Va
     // Chat surfaces keep the legacy body pipeline; only the route is resolved.
     return await planChatRoute(c, path);
   }
-  const peeked = await peekForEndpoint(c.req.raw, path);
+  // The peek reads a *clone* and returns a replay of it, so the request body
+  // itself is never consumed: when this handler returns `null` the legacy
+  // handler reads `c.req.raw` and must find it intact (unify brief §4).
+  const peeked = await peekForEndpointClone(c.req.raw, path);
+  if (!peeked) {
+    legacyFallbacks++;
+    return null;
+  }
   if (!peeked.model) {
     legacyFallbacks++;
     return null;
@@ -457,7 +536,7 @@ export async function handleRoutedRequest(c: Context<{ Bindings: EnvBindings; Va
   } catch {
     waitCtx = undefined;
   }
-  const route = await getRoute(kv, peeked.model, waitCtx);
+  const route = await getRouteNormalized(kv, peeked.model, waitCtx);
   if (!route) {
     legacyFallbacks++;
     return null;
@@ -471,37 +550,72 @@ export async function handleRoutedRequest(c: Context<{ Bindings: EnvBindings; Va
   }
 
   const contentLength = Number(c.req.header("content-length") || 0);
-  // R6/R7: endpoint-kind filter per target + each target's own ctx.
-  const picked = pickTargets(route, {
-    contentLength: Number.isFinite(contentLength) ? contentLength : 0,
-    kind: bit,
+  // R6/R7 + P0-3: per-target kind/ctx and the key's provider allowlist.
+  const selected = selectRoutedTargets(c, route, bit, contentLength, path, peeked.model);
+  if (selected instanceof Response) return selected;
+
+  return dispatchRoutedTargets(c, route, {
+    path,
+    body: peeked.body ?? c.req.raw.body,
+    headers: new Headers(c.req.raw.headers),
+    targets: selected,
+    waitCtx,
+    requestId,
   });
+}
+
+/** Picks the targets of a route for one endpoint (kind, ctx, allowlist). */
+export function selectRoutedTargets(
+  c: { get(key: string): unknown },
+  route: CompiledRoute,
+  bit: number,
+  contentLength: number,
+  path: string,
+  model: string,
+): Array<[string, string]> | Response {
+  const picked = pickTargets(route, { contentLength: Number.isFinite(contentLength) ? contentLength : 0, kind: bit });
   if (picked.length === 0) {
     if (bit !== 0 && route.t.length > 0 && routeTargetsForBit(route, bit).length === 0) {
-      return errorBody(
-        400,
-        `Model '${peeked.model}' has no target that serves ${path}.`,
-        "model_not_supported_on_endpoint",
-      );
+      return errorBody(400, `Model '${model}' has no target that serves ${path}.`, "model_not_supported_on_endpoint");
     }
     return errorBody(429, "Every provider for this model is rate-limited. Retry later.", "all_targets_cooling_down");
   }
-  // Provider scope of a restricted key, per target (P0-3): a target the key may
-  // not call is dropped before dispatch, never tried and failed over to.
-  const allowedTargets = principalAllowedTargets(c.get("principal"), picked);
-  if (allowedTargets.length === 0) return forbiddenTargets(peeked.model);
-  const targets: Array<[string, string]> = allowedTargets.map(([provider, upstream]) => [provider, upstream]);
+  const allowed = principalAllowedTargets(c.get("principal") as AuthPrincipal | null | undefined, picked);
+  if (allowed.length === 0) return forbiddenTargets(model);
+  return allowed.map(([provider, upstream]) => [provider, upstream] as [string, string]);
+}
 
+export interface RoutedDispatchOptions {
+  /** Endpoint used for native translation (`/v1/decisions`, `/v1/embeddings`, …). */
+  path: string;
+  /** Request body to forward (already a replay when the caller peeked). */
+  body: ReadableStream<Uint8Array> | null;
+  headers: Headers;
+  targets: Array<[string, string]>;
+  waitCtx?: { waitUntil(p: Promise<unknown>): void };
+  requestId: string;
+  /** Record usage on success (default true). */
+  record?: boolean;
+  /** Timeout per target. */
+  timeoutMs?: number;
+}
+
+/**
+ * Dispatches a native payload through `targets` with failover (429 / 5xx /
+ * 401 / 403 / 404) and returns the raw upstream response.
+ */
+export async function dispatchRoutedTargets(
+  c: Context<{ Bindings: EnvBindings; Variables: Variables }>,
+  route: CompiledRoute,
+  options: RoutedDispatchOptions,
+): Promise<Response> {
+  const { path, body, headers, targets } = options;
+  const waitCtx = options.waitCtx;
   const adminCfg = (c.get("adminConfig") as AdminConfig | undefined) ?? (await getAdminConfigShared(c.env));
-
-  const body = peeked.body ?? c.req.raw.body;
-  const headers = new Headers(c.req.raw.headers);
   const isNative = NATIVE_ENDPOINTS.has(path);
-  const timeoutMs = 30_000;
+  const timeoutMs = options.timeoutMs ?? 30_000;
   let lastResponse: Response | null = null;
 
-  // One replayable copy per target; the request body is teed before the loop so
-  // a failover does not read a locked branch (P1-R8).
   const targetBodies: Array<ReadableStream<Uint8Array> | null> = [];
   if (body) {
     try {
@@ -519,15 +633,12 @@ export async function handleRoutedRequest(c: Context<{ Bindings: EnvBindings; Va
       let response: Response;
       if (isNative) {
         const native = await forwardNative(c.env, adminCfg, providerId, upstream, path, requestBody, headers, signal);
-        // An unusable target (unknown provider, no base URL) is skipped.
         if (!native) continue;
         response = native;
       } else {
         const credential = (await getProviderCredentials(c.env, providerId))[0];
         if (!credential) continue;
         const { relayUrl, upstreamProxyUrl } = resolveRequestProxy(adminCfg, providerId, credential);
-        // The legacy chat handler rewrites the model itself; here the payload is
-        // forwarded as JSON after a single parse (small bodies only).
         const text = requestBody ? await new Response(requestBody).text() : "{}";
         const chat = JSON.parse(text) as ChatCompletionRequest;
         response = await executeProviderRequest({
@@ -543,7 +654,6 @@ export async function handleRoutedRequest(c: Context<{ Bindings: EnvBindings; Va
           signal,
         });
       }
-
       if (response.status === 429) {
         coolDown(providerId, upstream, retryAfterSeconds(response.headers));
         lastResponse = response;
@@ -553,27 +663,56 @@ export async function handleRoutedRequest(c: Context<{ Bindings: EnvBindings; Va
         lastResponse = response;
         continue;
       }
-      // R8: 401/403/404 mean the TARGET is unusable (dead key, model not in the
-      // key's scope, model moved) — the next target can still serve the
-      // request, exactly like the chat cascade. A 400 is request-scoped and is
-      // returned immediately (every target would reject it the same way).
       if (isTargetScopeStatus(response.status)) {
         lastResponse = response;
         continue;
       }
-      // Cost bookkeeping for endpoints that never reach the cascade (P0-2).
-      // Usage headers/body counts are unknown here: record the request so the
-      // RPM and call counters move; token cost is handled where upstream reports it.
-      recordRequestUsage(c.env, c.get("principal"), providerId, 0, 0, waitCtx as ExecutionContext);
-      return withRouteHeaders(response, corsHeaders(requestId), route);
+      if (options.record !== false) {
+        recordRequestUsage(c.env, c.get("principal") as AuthPrincipal | null, providerId, 0, 0, waitCtx as ExecutionContext);
+      }
+      return withRouteHeaders(response, corsHeaders(options.requestId), route);
     } catch {
       continue;
     }
   }
-
   return lastResponse
-    ? withRouteHeaders(lastResponse, corsHeaders(requestId), route)
+    ? withRouteHeaders(lastResponse, corsHeaders(options.requestId), route)
     : errorBody(502, "All targets failed for this model.", "cascade_exhausted");
+}
+
+/**
+ * The generic decision branch (unify brief §3): a decision model resolved
+ * through its compiled route, dispatched natively. `null` when the model has
+ * no route (the caller then lists the available decision models).
+ */
+export async function dispatchCompiledDecision(
+  c: Context<{ Bindings: EnvBindings; Variables: Variables }>,
+  body: Record<string, unknown>,
+  clientModel: string,
+): Promise<Response | null> {
+  const kv = c.env.OMNI_KEYS as unknown as import("./dict").DictKv | undefined;
+  if (!kv) return null;
+  let waitCtx: { waitUntil(p: Promise<unknown>): void } | undefined;
+  try {
+    waitCtx = c.executionCtx;
+  } catch {
+    waitCtx = undefined;
+  }
+  const route = await getRouteNormalized(kv, clientModel, waitCtx);
+  if (!route) return null;
+  if (!routeSupportsEndpoint(route, "/v1/decisions")) {
+    return errorBody(400, `Model '${clientModel}' is not a decision model.`, "model_not_supported_on_endpoint");
+  }
+  const picked = selectRoutedTargets(c, route, KIND.DECISION, 0, "/v1/decisions", clientModel);
+  if (picked instanceof Response) return picked;
+  return dispatchRoutedTargets(c, route, {
+    path: "/v1/decisions",
+    body: new Response(JSON.stringify(body)).body,
+    headers: new Headers({ "Content-Type": "application/json" }),
+    targets: picked,
+    waitCtx,
+    requestId: crypto.randomUUID(),
+  });
 }
 
 function withRouteHeaders(response: Response, extra: Headers, route: CompiledRoute): Response {

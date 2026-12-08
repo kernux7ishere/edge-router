@@ -86,8 +86,8 @@ const GATEWAY_ENDPOINTS: Array<{
 
 const MODEL_PREVIEW_LIMIT = 8;
 
-/** clef-omni is served natively (POST /v1/decide), never through the chat cascade. */
-const DECIDE_PATH = "/v1/decide";
+/** clef-omni is served natively (POST /v1/decisions), never through the chat cascade. */
+const DECIDE_PATH = "/v1/decisions";
 const DECIDE_MODEL = "@cf/cloudflare/clef-omni";
 const DECIDE_BODY_SAMPLE = `{
   "model": "@cf/cloudflare/clef-omni",
@@ -508,7 +508,7 @@ export default function EndpointPage() {
         </div>
       </Card>
 
-      {/* Decision endpoint (POST /v1/decide, clef-omni) */}
+      {/* Decision endpoint (POST /v1/decisions, clef-omni) */}
       <Card
         title={t("endpoint.decideTitle")}
         subtitle={t("endpoint.decideDesc")}

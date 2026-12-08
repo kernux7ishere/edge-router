@@ -34,7 +34,7 @@ interface CliToolDef {
 const CUSTOM_KEY = "__custom__";
 const CUSTOM_KEY_VALUE = "<YOUR_AUTH_TOKEN_OR_VIRTUAL_KEY>";
 
-/** clef-omni is called through POST /v1/decide, not the chat endpoint. */
+/** clef-omni is called through POST /v1/decisions, not the chat endpoint. */
 const DECIDE_MODEL = "@cf/cloudflare/clef-omni";
 const DECIDE_BODY_SAMPLE = `{
   "model": "@cf/cloudflare/clef-omni",
@@ -46,7 +46,7 @@ const DECIDE_BODY_SAMPLE = `{
 
 /** runnable curl for the decision endpoint (key + gateway root URL). */
 function buildDecideCurl(apiKey: string, rootUrl: string): string {
-  return `curl -sS ${rootUrl}/v1/decide \\
+  return `curl -sS ${rootUrl}/v1/decisions \\
   -H "Authorization: Bearer ${apiKey}" \\
   -H "Content-Type: application/json" \\
   -d '${DECIDE_BODY_SAMPLE.replace(/\n\s*/g, " ")}'`;
@@ -381,7 +381,7 @@ export default function CliToolsPage() {
     });
   }, [selectedTool, origin, keyValue, selectedModel, noUsableModel, selectedUnknown]);
 
-  // Decision endpoint (POST /v1/decide): not a chat model, so it has its own
+  // Decision endpoint (POST /v1/decisions): not a chat model, so it has its own
   // snippet rather than an entry in the model picker.
   const decideAllowed = useMemo(() => {
     if (!keyRestricted) return true;

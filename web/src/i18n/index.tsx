@@ -100,7 +100,7 @@ const EN = {
   "endpoint.apiEndpointsDesc": "Use any OpenAI, Anthropic, or Responses compatible client with your API key.",
   "endpoint.decideTitle": "Decision (clef-omni)",
   "endpoint.decideDesc":
-    "POST /v1/decide runs the clef-omni decision model natively on Workers AI — no cascade, every request goes to the same model.",
+    "POST /v1/decisions runs the clef-omni decision model natively on Workers AI — no cascade, every request goes to the same model.",
   "endpoint.decidePath": "Endpoint",
   "endpoint.decideModel": "Model",
   "endpoint.decideBody": "Request body",
@@ -382,7 +382,7 @@ const EN = {
   "cli.searchHint": "Substring search. Use -term to exclude and /regex/ to match a pattern.",
   "cli.decideSection": "Decision endpoint (clef-omni)",
   "cli.decideDesc":
-    "POST /v1/decide calls the clef-omni decision model. It is not part of the chat model picker above: send the body below (adding your key as a Bearer token).",
+    "POST /v1/decisions calls the clef-omni decision model. It is not part of the chat model picker above: send the body below (adding your key as a Bearer token).",
   "cli.decideKeyNote":
     "A restricted key's allowlist must contain exactly @cf/cloudflare/clef-omni for this call to be authorized.",
   "cli.snippetNoModels": "This key allows no models — no snippet can be generated.",
@@ -522,7 +522,7 @@ const VI: Record<TranslationKey, string> = {
   "endpoint.apiEndpointsDesc": "Dùng với mọi client tương thích OpenAI, Anthropic hoặc Responses bằng khóa API của bạn.",
   "endpoint.decideTitle": "Decision (clef-omni)",
   "endpoint.decideDesc":
-    "POST /v1/decide chạy model quyết định clef-omni trực tiếp trên Workers AI — không qua cascade, mọi request đều tới cùng một model.",
+    "POST /v1/decisions chạy model quyết định clef-omni trực tiếp trên Workers AI — không qua cascade, mọi request đều tới cùng một model.",
   "endpoint.decidePath": "Endpoint",
   "endpoint.decideModel": "Model",
   "endpoint.decideBody": "Body request",
@@ -798,7 +798,7 @@ const VI: Record<TranslationKey, string> = {
   "cli.searchHint": "Tìm theo chuỗi con. Dùng -từ để loại trừ và /regex/ để khớp mẫu.",
   "cli.decideSection": "Endpoint quyết định (clef-omni)",
   "cli.decideDesc":
-    "POST /v1/decide gọi model quyết định clef-omni. Model này không nằm trong bộ chọn chat ở trên: gửi body bên dưới (thêm khóa dưới dạng Bearer token).",
+    "POST /v1/decisions gọi model quyết định clef-omni. Model này không nằm trong bộ chọn chat ở trên: gửi body bên dưới (thêm khóa dưới dạng Bearer token).",
   "cli.decideKeyNote":
     "Allowlist của khóa bị giới hạn phải chứa đúng @cf/cloudflare/clef-omni thì lệnh gọi này mới được phép.",
   "cli.snippetNoModels": "Khoá này không cho phép model nào — không thể tạo snippet.",

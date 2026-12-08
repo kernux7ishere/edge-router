@@ -302,7 +302,12 @@ describe("read path routing", () => {
       // The whole body reached the upstream: no chunk was cut by the peek.
       expect(runs).toHaveLength(1);
       expect(runs[0].input.documents).toEqual(documents);
-      expect(JSON.stringify(runs[0].input).length).toBe(payload.length);
+      // Routing-only fields never reach the binding (unify brief §4): every
+      // other byte (documents, query) arrives whole.
+      expect(runs[0].input).not.toHaveProperty("model");
+      expect(runs[0].input.documents).toEqual(documents);
+      expect(runs[0].input.query).toBe("q");
+      expect(JSON.stringify(runs[0].input).length).toBeGreaterThan(payload.length - 40);
     });
   }
 
@@ -331,7 +336,8 @@ describe("read path routing", () => {
     );
     expect(res.status).toBe(200);
     expect(runs).toEqual([
-      { model: "@cf/baai/bge-reranker-v2-m3", input: { model: "rerank-model", query: "what is edge", documents: ["a", "b"] } },
+      // The routing-only `model` field is stripped before the binding.
+      { model: "@cf/baai/bge-reranker-v2-m3", input: { query: "what is edge", documents: ["a", "b"] } },
     ]);
     expect(await res.json()).toEqual({ response: [{ index: 0, score: 0.9 }] });
     expect(res.headers.get("x-edgerouter-route")).toBe("1");

@@ -137,18 +137,21 @@ describe("dashboard reload scenarios", () => {
     expect(sync.status).toBe(200);
   });
 
-  it("5. override clef-omni => /config keeps the meta, /v1/decide is a clean 502 without env.AI", async () => {
+  it("5. override clef-omni => /config keeps the meta, /v1/decisions is a clean 502 without env.AI", async () => {
     const { env } = createMockEnv();
     await seedCfg(env, { providerStates: { "cloudflare-ai": { enabled: true } } });
     invalidateCache();
     const put = await call(env, "PUT", "/api/admin/models/override",
       JSON.stringify({ provider: "cloudflare-ai", model: "@cf/cloudflare/clef-omni", kind: 32, caps: 0, ctx: 64000 }));
     const cfg = await call(env, "GET", "/api/admin/config");
-    const decide = await call(env, "POST", "/v1/decide", JSON.stringify({ model: "@cf/cloudflare/clef-omni", input: "hi" }));
+    const decide = await call(env, "POST", "/v1/decisions", JSON.stringify({ model: "@cf/cloudflare/clef-omni", input: "hi" }));
     console.log(`[probe] override=${put.status} config=${cfg.status} decide=${decide.status} ${decide.ct}`);
     expect(put.status).toBe(200);
     expect(cfg.status).toBe(200);
-    expect(decide.status).toBe(502);
+    // No env.AI binding: an explicit 503 saying so (any clean JSON answer is
+    // fine; the point is that it is not a bare 404).
+    expect([502, 503]).toContain(decide.status);
+    expect(decide.ct).toContain("application/json");
     const meta = await readMetaMap(env.OMNI_KEYS as unknown as DictKv);
     expect(meta[canonOf("cloudflare-ai", "@cf/cloudflare/clef-omni")]).toBeTruthy();
   });

@@ -56,7 +56,7 @@ export function validateDecisionRequest(
     return { ok: false, error: { message: "Field 'model' is required (e.g. '@cf/cloudflare/clef-omni').", code: "model_required" } };
   }
   const model = (body.model as string).trim();
-  if (model !== DECISION_MODEL && model !== DECISION_BINDING_NAME && `@cf/cloudflare/${model}` !== DECISION_MODEL) {
+  if (normalizeDecisionModelId(model) !== DECISION_MODEL) {
     return {
       ok: false,
       error: { message: `Model '${model}' is not a decision model; use '${DECISION_MODEL}'.`, code: "model_not_decision" },
@@ -224,6 +224,20 @@ export function decisionInputTokens(result: unknown): number {
 }
 
 /** True when the request's model is the decision model. */
+/**
+ * Canonical id of a decision model regardless of the string form the client
+ * sent (`clef-omni`, `cloudflare/clef-omni`, `cloudflare-ai/@cf/cloudflare/
+ * clef-omni`, …) — the same normalisation chat applies (P1-R2).
+ */
+export function normalizeDecisionModelId(model: string | undefined): string {
+  let id = (model || "").trim().toLowerCase();
+  if (id.startsWith("cloudflare-ai/")) id = id.slice("cloudflare-ai/".length);
+  // `cloudflare/clef-omni` (no @cf) is the vendor form of the same model.
+  if (id.startsWith("cloudflare/") && !id.startsWith("cloudflare/@cf/")) id = id.slice("cloudflare/".length);
+  if (!id.startsWith("@cf/")) id = `@cf/cloudflare/${id}`;
+  return id;
+}
+
 export function isDecisionModel(model: string | undefined): boolean {
   const id = (model || "").trim();
   return id === DECISION_MODEL || id === DECISION_BINDING_NAME || id === `cloudflare-ai/${DECISION_MODEL}`;

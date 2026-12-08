@@ -59,7 +59,7 @@ describe("/v1/decide size limits", () => {
   it("rejects a body over 256 KB with 413", async () => {
     const { env } = createMockEnv();
     const body = JSON.stringify(baseBody({ s: "x".repeat(MAX_DECIDE_BODY_BYTES) }));
-    const res = await app.request("/v1/decide", { method: "POST", headers: auth, body }, env);
+    const res = await app.request("/v1/decisions", { method: "POST", headers: auth, body }, env);
     expect(res.status).toBe(413);
     const json = (await res.json()) as any;
     expect(json.error.code).toBe("request_too_large");
@@ -71,7 +71,7 @@ describe("/v1/decide size limits", () => {
     const { env } = createMockEnv();
     const body = JSON.stringify(baseBody({ state: "s".repeat(MAX_DECIDE_STATE_BYTES + 1) }));
     expect(body.length).toBeLessThan(MAX_DECIDE_BODY_BYTES);
-    const res = await app.request("/v1/decide", { method: "POST", headers: auth, body }, env);
+    const res = await app.request("/v1/decisions", { method: "POST", headers: auth, body }, env);
     expect(res.status).toBe(413);
     const json = (await res.json()) as any;
     expect(json.error.code).toBe("request_too_large");
@@ -81,13 +81,13 @@ describe("/v1/decide size limits", () => {
   it("rejects an object state over 64 KB with 413", async () => {
     const { env } = createMockEnv();
     const body = JSON.stringify(baseBody({ state: { blob: "z".repeat(MAX_DECIDE_STATE_BYTES) } }));
-    const res = await app.request("/v1/decide", { method: "POST", headers: auth, body }, env);
+    const res = await app.request("/v1/decisions", { method: "POST", headers: auth, body }, env);
     expect(res.status).toBe(413);
   });
 
   it("still accepts a normal payload", async () => {
     const { env } = createMockEnv();
-    const res = await app.request("/v1/decide", {
+    const res = await app.request("/v1/decisions", {
       method: "POST",
       headers: auth,
       body: JSON.stringify(baseBody()),
