@@ -182,18 +182,52 @@ export default function CombosPage() {
       notify("warning", `${t("combos.saveWarningTitle")}:\n${summary}`);
     }
     setSaving(true);
+    // P0-1: creating a combo whose name turns into an existing id replaced it
+    // silently. Confirm before overwriting; a 409 from the server is the
+    // backstop for a name that only collides after slugification.
+    let overwrite = false;
+    if (!editingCombo) {
+      const existing = combos.find(
+        (c) => c.name.toLowerCase() === formName.trim().toLowerCase(),
+      );
+      if (existing) {
+        const ok = typeof window === "undefined" ? false : window.confirm(t("combos.overwriteConfirm", { name: existing.name }));
+        if (!ok) {
+          setSaving(false);
+          return;
+        }
+        overwrite = true;
+      }
+    }
+    const payload = {
+      id: editingCombo ? editingCombo.id : formName.trim(),
+      name: editingCombo ? editingCombo.name : formName.trim(),
+      description: formDesc.trim(),
+      strategy: formStrategy,
+      enabled: formEnabled,
+      targets: toPersistedTargets(formTargets),
+      ...(overwrite ? { overwrite: true } : {}),
+    };
     try {
-      await apiFetch("/api/admin/combos", {
-        method: "POST",
-        body: JSON.stringify({
-          id: editingCombo ? editingCombo.id : formName.trim(),
-          name: editingCombo ? editingCombo.name : formName.trim(),
-          description: formDesc.trim(),
-          strategy: formStrategy,
-          enabled: formEnabled,
-          targets: toPersistedTargets(formTargets),
-        }),
-      });
+      try {
+        await apiFetch("/api/admin/combos", {
+          method: "POST",
+          body: JSON.stringify(payload),
+        });
+      } catch (err: any) {
+        // 409 = the slug collided with a different existing combo (e.g. "My
+        // Combo" vs "my-combo"): ask once, then retry with overwrite.
+        if (err?.status === 409 && !overwrite) {
+          const ok = typeof window === "undefined" ? false : window.confirm(t("combos.overwriteConfirm", { name: formName.trim() }));
+          if (!ok) throw err;
+          await apiFetch("/api/admin/combos", {
+            method: "POST",
+            body: JSON.stringify({ ...payload, overwrite: true }),
+          });
+        } else {
+          throw err;
+        }
+      }
       notify("success", editingCombo ? "Combo updated" : "Combo created");
       setModalOpen(false);
       await loadData();
@@ -208,7 +242,8 @@ export default function CombosPage() {
     try {
       await apiFetch("/api/admin/combos", {
         method: "POST",
-        body: JSON.stringify({ ...combo, enabled }),
+        // A toggle is an update of an existing combo: never 409 it.
+        body: JSON.stringify({ ...combo, enabled, overwrite: true }),
       });
       setCombos((prev) => prev.map((c) => (c.id === combo.id ? { ...c, enabled } : c)));
     } catch (err: any) {

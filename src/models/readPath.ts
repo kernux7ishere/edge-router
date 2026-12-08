@@ -25,6 +25,8 @@ import { getProviderCredentials } from "@/routing/keyPool";
 import { proxiedFetch } from "@/config/upstreamProxy";
 import { resolveRequestProxy } from "@/routing/proxyResolver";
 import type { ChatCompletionRequest } from "@/types/openai";
+import type { AuthPrincipal } from "@/admin/auth";
+import { authorizeApiRequest, recordRequestUsage } from "@/routing/cascade";
 import type { EnvBindings } from "@/types/provider";
 import { KIND } from "@/models/types";
 import {
@@ -183,6 +185,7 @@ interface TargetContext {
 
 type Variables = {
   adminConfig?: AdminConfig;
+  principal?: AuthPrincipal | null;
   routePlan?: import("@/routing/cascade").RouteDispatchPlan;
 };
 
@@ -201,6 +204,46 @@ function errorBody(status: number, message: string, code: string): Response {
     { error: { message, type: status >= 500 ? "api_error" : "invalid_request_error", code } },
     { status },
   );
+}
+
+/**
+ * Virtual-key gate for the non-chat read path (P0-2): the compiled endpoints
+ * used to dispatch straight to the provider with no allowlist, RPM, budget or
+ * usage. Chat/decide go through the cascade, which enforces them itself.
+ */
+/**
+ * The same gate without a model — used by endpoints the read path does not own
+ * (`/v1/decide`, media handlers) so a restricted key still hits the allowlist
+ * for its body.model and the rate/budget limits.
+ */
+export async function guardApiRequest(c: any, model?: string): Promise<Response | null> {
+  const principal = c.get?.("principal") as AuthPrincipal | null | undefined;
+  if (!principal) return null;
+
+  const adminCfg = (c.get?.("adminConfig") as AdminConfig | undefined) ?? (await getAdminConfigShared(c.env));
+  let ctx: ExecutionContext | undefined;
+  try {
+    ctx = c.executionCtx as ExecutionContext;
+  } catch {
+    ctx = undefined;
+  }
+  return authorizeApiRequest({ model }, c.env, adminCfg, principal, ctx);
+}
+
+async function guardRoutedRequest(
+  c: Context<{ Bindings: EnvBindings; Variables: Variables }>,
+  model: string,
+): Promise<Response | null> {
+  const principal = c.get("principal");
+  if (!principal) return null;
+  const adminCfg = (c.get("adminConfig") as AdminConfig | undefined) ?? (await getAdminConfigShared(c.env));
+  let ctx: ExecutionContext | undefined;
+  try {
+    ctx = c.executionCtx as ExecutionContext;
+  } catch {
+    ctx = undefined;
+  }
+  return authorizeApiRequest({ model }, c.env, adminCfg, principal, ctx);
 }
 
 /** Reads the model for the endpoint without parsing the body. */
@@ -294,6 +337,8 @@ export async function handleRoutedRequest(c: Context<{ Bindings: EnvBindings; Va
     legacyFallbacks++;
     return null;
   }
+  const refused = await guardRoutedRequest(c, peeked.model);
+  if (refused) return refused;
 
   // `c.executionCtx` throws outside a real Worker invocation (tests).
   let waitCtx: { waitUntil(p: Promise<unknown>): void } | undefined;
@@ -368,6 +413,10 @@ export async function handleRoutedRequest(c: Context<{ Bindings: EnvBindings; Va
         lastResponse = response;
         continue;
       }
+      // Cost bookkeeping for endpoints that never reach the cascade (P0-2).
+      // Usage headers/body counts are unknown here: record the request so the
+      // RPM and call counters move; token cost is handled where upstream reports it.
+      recordRequestUsage(c.env, c.get("principal"), providerId, 0, 0, waitCtx as ExecutionContext);
       return withRouteHeaders(response, corsHeaders(requestId), route);
     } catch {
       continue;

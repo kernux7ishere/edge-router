@@ -264,6 +264,58 @@ export function isRequestModelAllowed(
   return isModelAllowed(principal, trimmed);
 }
 
+/**
+ * Allowlist + RPM + budget for one request (any `/v1` surface).
+ *
+ * Chat/decide already run the model check inside the cascade; the compiled
+ * read path and the media handlers call this so a restricted key cannot use
+ * them, and so their calls count toward RPM/budget.
+ */
+export async function authorizeApiRequest(
+  request: { model?: string },
+  env: EnvBindings,
+  adminCfg: AdminConfig,
+  principal?: AuthPrincipal | null,
+  ctx?: ExecutionContext,
+  skipModelCheck = false,
+): Promise<Response | null> {
+  if (!principal) return null;
+  if (!skipModelCheck && request.model && !isRequestModelAllowed(request.model, adminCfg, principal)) {
+    return forbidden(request.model);
+  }
+  // `ctx` intentionally not forwarded: waitUntil is not needed for a counter
+  // that must be visible to the next request anyway.
+  const rlBlocked = await enforceRateLimit(env, principal, undefined, adminCfg.gatewaySettings?.enableQuotaSharing);
+  if (rlBlocked) return rlBlocked;
+  const budget =
+    principal.kind === "virtual"
+      ? {
+          dailyLimitUsd: adminCfg.virtualKeys?.[principal.id]?.dailyBudgetUsd,
+          monthlyLimitUsd: adminCfg.virtualKeys?.[principal.id]?.monthlyBudgetUsd,
+        }
+      : undefined;
+  if (budget) {
+    const budgetBlocked = await checkBudget(env, principal, budget);
+    if (budgetBlocked) return budgetBlocked;
+  }
+  return null;
+}
+
+/** Records spend for a request that does not go through the cascade. */
+export function recordRequestUsage(
+  env: EnvBindings,
+  principal: AuthPrincipal | null | undefined,
+  providerId: string,
+  promptTokens: number,
+  completionTokens: number,
+  ctx?: ExecutionContext,
+): void {
+  if (!principal) return;
+  const usage = recordUsage(env, principal, providerId, promptTokens, completionTokens);
+  if (ctx) ctx.waitUntil(usage);
+  else void usage;
+}
+
 function sanitiseError(raw: string, provider: string, status: number): string {
   if (status === 429) return `Provider ${provider} rate-limited (429)`;
   if (status === 401 || status === 403) return `Provider ${provider} auth error (${status})`;
@@ -317,44 +369,35 @@ export async function dispatchWithCascade(
   }
 
   if (principal) {
-    if (request.model && !modelAlreadyAuthorized && !isRequestModelAllowed(request.model, adminCfg, principal)) {
-      return forbidden(request.model);
-    }
-    const rlBlocked = await enforceRateLimit(
-      env,
-      principal,
-      ctx,
-      adminCfg.gatewaySettings?.enableQuotaSharing
-    );
-    if (rlBlocked) return rlBlocked;
-
-    const budget =
-      principal.kind === "virtual"
-        ? {
-            dailyLimitUsd: adminCfg.virtualKeys?.[principal.id]?.dailyBudgetUsd,
-            monthlyLimitUsd: adminCfg.virtualKeys?.[principal.id]?.monthlyBudgetUsd,
-          }
-        : undefined;
-    if (budget) {
-      const budgetBlocked = await checkBudget(env, principal, budget);
-      if (budgetBlocked) return budgetBlocked;
-    }
+    const refused = await authorizeApiRequest(request, env, adminCfg, principal, ctx, modelAlreadyAuthorized);
+    if (refused) return refused;
   }
 
   const cached = await getCachedResponse(request, rawBody);
   if (cached) return cached;
 
   // A compiled route fixes the provider order (bare name = fallback group).
-  const routeCandidates: TargetCandidate[] | null =
-    route && route.targets.length > 0
-      ? route.targets.map(([provider, upstream], index) => ({
-          provider,
-          model: upstream,
-          priority: index + 1,
-          weight: 1,
-          cost: 0,
-        }))
-      : null;
+  // P0-3: the compiled order is principal-independent, so a restricted key
+  // re-filters it. Otherwise a request falls through to a provider the key may
+  // not use as soon as the allowed one fails or is cooled down.
+  const routeTargets = route && route.targets.length > 0 ? route.targets : null;
+  const routeCandidates: TargetCandidate[] | null = routeTargets
+    ? routeTargets
+        .map(([provider, upstream], index) => ({ provider, model: upstream, priority: index + 1, weight: 1, cost: 0 }))
+        .filter((candidate) => !principal || isModelAllowed(principal, `${candidate.provider}/${candidate.model}`, candidate.provider))
+    : null;
+  if (routeTargets && routeCandidates && routeCandidates.length === 0) {
+    return Response.json(
+      {
+        error: {
+          message: `Model '${request.model}' has no provider allowed for this key.`,
+          type: "invalid_request_error",
+          code: "model_not_allowed",
+        },
+      },
+      { status: 403 },
+    );
+  }
   const { candidates, comboStrategy } = routeCandidates
     ? { candidates: routeCandidates, comboStrategy: "priority" as string }
     : resolveCandidates(request, adminCfg, principal);

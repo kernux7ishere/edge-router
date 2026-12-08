@@ -2178,10 +2178,30 @@ adminRouter.get("/combos", async (c) => {
 });
 
 adminRouter.post("/combos", async (c) => {
-  const body = (await readBody(c)) as Partial<ComboConfig>;
+  const body = (await readBody(c)) as Partial<ComboConfig> & { overwrite?: boolean };
   const rawId = body.id?.trim() || body.name?.trim();
   if (!rawId) return c.json({ error: { message: "Combo ID/Name is required", type: "validation" } }, 400);
   const id = slugifyProviderId(rawId);
+  // P0-1: creating a combo whose slug collides with an existing one used to
+  // replace it silently (targets lost). The client asks for confirmation and
+  // sends `overwrite: true`; anything else is a 409.
+  {
+    const current = await getAdminConfig(c.env);
+    const exists = Boolean(current.combos?.[id]);
+    if (exists && body.overwrite !== true) {
+      return c.json(
+        {
+          error: {
+            message: `A combo named "${current.combos[id].name || id}" already exists (id "${id}").`,
+            type: "conflict",
+            code: "combo_exists",
+            id,
+          },
+        },
+        409,
+      );
+    }
+  }
   const cfg = await mutateAdminConfig(c.env, (cfg) => {
     const existing = cfg.combos[id];
     cfg.combos[id] = {

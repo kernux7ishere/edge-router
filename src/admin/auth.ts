@@ -91,8 +91,13 @@ export function isModelAllowed(
   model: string,
   providerId?: string
 ): boolean {
+  // A restricted virtual key with no allowlist can use nothing (deny-all).
+  if (isPrincipalRestricted(principal) && principal.kind === "virtual" && (principal.allowedModels || []).length === 0) {
+    return false;
+  }
   if (!isPrincipalRestricted(principal)) return true;
   const list = principal.kind === "virtual" ? principal.allowedModels || [] : [];
+  // A restricted virtual key with no allowlist can use nothing.
   if (list.length === 0) return false;
 
   const rawModel = (model || "").trim();

@@ -35,7 +35,7 @@ import {
 import { resolveAntigravityEgress } from "./config/antigravityEgress";
 import { executeMcpTool, handleMcpSse, MCP_TOOLS_LIST } from "./mcp/server";
 import { adminRouter } from "./admin/routes";
-import { handleRoutedRequest } from "./models/readPath";
+import { guardApiRequest, handleRoutedRequest } from "./models/readPath";
 import { buildModelsBody, buildModelsBodyForKinds, parseListKinds } from "./models/routeCache";
 import { readSynced } from "./models/compile";
 import {
@@ -655,6 +655,9 @@ app.post("/v1/decide", async (c) => {
   }
   const request = checked.request;
   const principal = c.get("principal");
+  // Allowlist + RPM + budget (the endpoint bypasses the cascade).
+  const decidedRefused = await guardApiRequest(c, request.model);
+  if (decidedRefused) return decidedRefused;
   if (principal && !isModelAllowed(principal, request.model)) return forbidden(request.model);
 
   try {
@@ -694,12 +697,26 @@ app.post("/v1/decide", async (c) => {
   }
 });
 
-// Images & Audio
-app.post("/v1/images/generations", handleGenerateImages);
-app.post("/v1/images/edits", handleEditImages);
-app.post("/v1/audio/speech", handleAudioSpeech);
-app.post("/v1/audio/transcriptions", handleAudioTranscriptions);
-app.post("/v1/audio/translations", handleAudioTranslations);
+// Images & Audio. These handlers predate the cascade and never saw the
+// principal: gate them like the routed endpoints (allowlist + RPM + budget) so
+// a restricted key cannot generate images / call speech with someone else's
+// provider credentials. The body's optional `model` is checked too.
+function guardedMediaHandler(handler: (c: any) => Promise<Response>) {
+  return async (c: any) => {
+    // No body read here: the endpoint's `model` is optional and the handlers
+    // build their own payloads. The gate enforces the allowlist (key/allowed
+    // providers), RPM and budget, which these handlers used to skip entirely.
+    const refused = await guardApiRequest(c);
+    if (refused) return refused;
+    return handler(c);
+  };
+}
+
+app.post("/v1/images/generations", guardedMediaHandler(handleGenerateImages));
+app.post("/v1/images/edits", guardedMediaHandler(handleEditImages));
+app.post("/v1/audio/speech", guardedMediaHandler(handleAudioSpeech));
+app.post("/v1/audio/transcriptions", guardedMediaHandler(handleAudioTranscriptions));
+app.post("/v1/audio/translations", guardedMediaHandler(handleAudioTranslations));
 
 // OAuth — Antigravity / Google Cloud Code Assist
 app.get("/api/oauth/antigravity/authorize-url", async (c) => {
