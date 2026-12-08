@@ -297,6 +297,23 @@ export async function authorizeApiRequest(
   skipModelCheck = false,
 ): Promise<Response | null> {
   if (!principal) return null;
+  // Surfaces with no model to resolve (`/v1/search`, `/v1/web/fetch`, MCP): a
+  // restricted key may still use them only when its allowlist covers the
+  // surface explicitly, or when the key is not model-restricted at all.
+  if (!request.model && principal.kind === "virtual" && isPrincipalRestricted(principal)) {
+    return Response.json(
+      {
+        error: {
+          message:
+            "This key is restricted to specific models; search and web fetch are not available to it. " +
+            "An unrestricted key can use them.",
+          type: "forbidden",
+          code: "surface_not_allowed",
+        },
+      },
+      { status: 403 },
+    );
+  }
   if (!skipModelCheck && request.model && !isRequestModelAllowed(request.model, adminCfg, principal)) {
     return forbidden(request.model);
   }

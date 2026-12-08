@@ -54,8 +54,9 @@ async function seed(env: EnvBindings, overrides: { rpm?: number; budget?: number
       id: KEY,
       name: "gate",
       createdAt: new Date().toISOString(),
-      restricted: true,
-      allowedModels: ["groq/llama-3.3-70b-versatile"],
+      // Unrestricted: these cases check RPM/budget, not the allowlist.
+      restricted: false,
+      allowedModels: ["*"],
       rpmLimit: overrides.rpm,
       dailyBudgetUsd: overrides.budget,
       totalRequests: 0,
