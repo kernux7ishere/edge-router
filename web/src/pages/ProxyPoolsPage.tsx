@@ -11,9 +11,9 @@ import Toggle from "@web/components/ui/Toggle";
 import Modal, { ConfirmModal } from "@web/components/ui/Modal";
 
 type ProbeResult = { okProbe: boolean; ip?: string; latencyMs?: number; error?: string };
-type PoolDraft = { id?: string; name: string; enabled: boolean; entries: ProxyPoolEntry[] };
+type PoolDraft = { id?: string; name: string; enabled: boolean; entries: ProxyPoolEntry[]; relayUrl: string };
 
-const blankDraft = (): PoolDraft => ({ name: "", enabled: true, entries: [] });
+const blankDraft = (): PoolDraft => ({ name: "", enabled: true, entries: [], relayUrl: "" });
 // An empty draft row is a slot for the admin to type into, never an entry: only
 // `savePool` (which drops empty URLs) turns rows into saved proxies.
 const newEntry = (): ProxyPoolEntry => ({
@@ -102,6 +102,7 @@ export default function ProxyPoolsPage() {
       name: pool.name,
       enabled: pool.enabled,
       entries: pool.entries.map((entry) => ({ ...entry })),
+      relayUrl: pool.relayUrl || "",
     });
     setBatchText("");
     setModalOpen(true);
@@ -156,7 +157,7 @@ export default function ProxyPoolsPage() {
     }
     setSavingPool(true);
     try {
-      const body = JSON.stringify({ name: draft.name, enabled: draft.enabled, entries });
+      const body = JSON.stringify({ name: draft.name, enabled: draft.enabled, entries, relayUrl: draft.relayUrl.trim() });
       if (draft.id) {
         await apiFetch(`/api/admin/proxy-pools/${encodeURIComponent(draft.id)}`, { method: "PUT", body });
       } else {
@@ -272,11 +273,11 @@ export default function ProxyPoolsPage() {
           layer anchored under its trigger, and it is taller than the page gap,
           so reserve its height while open (all widths) to keep the Proxy Relay
           card title/subtitle and URL input visible instead of covered. */}
-      <Card title="Proxy Relay" subtitle="Relay URL for all providers and connections assigned to a pool" icon="hub">
+      <Card title="Default Relay" subtitle="Used by pools that do not set their own relay URL" icon="hub">
         <div className="flex flex-col md:flex-row gap-3 md:items-end">
           <Input
             className="flex-1 w-full"
-            label="Relay URL"
+            label="Default relay URL"
             placeholder="https://relay.example.com/?url={url}"
             value={relayDraft}
             onChange={(event: InputChangeEvent) => setRelayDraft(eventValue(event))}
@@ -349,7 +350,14 @@ export default function ProxyPoolsPage() {
                   );
                 })}
                 <div className="flex flex-wrap items-center justify-between gap-2 pt-2">
-                  <span className="text-xs text-text-muted">{pool.enabled ? "Pool active" : "Pool disabled"} · proxies assigned per provider or connection</span>
+                  <span className="text-xs text-text-muted">
+                    {pool.enabled ? "Pool active" : "Pool disabled"} · proxies assigned per provider or connection · relay:{" "}
+                    {pool.relayUrl
+                      ? <span className="font-mono">{pool.relayUrl}</span>
+                      : relayUrl
+                        ? <>default: <span className="font-mono">{relayUrl}</span></>
+                        : "not set"}
+                  </span>
                   <div className="flex gap-2">
                     <Button size="sm" variant="secondary" icon="edit" onClick={() => openEdit(pool)}>{t("common.edit")}</Button>
                     <Button size="sm" variant="danger" icon="delete" onClick={() => setDeleteTarget(pool)}>{t("common.delete")}</Button>
@@ -364,6 +372,13 @@ export default function ProxyPoolsPage() {
       <Modal isOpen={modalOpen} onClose={() => setModalOpen(false)} title={draft.id ? "Edit Proxy Pool" : "Add Proxy Pool"} size="2xl">
         <div className="flex flex-col gap-4 max-h-[75vh] overflow-y-auto pr-1">
           <Input label="Pool name" placeholder="My pool" value={draft.name} onChange={(event: InputChangeEvent) => setDraft((current) => ({ ...current, name: eventValue(event) }))} />
+          <Input
+            label="Relay URL (this pool only)"
+            placeholder="https://relay-syd.example.com/?url={url}"
+            hint="Leave empty to use the default relay. A relay near this pool's region lowers latency."
+            value={draft.relayUrl}
+            onChange={(event: InputChangeEvent) => setDraft((current) => ({ ...current, relayUrl: eventValue(event) }))}
+          />
           <Toggle checked={draft.enabled} onChange={(enabled) => setDraft((current) => ({ ...current, enabled }))} label="Pool enabled" description="Disable a pool temporarily without deleting its entries." />
           <div className="flex flex-col gap-2">
             <div className="flex items-center justify-between gap-2"><h3 className="text-sm font-semibold text-text-main">Proxy entries</h3><Button size="sm" variant="secondary" icon="add" onClick={() => setDraft((current) => ({ ...current, entries: [...current.entries, newEntry()] }))}>Add proxy</Button></div>

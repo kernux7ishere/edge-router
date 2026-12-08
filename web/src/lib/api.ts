@@ -252,6 +252,8 @@ export interface ProxyPool {
   name: string;
   entries: ProxyPoolEntry[];
   enabled: boolean;
+  /** Relay URL for this pool only (empty = provider, then the global relay). */
+  relayUrl?: string;
   createdAt?: string;
   updatedAt?: string;
 }
