@@ -36,12 +36,29 @@ function usageKey(scope: string, id: string, period: string): string {
  * isolate writes its own shard instead and `getUsageSummary`/`checkBudget` add
  * the shards up. The shard id is stable for the isolate lifetime.
  */
-const ISOLATE_ID =
-  (globalThis as { crypto?: { randomUUID?: () => string } }).crypto?.randomUUID?.().slice(0, 8) ||
-  Math.random().toString(36).slice(2, 10);
+let isolateIdCache: string | null = null;
+
+/**
+ * Stable id of this isolate, created lazily.
+ *
+ * Cloudflare forbids `crypto.randomUUID()` at module top level (error 10021:
+ * "random values cannot be generated in the global scope"), so the id is made
+ * on first use and memoized — still one id per isolate lifetime.
+ */
+function getIsolateId(): string {
+  if (isolateIdCache) return isolateIdCache;
+  try {
+    isolateIdCache =
+      (globalThis as { crypto?: { randomUUID?: () => string } }).crypto?.randomUUID?.().slice(0, 8) ||
+      Math.random().toString(36).slice(2, 10);
+  } catch {
+    isolateIdCache = `iso${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`;
+  }
+  return isolateIdCache;
+}
 
 function usageShardKey(scope: string, id: string, period: string): string {
-  return `${usageKey(scope, id, period)}:${ISOLATE_ID}`;
+  return `${usageKey(scope, id, period)}:${getIsolateId()}`;
 }
 
 /** Sums a record and all its isolate shards (one batched read). */
