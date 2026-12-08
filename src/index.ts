@@ -20,7 +20,7 @@ import { envHasUsableCredential, KEYLESS_PROVIDERS as KEYLESS_PROVIDER_IDS } fro
 
 import { registerCustomProvider } from "./config/providers";
 import { ownEntries } from "./adapters/openai-compatible";
-import { augmentRequestWithWebSearch, dispatchSearch } from "./search/dispatcher";
+import { augmentRequestWithWebSearch, dispatchSearch, searchResponseStatus } from "./search/dispatcher";
 import { dispatchFetchCascade, resolveFetchProviders } from "./search/fetchCascade";
 import { handleGenerateImages, handleEditImages } from "./adapters/images";
 import { handleAudioSpeech, handleAudioTranscriptions, handleAudioTranslations } from "./adapters/audio";
@@ -36,7 +36,12 @@ import { resolveAntigravityEgress } from "./config/antigravityEgress";
 import { executeMcpTool, handleMcpSse, MCP_TOOLS_LIST } from "./mcp/server";
 import { adminRouter } from "./admin/routes";
 import { guardApiRequest, handleRoutedRequest } from "./models/readPath";
-import { buildModelsBody, buildModelsBodyForKinds, parseListKinds } from "./models/routeCache";
+import {
+  buildModelsBody,
+  buildModelsBodyForKinds,
+  filterCompiledModelsForPrincipal,
+  parseListKinds,
+} from "./models/routeCache";
 import { readSynced } from "./models/compile";
 import {
   DECISION_MODEL,
@@ -302,7 +307,30 @@ app.get("/v1/models", async (c) => {
     const synced = await readSynced(kv);
     const raw = synced ? await kv.get(`model:list:${kinds[0]}`) : null;
     if (raw !== null) {
-      return new Response(await buildModelsBodyForKinds(kv, kinds, ctxWaiter), {
+      let body = await buildModelsBodyForKinds(kv, kinds, ctxWaiter);
+      const viewer = c.get("principal") as import("./admin/auth").AuthPrincipal | null | undefined;
+      // Only a restricted virtual key sees a filtered list: the master token is
+      // unrestricted (the legacy branch below lists every configured model).
+      if (viewer && isPrincipalRestricted(viewer)) {
+        // P1-R1: the compiled lists are key-independent. A restricted key must
+        // not see models/providers outside its allowlist, and combos it may use
+        // were missing from the list entirely.
+        const cfgForLists = c.get("adminConfig") ?? (await getAdminConfigShared(c.env));
+        const providerIds = Array.from(
+          new Set(listAllAvailableModels(cfgForLists).map((m) => m.providerId)),
+        );
+        const usable = await resolveUsableProviders(c.env, cfgForLists.providerStates, providerIds);
+        body = filterCompiledModelsForPrincipal(body, {
+          restricted: isPrincipalRestricted(viewer),
+          allow: (provider, upstream) =>
+            usable.has(provider) && isModelAllowed(viewer, `${provider}/${upstream}`, provider),
+          allowCombo: (id) => isModelAllowed(viewer, id),
+          combos: Object.values(cfgForLists.combos || {})
+            .filter((combo) => combo.enabled)
+            .map((combo) => ({ id: combo.id, description: combo.description })),
+        });
+      }
+      return new Response(body, {
         headers: { "Content-Type": "application/json", "X-EdgeRouter-Models": "routes" },
       });
     }
@@ -560,7 +588,8 @@ app.post("/v1/search", async (c) => {
   try {
     const body = (await c.req.json()) as SearchRequest;
     if (!body.query) return c.json({ error: { message: "Parameter 'query' is required" } }, 400);
-    return c.json(await dispatchSearch(body, c.env));
+    // Every provider down is a 502, not an empty 200 (P1-S15).
+    return searchResponseStatus(await dispatchSearch(body, c.env));
   } catch (err: unknown) {
     return c.json({ error: { message: err instanceof Error ? err.message : String(err) } }, 500);
   }
