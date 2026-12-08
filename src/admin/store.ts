@@ -174,6 +174,17 @@ export interface ProviderSettings {
   keyStrategy?: KeyStrategy;
   /** Sticky-session window (minutes) for least-used/round-robin balancing. */
   stickySessionMinutes?: number;
+  /**
+   * How this provider reaches its upstream: direct from the Worker, or through
+   * the Egress Durable Object. Unset keeps the historical default
+   * (`gemini` → "do", every other provider → "direct").
+   */
+  egressMode?: "direct" | "do";
+  /**
+   * Durable Object location hint (a Cloudflare hint such as `wnam`/`weur`).
+   * Only meaningful with `egressMode: "do"`; defaults to `wnam`.
+   */
+  egressRegion?: string;
 }
 
 /**
@@ -252,6 +263,11 @@ const KV_CUSTOM_KEYS_PREFIX = "keys_";
 
 const CACHE_TTL_MS = 5_000;
 let cache: { data: AdminConfig; ts: number } | null = null;
+/**
+ * When this isolate last re-read the stored config because a request carried
+ * an unknown virtual key (see `reloadAdminConfigKeys`).
+ */
+let lastKeyReload = 0;
 
 function cloneConfig(cfg: AdminConfig): AdminConfig {
   return JSON.parse(JSON.stringify(cfg));
@@ -672,9 +688,42 @@ export async function migrateAdminConfigToV2(
  * avoid cloning on every call, while `getAdminConfig` keeps returning an
  * isolated clone for admin mutators.
  */
-async function loadAdminConfig(env: EnvBindings): Promise<AdminConfig> {
+/**
+ * A virtual key that is not in the cached config may have been created after
+ * this isolate cached it (another POP, up to `CACHE_TTL_MS` of staleness).
+ * Re-read the stored config once and keep it if it is newer. Returns the
+ * fresher config, or null when nothing new was stored.
+ *
+ * Rate limited per isolate so an invalid key cannot stampede KV.
+ */
+export async function reloadAdminConfigKeys(env: EnvBindings): Promise<AdminConfig | null> {
+  const kv = env.OMNI_KEYS;
+  if (!kv) return null;
   const now = Date.now();
-  if (cache && now - cache.ts < CACHE_TTL_MS) {
+  if (now - lastKeyReload < KEY_RELOAD_MIN_MS) return null;
+  lastKeyReload = now;
+  try {
+    const raw = await kv.get(KV_ADMIN_KEY);
+    if (!raw) return null;
+    const seq = (JSON.parse(raw) as Partial<AdminConfig>)._seq ?? 0;
+    const current = cache?.data._seq ?? 0;
+    if (seq <= current) return null;
+    // Adopt the stored copy in place so shared references stay valid.
+    return loadAdminConfig(env, { force: true });
+  } catch {
+    return null;
+  }
+}
+
+/** Minimum gap between the reloads above (one per second per isolate). */
+const KEY_RELOAD_MIN_MS = 1_000;
+
+async function loadAdminConfig(
+  env: EnvBindings,
+  options: { force?: boolean } = {},
+): Promise<AdminConfig> {
+  const now = Date.now();
+  if (!options.force && cache && now - cache.ts < CACHE_TTL_MS) {
     // A write this isolate already saw (via the mutation check) must not be
     // shadowed by an older cached copy.
     const known = env.OMNI_KEYS ? seenSeq.get(env.OMNI_KEYS as unknown as object) : undefined;
@@ -778,6 +827,16 @@ export async function getAdminConfig(env: EnvBindings): Promise<AdminConfig> {
  */
 export async function getAdminConfigShared(env: EnvBindings): Promise<AdminConfig> {
   return loadAdminConfig(env);
+}
+
+/** Per-provider egress setting in the shape the egress layer expects. */
+export function egressSettingFor(
+  cfg: Pick<AdminConfig, "providerSettings"> | undefined,
+  providerId: string,
+): { mode?: "direct" | "do"; region?: string } | undefined {
+  const ps = cfg?.providerSettings?.[providerId];
+  if (!ps || (ps.egressMode === undefined && ps.egressRegion === undefined)) return undefined;
+  return { mode: ps.egressMode, region: ps.egressRegion };
 }
 
 export async function saveAdminConfig(env: EnvBindings, cfg: AdminConfig): Promise<void> {

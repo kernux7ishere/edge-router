@@ -1,5 +1,5 @@
 import type { Context } from "hono";
-import { getAdminConfig } from "./store";
+import { getAdminConfig, reloadAdminConfigKeys } from "./store";
 import { normalizeProviderId } from "@/config/providerAliases";
 import type { EnvBindings } from "@/types/provider";
 
@@ -143,7 +143,7 @@ export async function resolvePrincipal(
   token: string,
   preloadedConfig?: import("./store").AdminConfig
 ): Promise<AuthPrincipal | null> {
-  const cfg = preloadedConfig ?? (await getAdminConfig(c.env));
+  let cfg = preloadedConfig ?? (await getAdminConfig(c.env));
   const master = (cfg.authToken && cfg.authToken.trim()) || c.env.AUTH_TOKEN;
   if (!master) return null;
 
@@ -154,20 +154,34 @@ export async function resolvePrincipal(
   // Virtual (client) API keys are self-issued: `sk-` plus legacy `sk-vr-`/`sk-er-`.
   // Matching is prefix-only; the exact key must still exist in the key store.
   if (token.startsWith("sk-")) {
-    const vk = cfg.virtualKeys?.[token];
-    if (vk && vk.enabled !== false) {
-      return {
-        kind: "virtual",
-        id: vk.id,
-        name: vk.name,
-        restricted: vk.restricted,
-        allowedModels: vk.allowedModels || [],
-        rpmLimit: vk.rpmLimit,
-      };
+    const found = principalForVirtualKey(cfg, token);
+    if (found) return found;
+    // A key created a moment ago can be missing from this isolate's cached
+    // copy (another POP wrote it, or the cache predates the write). Re-read
+    // once before answering 401 — a freshly issued key used immediately must
+    // work, and a bad key still ends as 401.
+    const fresh = await reloadAdminConfigKeys(c.env);
+    if (fresh) {
+      cfg = fresh;
+      const retried = principalForVirtualKey(cfg, token);
+      if (retried) return retried;
     }
   }
 
   return null;
+}
+
+function principalForVirtualKey(cfg: import("./store").AdminConfig, token: string): AuthPrincipal | null {
+  const vk = cfg.virtualKeys?.[token];
+  if (!vk || vk.enabled === false) return null;
+  return {
+    kind: "virtual",
+    id: vk.id,
+    name: vk.name,
+    restricted: vk.restricted,
+    allowedModels: vk.allowedModels || [],
+    rpmLimit: vk.rpmLimit,
+  };
 }
 
 export function unauthorized(): Response {
