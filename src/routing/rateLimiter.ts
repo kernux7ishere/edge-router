@@ -93,21 +93,25 @@ export async function enforceRateLimit(
   const kv = env.OMNI_CACHE;
   if (!kv) return null;
 
+  // Fetched up front: a window the key-enabled check already refused must not
+  // consume the shared/global quota as well.
   const windowSec = DEFAULT_WINDOW_SEC;
+  const quotaSharingEnabled =
+    quotaSharingOverride !== undefined ? quotaSharingOverride : env.ENABLE_QUOTA_SHARING === "true";
 
-  if (principal.kind === "virtual" && principal.rpmLimit && principal.rpmLimit > 0) {
+  const checkKey = async (): Promise<Response | null> => {
+    if (!(principal.kind === "virtual" && principal.rpmLimit && principal.rpmLimit > 0)) return null;
     const window = currentWindow(windowSec);
     const key = kvKey("vk", principal.id, window);
     const result = await checkAndIncrement(kv, key, principal.rpmLimit, windowSec);
     if (!result.allowed) {
       return rateLimitResponse(`Rate limit exceeded (${result.limit} rpm)`, result);
     }
-  }
+    return null;
+  };
 
-  const quotaSharingEnabled =
-    quotaSharingOverride !== undefined ? quotaSharingOverride : env.ENABLE_QUOTA_SHARING === "true";
-
-  if (quotaSharingEnabled) {
+  const checkGlobal = async (): Promise<Response | null> => {
+    if (!quotaSharingEnabled) return null;
     const maxReq = parseInt(env.QUOTA_MAX_REQUESTS || "", 10) || DEFAULT_MAX_RPM;
     const winSec = parseInt(env.QUOTA_WINDOW_SECONDS || "", 10) || DEFAULT_WINDOW_SEC;
     const scope = principal.kind === "virtual" ? principal.id : "global";
@@ -117,7 +121,72 @@ export async function enforceRateLimit(
     if (!result.allowed) {
       return rateLimitResponse("Global quota exceeded for this window", result);
     }
-  }
+    return null;
+  };
 
-  return null;
+  return checkKey() ?? checkGlobal();
+}
+
+/**
+ * Rate-limit one request **after** its budget was accepted and gives the
+ * counter back when the request is refused for a non-admission reason.
+ *
+ * A request that passes the limiter but then fails pre-flight for anything
+ * other than "too many requests" itself (model not resolvable, no provider
+ * key, gateway-only fields on a large body) would otherwise burn an RPM
+ * without reaching a provider. `checkBudget` already runs first, so a
+ * budget-refused request never reaches the limiter.
+ */
+export async function withRateLimit<R>(
+  env: EnvBindings,
+  principal: AuthPrincipal,
+  quotaSharingOverride: boolean | undefined,
+  run: () => Promise<R | Response>,
+): Promise<R | Response> {
+  const limited = await enforceRateLimit(env, principal, undefined, quotaSharingOverride);
+  if (limited) return limited;
+  const result = await run();
+  if (result instanceof Response && isPreflightRefusal(result.status)) {
+    await refundRateLimit(env, principal, quotaSharingOverride).catch(() => {});
+  }
+  return result;
+}
+
+/** Statuses that mean "this request never reached a provider". */
+function isPreflightRefusal(status: number): boolean {
+  return status >= 400 && status < 500 && status !== 408 && status !== 429;
+}
+
+/**
+ * Returns one slot to the windows `enforceRateLimit` charged for this request.
+ * KV is not atomic, so the counter is decremented read-modify-write; the
+ * operation is best effort and never raises.
+ */
+export async function refundRateLimit(
+  env: EnvBindings,
+  principal: AuthPrincipal,
+  quotaSharingOverride?: boolean,
+): Promise<void> {
+  const kv = env.OMNI_CACHE;
+  if (!kv) return;
+
+  const give = async (key: string) => {
+    const raw = await kv.get(key);
+    const count = raw ? parseInt(raw, 10) : 0;
+    if (!Number.isFinite(count) || count <= 0) return;
+    // Keep the counter alive for twice its window (the same TTL the limiter
+    // uses when it writes the counter).
+    await kv.put(key, String(count - 1), { expirationTtl: DEFAULT_WINDOW_SEC * 2 });
+  };
+
+  if (principal.kind === "virtual" && principal.rpmLimit && principal.rpmLimit > 0) {
+    await give(kvKey("vk", principal.id, currentWindow(DEFAULT_WINDOW_SEC)));
+  }
+  const quotaSharingEnabled =
+    quotaSharingOverride !== undefined ? quotaSharingOverride : env.ENABLE_QUOTA_SHARING === "true";
+  if (quotaSharingEnabled) {
+    const winSec = parseInt(env.QUOTA_WINDOW_SECONDS || "", 10) || DEFAULT_WINDOW_SEC;
+    const scope = principal.kind === "virtual" ? principal.id : "global";
+    await give(kvKey("gq", scope, currentWindow(winSec)));
+  }
 }

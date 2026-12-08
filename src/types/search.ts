@@ -54,6 +54,8 @@ export interface SearchResponse {
   all_failed?: boolean;
   /** Human-readable summary when `all_failed` (otherwise absent). */
   error?: string;
+  /** The requested `provider` does not exist (HTTP 400 when dispatched). */
+  invalid_provider?: boolean;
 }
 
 export interface WebFetchResponse {
@@ -61,4 +63,6 @@ export interface WebFetchResponse {
   title: string;
   content: string;
   status: number;
+  /** The page exceeded the reader's byte cap and `content` is a prefix. */
+  truncated?: boolean;
 }

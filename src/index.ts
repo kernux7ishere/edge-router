@@ -20,8 +20,13 @@ import { envHasUsableCredential, KEYLESS_PROVIDERS as KEYLESS_PROVIDER_IDS } fro
 
 import { registerCustomProvider } from "./config/providers";
 import { ownEntries } from "./adapters/openai-compatible";
-import { augmentRequestWithWebSearch, dispatchSearch, searchResponseStatus } from "./search/dispatcher";
-import { dispatchFetchCascade, resolveFetchProviders } from "./search/fetchCascade";
+import {
+  augmentRequestWithWebSearch,
+  dispatchSearch,
+  invalidSearchProvider,
+  searchResponseStatus,
+} from "./search/dispatcher";
+import { dispatchFetchCascade, FETCH_CASCADE_ORDER, resolveFetchProviders } from "./search/fetchCascade";
 import { handleGenerateImages, handleEditImages } from "./adapters/images";
 import { handleAudioSpeech, handleAudioTranscriptions, handleAudioTranslations } from "./adapters/audio";
 import {
@@ -35,6 +40,7 @@ import {
 import { resolveAntigravityEgress } from "./config/antigravityEgress";
 import { executeMcpTool, handleMcpSse, MCP_TOOLS_LIST } from "./mcp/server";
 import { adminRouter } from "./admin/routes";
+import { getSearchProviderDefinition } from "./config/searchProviders";
 import { guardApiRequest, handleRoutedRequest } from "./models/readPath";
 import {
   buildModelsBody,
@@ -204,16 +210,18 @@ app.use("/api/admin/*", async (c, next) => {
   }
 });
 
-// CORS — required for browser clients and IDEs
-app.use(
-  "*",
-  cors({
-    origin: "*",
-    allowMethods: ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
-    allowHeaders: ["*"],
-    exposeHeaders: ["*"],
-  })
-);
+// CORS — required for browser clients and IDEs. `/api/admin/*` keeps its own
+// host-limited policy (src/admin/cors.ts): a blanket `*` here would overwrite it.
+const clientCors = cors({
+  origin: "*",
+  allowMethods: ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
+  allowHeaders: ["*"],
+  exposeHeaders: ["*"],
+});
+app.use("*", async (c, next) => {
+  if (c.req.path.startsWith("/api/admin/")) return next();
+  return clientCors(c, next);
+});
 
 // AUTH MIDDLEWARE — /v1/* routes (fail-closed)
 app.use("/v1/*", async (c, next) => {
@@ -311,6 +319,9 @@ app.get("/v1/models", async (c) => {
       const viewer = c.get("principal") as import("./admin/auth").AuthPrincipal | null | undefined;
       // Only a restricted virtual key sees a filtered list: the master token is
       // unrestricted (the legacy branch below lists every configured model).
+      // CORS on the JSON list response (the compiled branch was missing it while
+      // legacy `c.json` got it from the global middleware; the global one will
+      // skip `/v1/models` too, so both branches set it here).
       if (viewer && isPrincipalRestricted(viewer)) {
         // P1-R1: the compiled lists are key-independent. A restricted key must
         // not see models/providers outside its allowlist, and combos it may use
@@ -331,14 +342,15 @@ app.get("/v1/models", async (c) => {
         });
       }
       return new Response(body, {
-        headers: { "Content-Type": "application/json", "X-EdgeRouter-Models": "routes" },
+        headers: {
+          "Content-Type": "application/json",
+          "X-EdgeRouter-Models": "routes",
+          "Access-Control-Allow-Origin": "*",
+        },
       });
     }
-    // Not synced yet: `?kind=` (except `all`) compares against compiled lists,
-    // so an empty answer must not hide legacy models. Fall through instead.
-    if (kinds[0] !== "all" && synced) {
-      return c.json({ object: "list", data: [] });
-    }
+    // A missing compiled list (even when `synced`) must not hide legacy models:
+    // fall through to the catalog below, which filters by kind and principal.
   }
 
   const adminCfg = c.get("adminConfig") ?? (await getAdminConfigShared(c.env));
@@ -404,7 +416,9 @@ app.get("/v1/models", async (c) => {
     };
   });
 
-  return c.json({ object: "list", data: [...comboModels, ...modelData] });
+  return c.json({ object: "list", data: [...comboModels, ...modelData] }, 200, {
+    "Access-Control-Allow-Origin": "*",
+  });
 });
 
 // POST /v1/chat/completions
@@ -588,6 +602,9 @@ app.post("/v1/search", async (c) => {
   try {
     const body = (await c.req.json()) as SearchRequest;
     if (!body.query) return c.json({ error: { message: "Parameter 'query' is required" } }, 400);
+    // Unknown explicit provider → 400, not a silent auto-cascade answer.
+    const badProvider = invalidSearchProvider(body.provider);
+    if (badProvider) return badProvider;
     // Every provider down is a 502, not an empty 200 (P1-S15).
     return searchResponseStatus(await dispatchSearch(body, c.env));
   } catch (err: unknown) {
@@ -605,6 +622,26 @@ app.post("/v1/web/fetch", async (c) => {
     // explicit `provider` in the request (or the active search engine when it
     // can fetch) moves that engine to the front. Each step honours its provider
     // switch and usability; see search/fetchCascade.
+    if (body.provider !== undefined && body.provider !== null) {
+      const wanted = String(body.provider).trim().toLowerCase();
+      // A *search* provider name may be named here too (it runs first when it
+      // can fetch, then the cascade); only an unknown id is rejected.
+      const knownSearchProvider = getSearchProviderDefinition(wanted)?.category === "search";
+      if (wanted && wanted !== "auto" && !FETCH_CASCADE_ORDER.includes(wanted as any) && !knownSearchProvider) {
+        // An explicit fetch provider that is neither Jina nor Firecrawl used
+        // to be ignored and the default cascade answered instead.
+        return c.json(
+          {
+            error: {
+              message: `Unknown web-fetch provider "${body.provider}". Use one of: ${FETCH_CASCADE_ORDER.join(", ")}.`,
+              type: "invalid_request_error",
+              code: "unknown_fetch_provider",
+            },
+          },
+          400,
+        );
+      }
+    }
     const { enabled, unusable } = await resolveFetchProviders(c.env, cfg);
     if (enabled.length === 0) {
       const notes = unusable.map((entry) => `${entry.id} (${entry.reason})`).join(", ");
@@ -971,6 +1008,10 @@ app.post("/api/oauth/:provider/poll", async (c) => {
 app.get("/api/mcp/sse", (c) => handleMcpSse(c.env));
 
 app.post("/api/mcp/messages", async (c) => {
+  // The caller's principal filters `list_providers` (like /v1/models).
+  const principal = await resolvePrincipal(c, extractBearer(c));
+  // Per-client SSE sessions (set by the `endpoint` event as `?sessionId=`).
+  const sessionId = c.req.query("sessionId") || "";
   const body = (await c.req.json()) as {
     method: string;
     id: unknown;
@@ -981,13 +1022,13 @@ app.post("/api/mcp/messages", async (c) => {
   }
   if (body.method === "tools/call") {
     try {
-      const res = await executeMcpTool(body.params!.name, body.params!.arguments, c.env);
+      const res = await executeMcpTool(body.params!.name, body.params!.arguments, c.env, { principal });
       return c.json({ jsonrpc: "2.0", id: body.id, result: res });
     } catch (e: unknown) {
       return c.json({ jsonrpc: "2.0", id: body.id, error: { message: e instanceof Error ? e.message : String(e) } }, 500);
     }
   }
-  return c.json({ jsonrpc: "2.0", id: body.id, result: {} });
+  return c.json({ jsonrpc: "2.0", id: body.id, result: {} }, 200, sessionId ? { "X-MCP-Session-Id": sessionId } : {});
 });
 
 // Provider icons (public: rendered by <img>, never contains secrets).

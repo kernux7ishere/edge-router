@@ -33,8 +33,8 @@ import { isRequestModelAllowed, resolveCandidates } from "@/routing/cascade";
 import { selectCredentialForAttempt } from "@/routing/keyPool";
 import { resolveRequestProxy } from "@/routing/proxyResolver";
 import { boundedInt, withDeadline } from "@/routing/resilience";
-import { checkBudget } from "@/routing/costTracker";
-import { enforceRateLimit } from "@/routing/rateLimiter";
+import { enforceBudgetAndRateLimit, estimateMaxRequestCost, virtualKeyBudget } from "@/routing/costTracker";
+import { withRateLimit } from "@/routing/rateLimiter";
 import type { ChatCompletionRequest } from "@/types/openai";
 import type { EnvBindings } from "@/types/provider";
 import type { LargeBody } from "./largeBody";
@@ -179,23 +179,41 @@ export async function tryLargeBodyFastPath(
   if (principal) {
     if (!isRequestModelAllowed(body.model, adminCfg, principal)) return forbidden(body.model);
 
-    const rateLimited = await enforceRateLimit(
-      env,
+    // Budget before rate limit (a 402 must not also burn an RPM). The body
+    // size is a token upper bound and the first target's price bounds the
+    // cost, so the budget counts this request before it dispatches (P1-C4).
+    // A refusal after the limiter (no candidate, gateway fields, no key)
+    // hands its RPM back (`withRateLimit`).
+    const virtual = principal.kind === "virtual" ? adminCfg.virtualKeys?.[principal.id] : undefined;
+    const candidates = resolveCandidates(
+      { model: body.model, messages: [] } as ChatCompletionRequest,
+      adminCfg,
       principal,
-      opts.ctx,
-      adminCfg.gatewaySettings?.enableQuotaSharing,
-    );
-    if (rateLimited) return rateLimited;
-
-    if (principal.kind === "virtual") {
-      const virtual = adminCfg.virtualKeys?.[principal.id];
-      const budgetBlocked = await checkBudget(env, principal, {
-        dailyLimitUsd: virtual?.dailyBudgetUsd,
-        monthlyLimitUsd: virtual?.monthlyBudgetUsd,
-      });
-      if (budgetBlocked) return budgetBlocked;
-    }
+    ).candidates;
+    const estimateTokens = Math.ceil((body.knownLength || body.totalBytes) / 4);
+    const reserveUsd = candidates[0]
+      ? estimateMaxRequestCost(candidates[0].provider, estimateTokens, 0)
+      : 0;
+    const guarded = await enforceBudgetAndRateLimit(env, principal, virtualKeyBudget(virtual), {
+      quotaSharingOverride: adminCfg.gatewaySettings?.enableQuotaSharing,
+      reserveUsd,
+      dispatch: () =>
+        withRateLimit(env, principal, adminCfg.gatewaySettings?.enableQuotaSharing, () =>
+          dispatchFastPath(opts),
+        ),
+    });
+    return guarded;
   }
+
+  return dispatchFastPath(opts);
+}
+
+/**
+ * The fast-path body after admission (budget/rate limit for a principal):
+ * gateway fields, provider surface, credential and the verbatim forward.
+ */
+async function dispatchFastPath(opts: LargeFastPathOptions): Promise<Response | null> {
+  const { env, adminCfg, principal, body } = opts;
 
   if (body.hasGatewayFields) {
     return rejectLargeBody(

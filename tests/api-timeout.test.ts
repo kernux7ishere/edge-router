@@ -138,7 +138,8 @@ describe("dashboard boot never gets stuck on the spinner", () => {
     });
     await vi.waitFor(
       () => {
-        expect(host.textContent).toContain("Could not reach the dashboard");
+        // P2-22: an 8s abort must be labelled as a timeout, not a generic error.
+        expect(host.textContent).toContain("The server took too long to answer");
       },
       { timeout: 15_000, interval: 50 },
     );
@@ -170,6 +171,7 @@ describe("dashboard boot never gets stuck on the spinner", () => {
     });
     await vi.waitFor(
       () => {
+        expect(host.textContent).not.toContain("The server took too long to answer");
         expect(host.textContent).not.toContain("Could not reach the dashboard");
         expect(host.innerHTML.length).toBeGreaterThan(200);
       },

@@ -2,6 +2,7 @@ import type { EnvBindings } from "@/types/provider";
 import type { AuthPrincipal } from "@/admin/auth";
 import { getProviderConfig } from "@/config/providers";
 import { meterSseUsage, type StreamUsageSummary } from "@/routing/streamUsage";
+import { withRateLimit } from "@/routing/rateLimiter";
 
 /**
  * Cost tracking and budget enforcement using Cloudflare KV.
@@ -44,6 +45,20 @@ export function estimateCost(
   const inputCost = (promptTokens / 1_000_000) * cfg.costPerMillionInput;
   const outputCost = (completionTokens / 1_000_000) * cfg.costPerMillionOutput;
   return inputCost + outputCost;
+}
+
+/**
+ * Upper bound of one request's cost on a provider, used to *reserve* budget
+ * before dispatch (P1-C4). Unknown providers / prices reserve nothing.
+ */
+export function estimateMaxRequestCost(
+  providerId: string,
+  promptTokens: number,
+  outputTokens: number,
+): number {
+  const cfg = getProviderConfig(providerId);
+  if (!cfg) return 0;
+  return estimateCost(providerId, promptTokens, outputTokens);
 }
 
 /**
@@ -177,6 +192,9 @@ function addUsage(env: EnvBindings, principal: AuthPrincipal, delta: PendingUsag
   const kv = env.OMNI_CACHE;
   if (!kv) return;
   const scope = principal.kind === "virtual" ? principal.id : "master";
+  // Per-key counters shown by `GET /api/admin/virtual-keys`: batched into one
+  // KV write per window (see `flushVirtualKeyCounters`).
+  if (principal.kind === "virtual") addVirtualKeyUse(principal.id);
   const now = Date.now();
   const periods = getCurrentPeriods();
 
@@ -207,6 +225,105 @@ function addUsage(env: EnvBindings, principal: AuthPrincipal, delta: PendingUsag
     // inside `writePending` (the delta is queued for the next flush).
     void Promise.all(writes).catch(() => {});
   }
+}
+
+const virtualKeyCounterPending = new Map<string, { count: number; lastUsedAt: number }>();
+/** Last time persisted per key inside this isolate (spreads the writes). */
+const virtualKeyCounterWritten = new Map<string, number>();
+/** Stored blob of per-key counters (`vkcounters:v1`), merged by every flush. */
+interface VirtualKeyCounterBlob {
+  keys: Record<string, { total: number; lastUsedAt: number }>;
+}
+/** Per key id: counter values this isolate has already added to the stored blob. */
+const virtualKeyCounterApplied = new Map<string, { total: number; lastUsedAt: number }>();
+
+function virtualKeyCounterKvKey(): string {
+  return "vkcounters:v1";
+}
+
+function addVirtualKeyUse(keyId: string): void {
+  const now = Date.now();
+  const entry = virtualKeyCounterPending.get(keyId) || { count: 0, lastUsedAt: 0 };
+  entry.count += 1;
+  entry.lastUsedAt = now;
+  virtualKeyCounterPending.set(keyId, entry);
+}
+
+/**
+ * Flushes the dirty per-key request counters to KV (one write for all keys),
+ * at most once per `USAGE_WRITE_WINDOW_MS` per isolate. Merges with the stored
+ * blob as `stored + pending - alreadyApplied`, so two isolates flushing the
+ * same key never overwrite each other's counts.
+ */
+export async function flushVirtualKeyCounters(env: EnvBindings, force = false): Promise<void> {
+  const kv = env.OMNI_CACHE;
+  if (!kv || virtualKeyCounterPending.size === 0) return;
+  const now = Date.now();
+  const dirty = Array.from(virtualKeyCounterPending.entries()).filter(
+    ([keyId]) => force || now - (virtualKeyCounterWritten.get(keyId) ?? 0) >= USAGE_WRITE_WINDOW_MS,
+  );
+  if (dirty.length === 0) return;
+  const blob = await readVirtualKeyCounterBlob(kv);
+  for (const [keyId, pending] of dirty) {
+    const stored = blob.keys[keyId] || { total: 0, lastUsedAt: 0 };
+    const applied = virtualKeyCounterApplied.get(keyId) || { total: 0, lastUsedAt: 0 };
+    const total = Math.max(0, stored.total + pending.count - applied.total);
+    const lastUsedAt = Math.max(stored.lastUsedAt, pending.lastUsedAt, applied.lastUsedAt);
+    blob.keys[keyId] = { total, lastUsedAt };
+    virtualKeyCounterApplied.set(keyId, { total, lastUsedAt });
+    virtualKeyCounterPending.set(keyId, { count: 0, lastUsedAt });
+    virtualKeyCounterWritten.set(keyId, now);
+  }
+  await kv.put(virtualKeyCounterKvKey(), JSON.stringify(blob));
+}
+
+async function readVirtualKeyCounterBlob(kv: KVNamespace): Promise<VirtualKeyCounterBlob> {
+  const raw = await kv.get(virtualKeyCounterKvKey());
+  if (!raw) return { keys: {} };
+  try {
+    const parsed = JSON.parse(raw) as Partial<VirtualKeyCounterBlob>;
+    return { keys: parsed?.keys && typeof parsed.keys === "object" ? parsed.keys : {} };
+  } catch {
+    return { keys: {} };
+  }
+}
+
+/**
+ * Per-key `totalRequests` / `lastUsedAt` for the admin API: the stored blob
+ * plus this isolate's not-yet-written delta. One KV read for all keys.
+ * `reset` (manual UI reset) is subtracted from the request count.
+ */
+export async function loadVirtualKeyCounters(
+  env: EnvBindings,
+  resets: Record<string, { requestsCount?: number }> = {},
+): Promise<Record<string, { requestsCount: number; lastUsedAt?: string }>> {
+  const out: Record<string, { requestsCount: number; lastUsedAt?: string }> = {};
+  const kv = env.OMNI_CACHE;
+  const emptyBlob: VirtualKeyCounterBlob = { keys: {} };
+  const blob = kv ? await readVirtualKeyCounterBlob(kv).catch(() => emptyBlob) : emptyBlob;
+  // Pending writes for unscoped usage (`recordUsage(null)`, no KV) still show
+  // up on the usage page of that id.
+  const ids = new Set([...Object.keys(blob.keys), ...virtualKeyCounterPending.keys()]);
+  for (const keyId of ids) {
+    const storedValue = blob.keys[keyId];
+    const pending = virtualKeyCounterPending.get(keyId);
+    // Stored blob + this isolate's delta not yet written.
+    const base = (storedValue?.total ?? 0) + (pending?.count ?? 0);
+    const count = Math.max(0, base - (resets[keyId]?.requestsCount ?? 0));
+    const lastUsedMs = Math.max(storedValue?.lastUsedAt ?? 0, pending?.lastUsedAt ?? 0);
+    out[keyId] = {
+      requestsCount: count,
+      lastUsedAt: lastUsedMs > 0 ? new Date(lastUsedMs).toISOString() : undefined,
+    };
+  }
+  return out;
+}
+
+/** Test helper: forget pending/known per-key counters. */
+export function resetVirtualKeyCounters(): void {
+  virtualKeyCounterPending.clear();
+  virtualKeyCounterWritten.clear();
+  virtualKeyCounterApplied.clear();
 }
 
 export async function recordUsage(
@@ -275,10 +392,21 @@ function isPositiveLimit(value: unknown): value is number {
   return typeof value === "number" && Number.isFinite(value) && value > 0;
 }
 
+async function readStoredCost(kv: KVNamespace, key: string): Promise<number> {
+  const raw = await kv.get(key);
+  if (!raw) return 0;
+  try {
+    const cost = Number((JSON.parse(raw) as UsageRecord).estimatedCostUsd);
+    return Number.isFinite(cost) && cost > 0 ? cost : 0;
+  } catch {
+    return 0;
+  }
+}
+
 /**
  * P1-C2: writes every pending bucket of this isolate right away. Safe to call
  * from any storage/lifecycle path; a failed write leaves the delta queued for
- * the next flush (nothing is dropped).
+ * the next flush (nothing is dropped). Also flushes the per-key counters.
  */
 export async function flushPendingUsage(env: EnvBindings): Promise<void> {
   const kv = env.OMNI_CACHE;
@@ -292,57 +420,171 @@ export async function flushPendingUsage(env: EnvBindings): Promise<void> {
     jobs.push(writePending(kv, scope, periodType, state));
   }
   await Promise.allSettled(jobs);
+  await flushVirtualKeyCounters(env, true).catch(() => {});
 }
 
-async function readStoredCost(kv: KVNamespace, key: string): Promise<number> {
-  const raw = await kv.get(key);
-  if (!raw) return 0;
-  try {
-    const cost = Number((JSON.parse(raw) as UsageRecord).estimatedCostUsd);
-    return Number.isFinite(cost) && cost > 0 ? cost : 0;
-  } catch {
-    return 0;
-  }
+/** The configured budget limits posted on a virtual key (undefined = unset). */
+export function virtualKeyBudget(virtual: {
+  dailyBudgetUsd?: number;
+  monthlyBudgetUsd?: number;
+} | null | undefined): BudgetConfig {
+  return {
+    dailyLimitUsd: virtual?.dailyBudgetUsd,
+    monthlyLimitUsd: virtual?.monthlyBudgetUsd,
+  };
 }
 
+export interface BudgetResult {
+  response: Response | null;
+  /** True when `cleanup` releases reservations the request will not use. */
+  hasReservation: boolean;
+  cleanup: () => void;
+}
+
+/**
+ * Caller-side documentation hook for the limit rules:
+ * `null`/`undefined` mean "unset" (no limit); `0` is rejected by the admin API
+ * (POST/PATCH `/virtual-keys`) and, when seen anyway, blocks (it is not
+ * "unlimited"); negative / non-finite stored values are ignored so an old
+ * record cannot brick a key.
+ *//**
+ * Checks the daily/monthly budgets, counting the in-memory pending delta so a
+ * burst inside the usage write window is still stopped.
+ *
+ * `reserve` (optional, USD estimate) is charged against this isolate's pending
+ * delta *before* the request dispatches: a concurrent burst that would exceed
+ * the limit fails fast (P1-C4). The caller releases it when the request ends
+ * without being billed (see `withBudgetReservation`).
+ */
 export async function checkBudget(
   env: EnvBindings,
   principal: AuthPrincipal,
   budget?: BudgetConfig
 ): Promise<Response | null> {
-  if (!budget) return null;
+  if (typeof budget?.dailyLimitUsd === "number" && budget.dailyLimitUsd === 0) {
+    return zeroBudgetResponse("Daily");
+  }
+  if (typeof budget?.monthlyLimitUsd === "number" && budget.monthlyLimitUsd === 0) {
+    return zeroBudgetResponse("Monthly");
+  }
+  const result = await reserveBudget(env, principal, budget);
+  result.cleanup();
+  return result.response;
+}
+
+/** A limit explicitly set to `0` blocks every request (it is not "unset"). */
+function zeroBudgetResponse(period: "Daily" | "Monthly"): Response {
+  return Response.json(
+    { error: { message: `${period} budget exceeded ($0.00)`, type: "budget_exceeded" } },
+    { status: 402 },
+  );
+}
+
+export async function reserveBudget(
+  env: EnvBindings,
+  principal: AuthPrincipal,
+  budget?: BudgetConfig,
+  reserveUsd = 0
+): Promise<BudgetResult> {
+  const noop = (): BudgetResult => ({ response: null, hasReservation: false, cleanup: () => {} });
+  if (!budget) return noop();
   const daily = isPositiveLimit(budget.dailyLimitUsd) ? budget.dailyLimitUsd : undefined;
   const monthly = isPositiveLimit(budget.monthlyLimitUsd) ? budget.monthlyLimitUsd : undefined;
-  if (!daily && !monthly) return null;
+  if (!daily && !monthly) return noop();
   const kv = env.OMNI_CACHE;
-  if (!kv) return null;
+  if (!kv) return noop();
 
   const periods = getCurrentPeriods();
   const scope = principal.kind === "virtual" ? principal.id : "master";
+  const reservation = Number.isFinite(reserveUsd) && reserveUsd > 0 ? reserveUsd : 0;
 
   const exceeds = async (periodType: "day" | "month", limit: number): Promise<boolean> => {
     const stored = await readStoredCost(kv, usageKey(scope, periodType, periods[periodType]));
     const pending = pendingFor(scope, periodType, periods[periodType]);
-    // KV lags the in-memory delta by up to the throttle window: count both.
-    return stored + pending.estimatedCostUsd >= limit;
+    // KV lags the in-memory delta by up to the throttle window: count both,
+    // plus the estimate of the request being admitted right now.
+    return stored + pending.estimatedCostUsd + reservation >= limit;
   };
+
+  const overflow = (message: string): Response =>
+    Response.json({ error: { message, type: "budget_exceeded" } }, { status: 402 });
 
   try {
     if (daily && (await exceeds("day", daily))) {
-      return Response.json(
-        { error: { message: `Daily budget exceeded ($${daily.toFixed(2)})`, type: "budget_exceeded" } },
-        { status: 402 }
-      );
+      return { ...noop(), response: overflow(`Daily budget exceeded ($${daily.toFixed(2)})`) };
     }
     if (monthly && (await exceeds("month", monthly))) {
-      return Response.json(
-        { error: { message: `Monthly budget exceeded ($${monthly.toFixed(2)})`, type: "budget_exceeded" } },
-        { status: 402 }
-      );
+      return { ...noop(), response: overflow(`Monthly budget exceeded ($${monthly.toFixed(2)})`) };
     }
-  } catch {}
+  } catch {
+    // A KV error must not turn into a 500 on the hot path.
+    return noop();
+  }
 
-  return null;
+  if (reservation === 0) return noop();
+
+  // Reserve in both buckets; the reservation is dropped when the caller cleans
+  // up without recording usage (`recordUsage` writes the real cost instead).
+  const reserveFor = (periodType: "day" | "month", period: string): ThrottleState => {
+    const throttleKey = `${scope}:${periodType}`;
+    let state = usageThrottle.get(throttleKey);
+    if (!state || state.bucket !== period) {
+      state = { bucket: period, lastWrite: state?.lastWrite ?? 0, pending: emptyPending() };
+      usageThrottle.set(throttleKey, state);
+    }
+    state.pending.estimatedCostUsd += reservation;
+    return state;
+  };
+  const reservedDay = reserveFor("day", periods.day);
+  const reservedMonth = reserveFor("month", periods.month);
+  let released = false;
+  const cleanup = () => {
+    if (released) return;
+    released = true;
+    for (const state of [reservedDay, reservedMonth]) {
+      state.pending.estimatedCostUsd = Math.max(0, state.pending.estimatedCostUsd - reservation);
+      // A reservation left alone produces an empty write: never flush it.
+      if (!hasPending(state.pending)) state.pending = emptyPending();
+    }
+  };
+  return { response: null, hasReservation: true, cleanup };
+}
+
+/**
+ * Runs `dispatch` guarded by budget + a cost reservation + rate limit.
+ *
+ * Order is deliberate: the budget is checked first, so a request that is
+ * refused with 402 does not also burn an RPM from the rate limiter. A request
+ * that passes the limiter but is then refused pre-flight (model not routable,
+ * no key, ...) hands its RPM back.
+ */
+export async function enforceBudgetAndRateLimit<R>(
+  env: EnvBindings,
+  principal: AuthPrincipal,
+  budget: BudgetConfig | undefined,
+  options: {
+    ctx?: ExecutionContext;
+    quotaSharingOverride?: boolean;
+    /** Pre-flight cost estimate in USD (0 = none). */
+    reserveUsd?: number;
+    dispatch: () => Promise<R>;
+  },
+): Promise<R | Response> {
+  if (typeof budget?.dailyLimitUsd === "number" && budget.dailyLimitUsd === 0) {
+    return zeroBudgetResponse("Daily");
+  }
+  if (typeof budget?.monthlyLimitUsd === "number" && budget.monthlyLimitUsd === 0) {
+    return zeroBudgetResponse("Monthly");
+  }
+  const reserved = await reserveBudget(env, principal, budget, options.reserveUsd ?? 0);
+  if (reserved.response) return reserved.response;
+  try {
+    return await withRateLimit(env, principal, options.quotaSharingOverride, options.dispatch);
+  } finally {
+    // The cascade records the real cost itself; the hold only had to exist
+    // while the request was in flight.
+    reserved.cleanup();
+  }
 }
 
 export async function getUsageSummary(

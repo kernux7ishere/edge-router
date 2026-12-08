@@ -32,7 +32,9 @@ export const FETCH_CASCADE_ORDER: FetchProviderId[] = FETCH_PROVIDER_ORDER;
  */
 export function orderFetchProviders(preferred?: string): FetchProviderId[] {
   const wanted = (preferred || "").trim().toLowerCase();
-  if (!wanted || !FETCH_CASCADE_ORDER.includes(wanted as FetchProviderId)) {
+  // "auto" / absent: the default order. A named-but-unknown provider used to
+  // silently run the default cascade; the HTTP handler now answers 400.
+  if (!wanted || wanted === "auto" || !FETCH_CASCADE_ORDER.includes(wanted as FetchProviderId)) {
     return [...FETCH_CASCADE_ORDER];
   }
   return [
@@ -108,6 +110,8 @@ export async function dispatchFetchCascade(
 ): Promise<FetchCascadeResult> {
   const attempts: FetchCascadeResult["attempts"] = [];
   const prepared: PreparedProvider[] = [];
+  // A search provider named as the preference cannot scrape pages: the
+  // cascade falls through to the fetch providers in that case.
   for (const id of orderFetchProviders(preferred)) {
     if (!enabled.includes(id)) continue;
     prepared.push({

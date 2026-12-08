@@ -95,9 +95,16 @@ describe("recordUsage write throttle", () => {
     await recordUsage(env, master, "deepseek", 1, 1);
     await recordUsage(env, { kind: "virtual", id: "vk_1" } as AuthPrincipal, "deepseek", 1, 1);
     await flushPendingUsage(env);
-    expect(puts).toHaveLength(4);
+    // 2 usage rows per scope (4) + ONE shared per-key counter write for the
+    // virtual key (`vkcounters:v1`, P2 requestsCount/lastUsedAt).
+    const usagePuts = puts.filter((entry) => !entry.key.startsWith("vkcounters:"));
+    const counterPuts = puts.filter((entry) => entry.key === "vkcounters:v1");
+    expect(usagePuts).toHaveLength(4);
+    expect(counterPuts).toHaveLength(1);
+    expect(JSON.parse(counterPuts[0].value).keys.vk_1.total).toBe(1);
+    const total = puts.length;
     await recordUsage(env, master, "deepseek", 1, 1); // within window: pending
-    expect(puts).toHaveLength(4);
+    expect(puts).toHaveLength(total);
   });
 
   it("starts a fresh bucket when the day rolls over", async () => {

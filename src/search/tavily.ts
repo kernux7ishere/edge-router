@@ -1,4 +1,5 @@
 import type { SearchRequest, SearchResultItem } from "@/types/search";
+import { clampSearchLimit } from "./providers";
 
 /**
  * Tavily Search API driver.
@@ -14,7 +15,9 @@ export async function searchWithTavily(
     query: req.query,
     search_depth: "basic",
     include_answer: true,
-    max_results: req.limit || 5,
+    // Clamped like Serper: upstream prices/caps search results and a raw
+    // `limit` let a caller request hundreds.
+    max_results: clampSearchLimit(req.limit),
     include_domains: req.filters?.include_domains,
     exclude_domains: req.filters?.exclude_domains,
   };

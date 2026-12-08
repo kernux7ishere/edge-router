@@ -1,4 +1,5 @@
 import type { SearchRequest, SearchResultItem } from "@/types/search";
+import { clampSearchLimit } from "./providers";
 
 /**
  * Google Serper Search API driver (https://serper.dev).
@@ -8,7 +9,7 @@ export async function searchWithSerper(
   apiKey: string
 ): Promise<SearchResultItem[]> {
   const endpoint = "https://google.serper.dev/search";
-  const num = Math.min(req.limit || 5, 10);
+  const num = clampSearchLimit(req.limit);
 
   const res = await fetch(endpoint, {
     method: "POST",

@@ -1,6 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import app from "@/index";
 import {
+  __cooldownKeysForTests,
   __resetKeyPoolStateForTests,
   invalidateCredentialCache,
   markKeyModelUnavailable,
@@ -84,13 +85,16 @@ describe("key cooldowns are cleared when credentials change", () => {
     const { env, cache } = createMockEnv();
     await setStoredProviderCredentials(env, "groq", [{ apiKey: "k_fixed" }]);
     await markKeyRateLimited(env, "k_fixed", 3600);
-    expect(cache.has("cooldown:k_fixed")).toBe(true);
+    const fixedKeys = await __cooldownKeysForTests("k_fixed");
+    // P2: the KV key carries a SHA-256 digest, never the raw API key.
+    expect(cache.has(fixedKeys.cooldownKey)).toBe(true);
+    expect(Array.from(cache.keys()).some((key) => key.includes("k_fixed"))).toBe(false);
     expect(await selectCredentialForAttempt(env, "groq", "m", new Set())).toBeNull();
 
     const updated = await updateProviderCredential(env, "groq", { index: 0 }, { enabled: true });
     expect(updated).not.toBeNull();
     // The KV deletions run asynchronously from the change hook.
-    await vi.waitFor(() => expect(cache.has("cooldown:k_fixed")).toBe(false));
+    await vi.waitFor(() => expect(cache.has(fixedKeys.cooldownKey)).toBe(false));
     const picked = await selectCredentialForAttempt(env, "groq", "m", new Set());
     expect(picked?.apiKey).toBe("k_fixed");
   });
@@ -100,12 +104,15 @@ describe("key cooldowns are cleared when credentials change", () => {
     await setStoredProviderCredentials(env, "groq", [{ apiKey: "k_model" }]);
     await markKeyModelUnavailable(env, "k_model", "llama", 600);
     await markKeyRateLimited(env, "k_model", 600);
-    expect(cache.has("cooldown:k_model")).toBe(true);
+    const modelKeysFor = await __cooldownKeysForTests("k_model", "llama");
+    expect(cache.has(modelKeysFor.cooldownKey)).toBe(true);
+    expect(cache.has(modelKeysFor.modelKey!)).toBe(true);
     const modelKeys = Array.from(cache.keys()).filter((k) => k.startsWith("cooldown_model:"));
     expect(modelKeys).toHaveLength(1);
 
     await updateProviderCredential(env, "groq", { index: 0 }, { enabled: true });
-    await vi.waitFor(() => expect(cache.has("cooldown:k_model")).toBe(false));
+    await vi.waitFor(() => expect(cache.has(modelKeysFor.cooldownKey)).toBe(false));
+    expect(cache.has(modelKeysFor.modelKey!)).toBe(false);
     expect(Array.from(cache.keys()).filter((k) => k.startsWith("cooldown_model:"))).toHaveLength(0);
     expect(await selectCredentialForAttempt(env, "groq", "llama", new Set())).not.toBeNull();
   });

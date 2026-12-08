@@ -1,10 +1,11 @@
 import type { SearchRequest, SearchResultItem } from "@/types/search";
+import { clampSearchLimit } from "./providers";
 
 export async function searchWithFirecrawl(req: SearchRequest, apiKey: string): Promise<SearchResultItem[]> {
   const res = await fetch("https://api.firecrawl.dev/v1/search", {
     method: "POST",
     headers: { "Content-Type": "application/json", Authorization: `Bearer ${apiKey}` },
-    body: JSON.stringify({ query: req.query, limit: req.limit || 5 }),
+    body: JSON.stringify({ query: req.query, limit: clampSearchLimit(req.limit) }),
     signal: AbortSignal.timeout(8000),
   });
   if (!res.ok) throw new Error("Firecrawl HTTP " + res.status);
@@ -21,7 +22,7 @@ export async function searchWithExa(req: SearchRequest, apiKey: string): Promise
   const res = await fetch("https://api.exa.ai/search", {
     method: "POST",
     headers: { "Content-Type": "application/json", "x-api-key": apiKey },
-    body: JSON.stringify({ query: req.query, numResults: req.limit || 5, useAutoprompt: true }),
+    body: JSON.stringify({ query: req.query, numResults: clampSearchLimit(req.limit), useAutoprompt: true }),
     signal: AbortSignal.timeout(8000),
   });
   if (!res.ok) throw new Error("Exa HTTP " + res.status);

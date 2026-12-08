@@ -1,24 +1,58 @@
 import type { Context } from "hono";
 import type { EnvBindings } from "@/types/provider";
 
+/** Largest `/v1/audio/speech` input accepted (chars). */
+export const MAX_SPEECH_INPUT_CHARS = 4_096;
+
+/** ISO-639-1 codes the Workers AI MeloTTS voice understands. */
+const MELOTTS_LANGS = new Set(["en", "es", "fr", "zh", "ja", "ko"]);
+
+/**
+ * Resolves the TTS language: the request's `language` field (or a
+ * MeloTTS-style `lang`), falling back to English only when it names an
+ * unsupported language. `body.voice` is ignored: MeloTTS has one voice.
+ */
+export function resolveSpeechLanguage(body: Record<string, unknown>): string {
+  const raw = typeof body.language === "string" ? body.language : typeof body.lang === "string" ? body.lang : "";
+  const code = raw.trim().toLowerCase().split(/[-_]/)[0];
+  return MELOTTS_LANGS.has(code) ? code : "en";
+}
+
 /**
  * Text-to-Speech: POST /v1/audio/speech
- * Converts text to speech via Cloudflare Workers AI or OpenAI fallback.
+ *
+ * Converts text to speech via the Cloudflare Workers AI MeloTTS binding. There
+ * is no OpenAI fallback: when `env.AI` is missing the endpoint answers 503.
  */
 export async function handleAudioSpeech(c: Context<{ Bindings: EnvBindings }>) {
   try {
     const body = await c.req.json().catch(() => ({}));
-    const input = body.input || body.prompt;
+    const rawInput = body.input || body.prompt;
 
-    if (!input) {
+    if (!rawInput) {
       return c.json({ error: { message: "'input' is required", type: "invalid_request_error" } }, 400);
+    }
+    const input = String(rawInput);
+    if (input.length > MAX_SPEECH_INPUT_CHARS) {
+      return c.json(
+        {
+          error: {
+            message: `'input' is too long (${input.length} chars); the limit is ${MAX_SPEECH_INPUT_CHARS} chars.`,
+            type: "invalid_request_error",
+            code: "input_too_long",
+            limit_chars: MAX_SPEECH_INPUT_CHARS,
+          },
+        },
+        413,
+      );
     }
 
     if (c.env.AI) {
       try {
         const audioRes = await c.env.AI.run("@cf/myshell/melotts" as any, {
           text: input,
-          lang: "en",
+          // Honour the caller's language (the field used to be hardcoded "en").
+          lang: resolveSpeechLanguage(body),
         });
         if (audioRes) {
           return new Response(audioRes as any, {
@@ -31,7 +65,7 @@ export async function handleAudioSpeech(c: Context<{ Bindings: EnvBindings }>) {
     return c.json(
       {
         error: {
-          message: "TTS requires the Workers AI binding (env.AI) on the gateway.",
+          message: "TTS requires the Workers AI binding (env.AI) on the gateway; no OpenAI fallback is configured.",
           type: "service_unavailable",
         },
       },

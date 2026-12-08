@@ -7,6 +7,7 @@ import {
   getSearchProviderDefinition,
 } from "@/config/searchProviders";
 import {
+  clampSearchLimit,
   getSearchProviderBaseUrl,
   getSearchProviderKeys,
   isProviderEnabled,
@@ -30,19 +31,53 @@ const SEARCH_DRIVERS: Record<string, SearchDriver> = {
   serper: (req, key) => searchWithSerper(req, key),
 };
 
-function normalizeProviderOrder(requested: string | undefined): string[] {
+/** The id of an explicitly requested search provider, or `null` for auto. */
+export function requestedSearchProvider(requested: string | undefined): string | null {
   const requestedId = (requested || "auto").trim().toLowerCase();
-  if (!requestedId || requestedId === "auto") return SEARCH_PROVIDER_ORDER;
+  if (!requestedId || requestedId === "auto") return null;
+  return requestedId;
+}
 
+/**
+ * Why an explicit `provider` cannot be served, or `null` when it can.
+ * An unknown provider used to fall back to the auto cascade silently, which
+ * answered with results from a different engine than the caller asked for.
+ */
+export function invalidSearchProvider(requested: string | undefined): Response | null {
+  const requestedId = requestedSearchProvider(requested);
+  if (!requestedId) return null;
   const definition = getSearchProviderDefinition(requestedId);
-  if (!definition || definition.category !== "search") {
-    // Unknown / fetch provider → behave like auto so clients still get results.
-    return SEARCH_PROVIDER_ORDER;
-  }
+  if (definition && definition.category === "search") return null;
+  return Response.json(
+    {
+      error: {
+        message: `Unknown search provider "${requestedId}". Use one of: ${SEARCH_PROVIDER_ORDER.join(", ")}, or omit "provider" for auto.`,
+        type: "invalid_request_error",
+        code: "unknown_search_provider",
+      },
+    },
+    { status: 400 },
+  );
+}
+
+function normalizeProviderOrder(requested: string | undefined): string[] {
+  const requestedId = requestedSearchProvider(requested);
+  if (!requestedId) return SEARCH_PROVIDER_ORDER;
+  // Callers validate first (`invalidSearchProvider`); keep a defensive auto.
+  if (invalidSearchProvider(requestedId)) return SEARCH_PROVIDER_ORDER;
 
   // Explicit provider first, then the remaining cascade as a fallback.
   return [requestedId, ...SEARCH_PROVIDER_ORDER.filter((id) => id !== requestedId)];
 }
+
+/** Longest text of the last user message used as a search query. */
+export const SEARCH_QUERY_MAX_CHARS = 400;
+/** Char budget of the web-search context injected into a chat request. */
+export const SEARCH_CONTEXT_MAX_CHARS = 6_000;
+/** Longest single result snippet injected. */
+export const SEARCH_RESULT_MAX_CHARS = 1_500;
+
+
 
 async function runProvider(
   providerId: string,
@@ -54,6 +89,8 @@ async function runProvider(
 
   const driver = SEARCH_DRIVERS[providerId];
   if (!driver) return null;
+  // Every driver sees a bounded limit (Tavily/Firecrawl/Exa used to pass it raw).
+  req = { ...req, limit: clampSearchLimit(req.limit) };
 
   const definition = getSearchProviderDefinition(providerId);
   if (!definition) return null;
@@ -88,6 +125,22 @@ export async function dispatchSearch(
   env: EnvBindings
 ): Promise<SearchResponse> {
   const startTime = Date.now();
+  // An unknown explicit provider is an error, not a silent fallback to auto.
+  const unknownProvider = invalidSearchProvider(req.provider);
+  if (unknownProvider) {
+    const message = `Unknown search provider "${String(req.provider)}". Use one of: ${SEARCH_PROVIDER_ORDER.join(", ")}, or omit "provider" for auto.`;
+    return {
+      query: req.query,
+      provider: String(req.provider),
+      took_ms: 0,
+      results: [],
+      total_results: 0,
+      all_failed: true,
+      invalid_provider: true,
+      errors: [{ provider: String(req.provider), error: message }],
+      error: message,
+    };
+  }
   const adminCfg = await getAdminConfigShared(env);
   const requested = req.provider || adminCfg.searchConfig?.activeProvider || "auto";
   const order = normalizeProviderOrder(requested);
@@ -144,11 +197,14 @@ export async function dispatchSearch(
 }
 
 /**
- * The HTTP answer for a dispatch result: 502 when every provider failed
- * (P1-S15), so a caller/monitor can tell an outage apart from "no results".
+ * The HTTP answer for a dispatch result: 400 when the requested provider does
+ * not exist, 502 when every provider failed (P1-S15) — so a caller/monitor can
+ * tell an outage apart from "no results".
  */
 export function searchResponseStatus(result: SearchResponse): Response {
-  return Response.json(result, { status: result.all_failed ? 502 : 200 });
+  // An unknown explicit provider is a client error (400), not an outage (502).
+  const status = result.invalid_provider ? 400 : result.all_failed ? 502 : 200;
+  return Response.json(result, { status });
 }
 
 /**
@@ -164,19 +220,31 @@ export async function augmentRequestWithWebSearch(
   const lastUserMsg = userMessages[userMessages.length - 1];
   if (!lastUserMsg) return request;
 
-  const query =
+  // The search engine and the injected context are bounded: a long prompt is
+  // truncated to a query, and each result / the whole block to a char budget
+  // (it is injected into every provider call, i.e. billed as input tokens).
+  const rawQuery =
     typeof lastUserMsg.content === "string"
       ? lastUserMsg.content
       : JSON.stringify(lastUserMsg.content);
+  const query = rawQuery.replace(/\s+/g, " ").trim().slice(0, SEARCH_QUERY_MAX_CHARS);
 
   const searchRes = await dispatchSearch({ query, limit: 4, provider: request.search_provider as any }, env);
   if (searchRes.results.length === 0) return request;
 
   let ragContext = "\n\n--- REAL-TIME WEB SEARCH RESULTS ---\n";
+  let remaining = SEARCH_CONTEXT_MAX_CHARS;
   for (const item of searchRes.results) {
-    ragContext += `[Source: ${item.title}] (${item.url})\n${item.content}\n\n`;
+    if (remaining <= 0) break;
+    const snippet = String(item.content || "").slice(0, SEARCH_RESULT_MAX_CHARS);
+    const block = `[Source: ${String(item.title || "").slice(0, 120)}] (${item.url})\n${snippet}\n\n`;
+    const take = block.slice(0, remaining);
+    ragContext += take;
+    remaining -= take.length;
   }
-  ragContext += "------------------------------------\nUse the information above when relevant to answer accurately.";
+  if (remaining > 0) {
+    ragContext += "------------------------------------\nUse the information above when relevant to answer accurately.";
+  }
 
   const updatedMessages = [...request.messages];
   const systemIdx = updatedMessages.findIndex((m) => m.role === "system");

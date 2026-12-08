@@ -249,9 +249,12 @@ describe("P1-A1 budget validation and clamping", () => {
       JSON.stringify({ promptTokens: 1, completionTokens: 1, totalTokens: 2, estimatedCostUsd: 0.01, requestCount: 1, lastUpdated: 1 }),
     );
     expect(await checkBudget(env, master, { dailyLimitUsd: -5 })).toBeNull();
-    expect(await checkBudget(env, master, { dailyLimitUsd: 0 })).toBeNull();
     expect(await checkBudget(env, master, { monthlyLimitUsd: Number.NaN })).toBeNull();
     expect(await checkBudget(env, master, {})).toBeNull();
+    // `0` is no longer "unlimited": it is an explicit "no spend allowed".
+    const zero = await checkBudget(env, master, { dailyLimitUsd: 0 });
+    expect(zero).not.toBeNull();
+    expect(zero!.status).toBe(402);
   });
 
   it("still blocks a key that is over a positive budget", async () => {

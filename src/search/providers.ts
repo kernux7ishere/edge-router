@@ -22,6 +22,18 @@ const LEGACY_KEY_FIELD: Record<string, keyof AdminSearchConfig> = {
   exa: "exaApiKey",
 };
 
+/** Upper bound of `limit` on every search driver (Serper already caps at 10). */
+export const SEARCH_LIMIT_MAX = 10;
+/** Default result count when the request has no `limit`. */
+export const SEARCH_LIMIT_DEFAULT = 5;
+
+/** Clamps a requested result count to 1..10 (NaN/garbage → default). */
+export function clampSearchLimit(limit: unknown): number {
+  const n = typeof limit === "number" ? limit : Number(limit);
+  if (!Number.isFinite(n) || n <= 0) return SEARCH_LIMIT_DEFAULT;
+  return Math.max(1, Math.min(SEARCH_LIMIT_MAX, Math.floor(n)));
+}
+
 export function isProviderEnabled(cfg: AdminConfig, providerId: string): boolean {
   return cfg.providerStates?.[providerId]?.enabled !== false;
 }

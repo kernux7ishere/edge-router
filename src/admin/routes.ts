@@ -23,18 +23,32 @@ import {
   getAntigravityOAuthCredentials,
   type CustomProvider,
   type ComboConfig,
+  type ComboTarget,
   type GatewaySettings,
   type ProxyStrategy,
   type AdminSearchConfig,
   type AdminConfig,
 } from "./store";
-import { extractBearer, resolvePrincipal, unauthorized, maskSecret } from "./auth";
+import {
+  adminAuthBlocked,
+  extractBearer,
+  maskSecret,
+  recordAdminAuthFailure,
+  recordAdminAuthSuccess,
+  resolvePrincipal,
+  unauthorized,
+} from "./auth";
+import { adminCorsMiddleware } from "./cors";
 import { getProviderCredentials, markKeyRateLimited, selectActiveCredential } from "@/routing/keyPool";
+import {
+  flushVirtualKeyCounters,
+  getUsageSummary,
+  loadVirtualKeyCounters,
+} from "@/routing/costTracker";
 import type { EnvBindings } from "@/types/provider";
-import { getUsageSummary } from "@/routing/costTracker";
 import { getCircuitStatus, resetCircuit } from "@/routing/circuitBreaker";
 import { getStaticCatalog, listAllAvailableModels } from "@/config/modelRegistry";
-import { normalizeProviderId } from "@/config/providerAliases";
+import { buildModelsUrl, normalizeProviderId } from "@/config/providerAliases";
 import {
   SEARCH_PROVIDERS,
   SEARCH_PROVIDER_ORDER,
@@ -76,13 +90,29 @@ export { classifyError, executeDirectProviderTest };
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 export const adminRouter = new Hono<{ Bindings: EnvBindings; Variables: any }>();
 
-// Admin auth middleware — fail-closed, requires master AUTH_TOKEN
+// Admin CORS: replaces the global `origin: "*"` policy. `index.ts` must skip
+// `/api/admin/*` in its global cors middleware (see admin/cors.ts). A refused
+// origin gets no `Access-Control-Allow-Origin`, so a cross-site page cannot
+// read admin responses.
 adminRouter.use("*", async (c, next) => {
+  const response = await adminCorsMiddleware(c as any, next);
+  return response as any;
+});
+
+// Admin auth middleware — fail-closed, requires master AUTH_TOKEN, and rate
+// limited per client IP: repeated failures (wrong/missing token, a brute-force
+// against any `/api/admin/*` route) are answered 429 after
+// ADMIN_AUTH_MAX_FAILURES inside ADMIN_AUTH_WINDOW_MS.
+adminRouter.use("*", async (c, next) => {
+  const blocked = adminAuthBlocked(c as any);
+  if (blocked) return blocked as any;
   const token = extractBearer(c);
   const principal = await resolvePrincipal(c, token);
   if (!principal || principal.kind !== "master") {
-    return unauthorized();
+    recordAdminAuthFailure(c as any);
+    return unauthorized() as any;
   }
+  recordAdminAuthSuccess(c as any);
   return next();
 });
 
@@ -660,8 +690,19 @@ adminRouter.post("/proxy-pools/:id/probe", async (c) => {
   if (!pool) {
     return c.json({ error: { message: "Proxy pool not found", type: "not_found" } }, 404);
   }
-  const entry = (pool.entries || []).find((item) => item.id === body.entryId) ||
-    (pool.entries || []).find((item) => item.enabled !== false && item.url);
+  const requestedEntryId = typeof body.entryId === "string" ? body.entryId.trim() : "";
+  const explicitEntry = requestedEntryId
+    ? (pool.entries || []).find((item) => item.id === requestedEntryId)
+    : undefined;
+  // An explicit `entryId` must match: falling back to "first enabled entry"
+  // used to probe a different proxy and report its result under the id.
+  if (requestedEntryId && !explicitEntry) {
+    return c.json(
+      { error: { message: `Proxy entry "${requestedEntryId}" not found in pool "${id}"`, type: "not_found", code: "entry_not_found" } },
+      404,
+    );
+  }
+  const entry = explicitEntry || (pool.entries || []).find((item) => item.enabled !== false && item.url);
   if (!entry) {
     return c.json({ error: { message: "No proxy entry to test", type: "validation" } }, 400);
   }
@@ -894,10 +935,14 @@ function parseVirtualKeyLimits(
     if (body[field] === undefined) continue;
     const raw = body[field];
     if (raw !== null && raw !== "") {
+      // `0` is rejected, not stored: the dashboard renders a `$0` limit and
+      // `checkBudget` would block the key forever, while "no limit" is `null`.
+      // Negative / non-finite values are rejected too (they used to brick a
+      // key: `spent >= -5` is true on the first usage row).
       if (typeof raw !== "number" || !Number.isFinite(raw) || raw <= 0) {
         return {
           ok: false,
-          message: `${field} must be a positive number of USD (leave it empty for no limit).`,
+          message: `${field} must be a positive number of USD, or empty/null for no limit (0 is not allowed).`,
         };
       }
       limits[field] = raw;
@@ -1329,6 +1374,28 @@ adminRouter.post("/providers/:id/validate", async (c) => {
 
   // Pollinations /models is public; validate it via direct inference instead.
   if (id !== "pollinations") {
+    // A rate limit is not an invalid key: say so instead of "rejected key".
+    try {
+      const modelsUrl = buildModelsUrl(baseUrl);
+      // Anthropic-protocol custom providers use the `x-api-key` header.
+      const headers: Record<string, string> =
+        authType === "bearer" && protocol !== "anthropic"
+          ? { Authorization: `Bearer ${apiKey}`, Accept: "application/json" }
+          : { [headerName]: apiKey, Accept: "application/json", "anthropic-version": "2023-06-01" };
+      const res = modelsUrl ? await fetch(modelsUrl, { headers, signal: AbortSignal.timeout(8000) }) : null;
+      if (res?.status === 429) {
+        await res.body?.cancel().catch(() => {});
+        return c.json({
+          ok: true,
+          valid: null,
+          rateLimited: true,
+          error: `Provider ${id} rate-limited the validation request (HTTP 429). The key may still be valid; retry later.`,
+        });
+      }
+      if (res?.body) await res.body.cancel().catch(() => {});
+    } catch {
+      // Network errors fall through to discovery / the model test.
+    }
     const discovery = await discoverModels(id, {
       apiKey,
       baseUrl,
@@ -1343,13 +1410,35 @@ adminRouter.post("/providers/:id/validate", async (c) => {
     if (discovery.source === "upstream") {
       return c.json({ ok: true, valid: true, modelsCount: discovery.models.length });
     }
+    if (discovery.error && /\b429\b/.test(discovery.error)) {
+      return c.json({
+        ok: true,
+        valid: null,
+        rateLimited: true,
+        error: `Provider ${id} rate-limited the validation request (${discovery.error}). The key may still be valid; retry later.`,
+      });
+    }
     if (discovery.error && /\b(400|401|403)\b/.test(discovery.error)) {
       return c.json({ ok: true, valid: false, error: discovery.error });
     }
   }
 
+  // The fallback probe is a chat completion test: pick a chat model first so a
+  // catalog that starts with an embedding/rerank id does not test the wrong
+  // endpoint and report a valid key as invalid.
+  const isChatCandidate = (providerId: string, model: string): boolean => {
+    const key = `${providerId}/${model}`;
+    const state = cfg.modelStates?.[key];
+    if (state?.enabled === false) return false;
+    return !/(embed|rerank|bge|whisper|tts|flux|stable-diffusion|guard)/i.test(model);
+  };
+  const chatCandidate = (list: string[] | undefined): string | undefined =>
+    (list || []).find((model) => isChatCandidate(id, model));
   const fallbackModel =
     body.model?.trim() ||
+    chatCandidate(prov?.models) ||
+    chatCandidate(getStaticCatalog(id)) ||
+    chatCandidate(cfg.customModels?.[id]) ||
     prov?.models?.[0] ||
     getStaticCatalog(id)?.[0] ||
     cfg.customModels?.[id]?.[0] ||
@@ -1364,6 +1453,15 @@ adminRouter.post("/providers/:id/validate", async (c) => {
     proxyUrl,
     upstreamProxyUrl,
   );
+  if (testRes.status === 429) {
+    // "Rate limited" is not "invalid key" (the dashboard showed "invalid key").
+    return c.json({
+      ok: true,
+      valid: null,
+      rateLimited: true,
+      error: `Provider ${id} rate-limited the validation request (HTTP 429; model ${fallbackModel}). The key may still be valid; retry later.`,
+    });
+  }
   const valid = testRes.success;
   return c.json({
     ok: true,
@@ -1386,9 +1484,40 @@ adminRouter.delete("/providers/:id/keys", async (c) => {
     return c.json({ ok: true, id, keyCount: 0, count: 0, keys: [] as string[] });
   }
   let remaining: string[];
+  // Stored credentials, read once for the range checks below.
+  const storedBefore = await getStoredProviderCredentials(c.env, id);
   if (typeof body.index === "number" && Number.isInteger(body.index) && body.index >= 0) {
+    // An out-of-range index is a 404, not an `ok: true` no-op.
+    const existing = storedBefore;
+    if (body.index >= existing.length) {
+      return c.json(
+        {
+          error: {
+            message: `Key index ${body.index} is out of range (provider "${id}" has ${existing.length} key${existing.length === 1 ? "" : "s"}).`,
+            type: "not_found",
+            code: "key_not_found",
+          },
+        },
+        404,
+      );
+    }
     remaining = await removeProviderKeyByIndex(c.env, id, body.index);
   } else if (keys.length > 0) {
+    // Keys that match nothing must not be answered with `ok: true` either.
+    const existing = new Set(storedBefore.map((item) => item.apiKey));
+    const missing = keys.filter((key) => !existing.has(key));
+    if (missing.length === keys.length) {
+      return c.json(
+        {
+          error: {
+            message: `None of the supplied keys belongs to provider "${id}".`,
+            type: "not_found",
+            code: "key_not_found",
+          },
+        },
+        404,
+      );
+    }
     remaining = await removeProviderKeys(c.env, id, keys);
   } else {
     if (body.keys !== undefined && !Array.isArray(body.keys)) {
@@ -1713,7 +1842,7 @@ adminRouter.post("/providers/:id/test-models", async (c) => {
       if (!shouldTryNextKey) break;
       if (result.status === 429) {
         limitedKey = currentKey;
-        if (currentKey) await markKeyRateLimited(c.env, currentKey, 60);
+        if (currentKey) await markKeyRateLimited(c.env, currentKey, 60, id);
       }
       if (keyIndex + 1 < usableCredentials.length) continue;
       if (!isTransientRetryable) break;
@@ -1952,16 +2081,36 @@ adminRouter.post("/models/toggle-batch", async (c) => {
   // At most one compile pass (adds the now-enabled rows) and one remove pass
   // (drops the now-disabled rows), regardless of how many models are toggled.
   const compiled = await compileProvider(c.env, cfg, provider, { useDict: false });
-  await removeCompiledModels(
-    c.env,
-    disabledNow.map((modelId) => ({ providerId: provider, modelId })),
-  );
+  // The raw `removeCompiledModels` throw after the config write turned the
+  // answer into a 500. The safe wrapper reports the failure instead; the
+  // config state stays as written and the client sees which part failed.
+  const removed = disabledNow.length
+    ? await removeCompiled(
+        c.env,
+        disabledNow.map((modelId) => ({ providerId: provider, modelId })),
+      )
+    : { ok: true };
+  const ok = compiled?.ok !== false && removed.ok !== false;
   return c.json({
-    ok: true,
+    ok,
     provider,
     disabled: disabledNow,
     models: models.map((model) => ({ model, enabled: states[model] })),
     compiled: compiled ?? { ok: false },
+    removed,
+    ...(ok
+      ? {}
+      : {
+          error: {
+            message: `Model state was saved but the compiled routes could not be fully updated: ${
+              [compiled?.ok === false ? compiled.error : "", removed.ok === false ? removed.error : ""]
+                .filter(Boolean)
+                .join("; ") || "unknown error"
+            }`,
+            type: "compile_failed",
+            code: "compile_failed",
+          },
+        }),
   });
 });
 
@@ -2361,6 +2510,13 @@ function unknownAllowedModels(
 
 adminRouter.get("/virtual-keys", async (c) => {
   const cfg = await getAdminConfig(c.env);
+  // Request counters live in their own KV blob (batched from `recordUsage`),
+  // not in the config every write would have to rewrite.
+  // Land a pending counter delta before reading (idempotent, one write max).
+  await flushVirtualKeyCounters(c.env).catch(() => {});
+  const counters: Record<string, { requestsCount: number; lastUsedAt?: string }> = await loadVirtualKeyCounters(
+    c.env,
+  ).catch(() => ({}));
   return c.json({
     keys: Object.values(cfg.virtualKeys || {}).map((vk) => ({
       id: vk.id,
@@ -2368,8 +2524,8 @@ adminRouter.get("/virtual-keys", async (c) => {
       key: vk.id,
       keyPreview: maskSecret(vk.id),
       createdAt: vk.createdAt,
-      requestsCount: vk.totalRequests || 0,
-      lastUsedAt: vk.lastUsedAt,
+      requestsCount: counters[vk.id]?.requestsCount ?? vk.totalRequests ?? 0,
+      lastUsedAt: counters[vk.id]?.lastUsedAt ?? vk.lastUsedAt,
       restricted: isVirtualKeyRestricted(vk),
       allowedModels: vk.allowedModels || [],
       unknownAllowedModels: unknownAllowedModels(vk, cfg),
@@ -2555,6 +2711,50 @@ adminRouter.get("/combos", async (c) => {
   return c.json({ ok: true, combos: Object.values(cfg.combos || {}) });
 });
 
+/** Strategies `POST /combos` accepts (mirrors `ComboConfig["strategy"]`). */
+const COMBO_STRATEGIES = new Set<string>(["priority", "round-robin", "p2c", "lowest-cost", "random", "auto-combo"]);
+
+/**
+ * Validates the targets of a combo (P2): an unknown provider/model is stored
+ * today and only fails at request time, and a weight/priority that is not a
+ * positive number breaks the routing strategy (`applyRoutingStrategy`).
+ * A target for a provider that exists (built-in or custom) is accepted even
+ * when its model catalog is empty — model ids are free text upstream.
+ */
+function validateComboTargets(
+  raw: unknown,
+  cfg: Pick<AdminConfig, "customProviders">,
+): { ok: true; targets: ComboTarget[] } | { ok: false; message: string } {
+  if (raw === undefined) return { ok: true, targets: [] };
+  if (!Array.isArray(raw)) return { ok: false, message: "combo targets must be an array." };
+  const targets: ComboTarget[] = [];
+  for (const [index, item] of raw.entries()) {
+    if (!item || typeof item !== "object") {
+      return { ok: false, message: `targets[${index}] must be an object {provider, model}.` };
+    }
+    const target = item as Record<string, unknown>;
+    const provider = typeof target.provider === "string" ? normalizeProviderId(target.provider.trim()) : "";
+    const model = typeof target.model === "string" ? target.model.trim() : "";
+    if (!provider || !model) {
+      return { ok: false, message: `targets[${index}] needs a non-empty "provider" and "model".` };
+    }
+    if (!PROVIDER_REGISTRY[provider] && !cfg.customProviders?.[provider] && !getProviderConfig(provider)) {
+      return { ok: false, message: `targets[${index}]: unknown provider "${String(target.provider)}".` };
+    }
+    const next: ComboTarget = { provider, model };
+    for (const field of ["weight", "priority"] as const) {
+      if (target[field] === undefined || target[field] === null) continue;
+      const value = target[field];
+      if (typeof value !== "number" || !Number.isFinite(value) || value <= 0) {
+        return { ok: false, message: `targets[${index}].${field} must be a positive number.` };
+      }
+      next[field] = value;
+    }
+    targets.push(next);
+  }
+  return { ok: true, targets };
+}
+
 adminRouter.post("/combos", async (c) => {
   const parsed = await readBodyStrict(c);
   if (!parsed.ok) return parsed.response;
@@ -2565,8 +2765,8 @@ adminRouter.post("/combos", async (c) => {
   // P0-1: creating a combo whose slug collides with an existing one used to
   // replace it silently (targets lost). The client asks for confirmation and
   // sends `overwrite: true`; anything else is a 409.
+  const current = await getAdminConfig(c.env);
   {
-    const current = await getAdminConfig(c.env);
     const exists = Boolean(current.combos?.[id]);
     if (exists && body.overwrite !== true) {
       return c.json(
@@ -2582,14 +2782,30 @@ adminRouter.post("/combos", async (c) => {
       );
     }
   }
+  if (body.strategy !== undefined && !COMBO_STRATEGIES.has(String(body.strategy))) {
+    return c.json(
+      {
+        error: {
+          message: `Unknown combo strategy "${String(body.strategy)}". Expected one of: ${Array.from(COMBO_STRATEGIES).join(", ")}.`,
+          type: "validation",
+          code: "invalid_strategy",
+        },
+      },
+      400,
+    );
+  }
+  const targets = validateComboTargets(body.targets, current);
+  if (!targets.ok) {
+    return c.json({ error: { message: targets.message, type: "validation", code: "invalid_target" } }, 400);
+  }
   const cfg = await mutateAdminConfig(c.env, (cfg) => {
     const existing = cfg.combos[id];
     cfg.combos[id] = {
       id,
       name: body.name?.trim() || id,
       description: body.description?.trim() || "",
-      strategy: body.strategy || "priority",
-      targets: Array.isArray(body.targets) ? body.targets : [],
+      strategy: (body.strategy as ComboConfig["strategy"]) || "priority",
+      targets: targets.targets,
       enabled: body.enabled !== false,
       createdAt: existing?.createdAt || new Date().toISOString(),
       updatedAt: new Date().toISOString(),
@@ -2993,17 +3209,32 @@ adminRouter.get("/usage", async (c) => {
     { id: "master", name: "Master Token" },
     ...Object.values(cfg.virtualKeys || {}).map((vk) => ({ id: vk.id, name: vk.name })),
   ];
+  // One unreadable key must not blank the whole usage page: every key is
+  // settled on its own and carries its own `error` (P2).
   const summaries = await Promise.allSettled(
-    principals.map(async (p) => ({
-      id: p.id,
-      name: p.name,
-      keyPreview: p.id === "master" ? "master" : maskSecret(p.id),
-      ...(await getUsageSummary(c.env, p.id)),
-    }))
+    principals.map(async (p) => {
+      try {
+        const usage = await getUsageSummary(c.env, p.id);
+        return {
+          id: p.id,
+          name: p.name,
+          keyPreview: p.id === "master" ? "master" : maskSecret(p.id),
+          ...usage,
+        };
+      } catch (err) {
+        return {
+          id: p.id,
+          name: p.name,
+          keyPreview: p.id === "master" ? "master" : maskSecret(p.id),
+          daily: null,
+          monthly: null,
+          error: err instanceof Error ? err.message : String(err),
+        };
+      }
+    })
   ).then((settled) =>
     settled.map((entry, index) => {
       if (entry.status === "fulfilled") return entry.value;
-      // One unreadable principal must not blank the whole usage page.
       return {
         id: principals[index].id,
         name: principals[index].name,
@@ -3044,6 +3275,8 @@ adminRouter.post("/circuits/toggle", async (c) => {
   const parsed = await readBodyStrict(c, { allowEmpty: true });
   if (!parsed.ok) return parsed.response;
   const body = parsed.body as { enabled?: boolean };
+  const before = await getAdminConfig(c.env);
+  const wasEnabled = before.gatewaySettings?.enableCircuitBreaker !== false;
   const cfg = await mutateAdminConfig(c.env, (mut) => {
     const current = mut.gatewaySettings?.enableCircuitBreaker !== false;
     const next = typeof body.enabled === "boolean" ? body.enabled : !current;
@@ -3053,10 +3286,10 @@ adminRouter.post("/circuits/toggle", async (c) => {
     };
   });
   const globalEnabled = cfg.gatewaySettings?.enableCircuitBreaker !== false;
-  if (globalEnabled) {
-    // Re-enabling the breaker resets every stored circuit (like the per-provider
-    // toggle does on disable): trips recorded while it was off, or before it was
-    // switched off, must not mute a provider the admin just asked to re-check.
+  // OFF → ON: drop every stored trip, so a provider that failed while the
+  // breaker was off is re-checked instead of being muted by a stale trip
+  // (the per-provider toggle already resets on disable).
+  if (globalEnabled && !wasEnabled) {
     const providers = Array.from(
       new Set([...Object.keys(PROVIDER_REGISTRY), ...Object.keys(cfg.customProviders || {})]),
     );

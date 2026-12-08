@@ -9,7 +9,13 @@ import { buildModelsUrl, isGoogleAiStudioKey, normalizeProviderId, stripTrailing
 import { getValidAntigravityAccessToken, listAntigravityAccounts } from "@/oauth/antigravity";
 import type { EnvBindings } from "@/types/provider";
 import { maskSecret } from "./auth";
-import { getAdminConfig, getStoredProviderCredentials, type ProviderCredential } from "./store";
+import {
+  getAdminConfig,
+  getAdminConfigShared,
+  getStoredProviderCredentials,
+  type AdminConfig,
+  type ProviderCredential,
+} from "./store";
 import { fetchExtendedProviderQuota } from "./quotaProviders";
 
 export interface QuotaRow {
@@ -181,21 +187,44 @@ const AGY_GROUP_CONFIGS = [
   {
     pattern: /argon/i,
     weekly: { key: "gemini_argon_weekly", name: "Gemini 4 Argon (Weekly)" },
+    daily: { key: "gemini_argon_daily", name: "Gemini 4 Argon (Daily)" },
     session: { key: "gemini_argon_session", name: "Gemini 4 Argon (5h)" },
   },
   {
     pattern: /gemini/i,
     weekly: { key: "gemini_weekly", name: "Gemini (Weekly)" },
+    daily: { key: "gemini_daily", name: "Gemini (Daily)" },
     session: { key: "gemini_session", name: "Gemini (5h)" },
   },
   {
     pattern: /claude|gpt/i,
     weekly: { key: "claude_gpt_weekly", name: "Claude & GPT (Weekly)" },
+    daily: { key: "claude_gpt_daily", name: "Claude & GPT (Daily)" },
     session: { key: "claude_gpt_session", name: "Claude & GPT (5h)" },
   },
 ];
 
-function parseAntigravityWeeklySummary(data: any): Record<string, QuotaRow> {
+type AgyBucketWindow = "weekly" | "daily" | "session";
+
+/** Bucket window from its name/id first, then its `window` field. */
+function antigravityBucketWindow(bucket: any): AgyBucketWindow | null {
+  const text = `${bucket?.bucketId || ""} ${bucket?.displayName || ""}`.toLowerCase();
+  const windowType = String(bucket?.window || "").toLowerCase();
+  if (windowType === "weekly" || text.includes("weekly")) return "weekly";
+  // The `daily` bucket is its own daily quota, not the 5h session window.
+  if (windowType === "daily" || windowType === "day" || text.includes("daily")) return "daily";
+  if (
+    windowType === "5h" ||
+    text.includes("five hour") ||
+    /\b5h\b/.test(text) ||
+    text.includes("session")
+  ) {
+    return "session";
+  }
+  return null;
+}
+
+export function parseAntigravityWeeklySummary(data: any): Record<string, QuotaRow> {
   if (!data || typeof data !== "object") return {};
   const groups = Array.isArray(data.groups)
     ? data.groups
@@ -211,24 +240,18 @@ function parseAntigravityWeeklySummary(data: any): Record<string, QuotaRow> {
     const buckets = Array.isArray(group.buckets) ? group.buckets : [];
     for (const bucket of buckets) {
       if (!bucket || typeof bucket !== "object") continue;
-      const windowType = String(bucket.window || "").toLowerCase();
-      const bucketText = `${bucket.bucketId || ""} ${bucket.displayName || ""}`.toLowerCase();
-      const isWeekly = windowType === "weekly" || bucketText.includes("weekly");
-      const isSession =
-        windowType === "5h" ||
-        bucketText.includes("five hour") ||
-        bucketText.includes("5h") ||
-        bucketText.includes("daily") ||
-        windowType === "daily";
-      if (!isWeekly && !isSession) continue;
-      if (bucket.disabled === true && isWeekly) continue;
+      const window = antigravityBucketWindow(bucket);
+      if (!window) continue;
+      // A disabled window does not exist for this account: hide it instead of
+      // rendering it as a 0% quota.
+      if (bucket.disabled === true) continue;
 
-      const remainingFraction = bucket.disabled === true ? 0 : Number(bucket.remainingFraction);
+      const remainingFraction = Number(bucket.remainingFraction);
       if (!Number.isFinite(remainingFraction)) continue;
 
       for (const cfg of AGY_GROUP_CONFIGS) {
         if (cfg.pattern.test(displayName)) {
-          const target = isWeekly ? cfg.weekly : cfg.session;
+          const target = cfg[window];
           if (result[target.key]) break;
           const total = 1000;
           const remaining = Math.round(total * Math.max(0, Math.min(1, remainingFraction)));
@@ -381,6 +404,7 @@ async function fetchAntigravityQuota(
     )[1];
     rows.push({ ...rep, key: "gemini", name: "Gemini (Flash / Pro)" });
   }
+  if (summaryMap.gemini_daily) rows.push(summaryMap.gemini_daily);
   if (summaryMap.gemini_weekly) rows.push(summaryMap.gemini_weekly);
 
   if (summaryMap.gemini_argon_session) {
@@ -391,6 +415,7 @@ async function fetchAntigravityQuota(
     )[1];
     rows.push({ ...rep, key: "gemini_argon", name: "Gemini 4 Argon" });
   }
+  if (summaryMap.gemini_argon_daily) rows.push(summaryMap.gemini_argon_daily);
   if (summaryMap.gemini_argon_weekly) rows.push(summaryMap.gemini_argon_weekly);
 
   if (summaryMap.claude_gpt_session) {
@@ -401,6 +426,7 @@ async function fetchAntigravityQuota(
     )[1];
     rows.push({ ...rep, key: "claude", name: "Claude (Sonnet / Opus)" });
   }
+  if (summaryMap.claude_gpt_daily) rows.push(summaryMap.claude_gpt_daily);
   if (summaryMap.claude_gpt_weekly) rows.push(summaryMap.claude_gpt_weekly);
 
   for (const [, q] of imageModels) rows.push(q);
@@ -584,8 +610,11 @@ export function partitionQuotaConnections(connections: QuotaConnectionSummary[])
   return { supported, unsupported };
 }
 
-export async function listQuotaConnections(env: EnvBindings): Promise<QuotaConnectionSummary[]> {
-  const cfg = await getAdminConfig(env);
+export async function listQuotaConnections(
+  env: EnvBindings,
+  preloadedConfig?: AdminConfig,
+): Promise<QuotaConnectionSummary[]> {
+  const cfg = preloadedConfig ?? (await getAdminConfig(env));
   const results: QuotaConnectionSummary[] = [];
 
   const allProviders = [
@@ -659,10 +688,11 @@ export async function fetchConnectionQuota(
   env: EnvBindings,
   providerId: string,
   target: { index?: number; id?: string },
-  options: { timeoutMs?: number } = {},
+  options: { timeoutMs?: number; config?: AdminConfig } = {},
 ): Promise<ConnectionQuotaResult> {
   const normId = normalizeProviderId(providerId);
-  const cfg = await getAdminConfig(env);
+  // One config read per request, shared by every connection (was N+1).
+  const cfg = options.config ?? (await getAdminConfig(env));
   const stored = await getStoredProviderCredentials(env, normId);
   const idx =
     typeof target.index === "number" && target.index >= 0 && target.index < stored.length
@@ -833,8 +863,11 @@ export async function listAndProbeQuotas(
 
   const all: QuotaConnectionSummary[] = [];
   const work = (async (): Promise<QuotaListProbeResult> => {
-    all.push(...(await listQuotaConnections(env)));
+    // ONE config read for the listing and every probe of this request.
+    const cfg = await getAdminConfigShared(env);
+    all.push(...(await listQuotaConnections(env, cfg)));
     const probed = await probeQuotaConnections(env, all, {
+      config: cfg,
       ...options,
       // Whatever the listing consumed is no longer available to the probes.
       deadlineMs: Math.max(1, deadlineMs - (Date.now() - started)),
@@ -978,7 +1011,7 @@ export async function fetchConnectionQuotaCached(
   env: EnvBindings,
   providerId: string,
   target: { index?: number; id?: string },
-  options: { force?: boolean; timeoutMs?: number } = {},
+  options: { force?: boolean; timeoutMs?: number; config?: AdminConfig } = {},
 ): Promise<ConnectionQuotaResult> {
   const normId = normalizeProviderId(providerId);
   const key = memoKey(normId, target);
@@ -1002,7 +1035,7 @@ export async function fetchConnectionQuotaCached(
           : stored.findIndex((c, i) => c.id === target.id || `idx_${i}` === target.id);
       if (idx === -1) {
         // Unknown connection: let the real fetch report "Connection not found".
-        return fetchConnectionQuota(env, normId, target);
+        return fetchConnectionQuota(env, normId, target, { config: options.config });
       }
       connectionId = `${normId}:${stored[idx].id || `idx_${idx}`}`;
 
@@ -1020,6 +1053,7 @@ export async function fetchConnectionQuotaCached(
     // handler deadline of `GET /quotas` (P1-C6).
     const result = await fetchConnectionQuota(env, normId, target, {
       timeoutMs: options.timeoutMs ?? QUOTA_PROBE_TIMEOUT_MS,
+      config: options.config,
     });
     quotaMemo.set(key, { at: Date.now(), result });
     if (!result.error) {
@@ -1073,7 +1107,7 @@ export function quotaDeadlineResult(conn: QuotaConnectionSummary): QuotaConnecti
 export async function probeQuotaConnections(
   env: EnvBindings,
   connections: QuotaConnectionSummary[],
-  options: { concurrency?: number; deadlineMs?: number; force?: boolean; probeTimeoutMs?: number } = {},
+  options: { concurrency?: number; deadlineMs?: number; force?: boolean; probeTimeoutMs?: number; config?: AdminConfig } = {},
 ): Promise<QuotaProbeOutcome> {
   const concurrency = Math.max(1, options.concurrency ?? QUOTA_PROBE_CONCURRENCY);
   const deadlineMs = Math.max(1, options.deadlineMs ?? 12_000);
@@ -1086,7 +1120,7 @@ export async function probeQuotaConnections(
         env,
         conn.provider,
         { index: conn.index, id: conn.connectionId },
-        { force: options.force, timeoutMs: probeTimeoutMs },
+        { force: options.force, timeoutMs: probeTimeoutMs, config: options.config },
       );
       return {
         ...conn,

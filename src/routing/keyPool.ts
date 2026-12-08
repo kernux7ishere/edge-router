@@ -7,11 +7,11 @@ const keyRotationIndex: Record<string, number> = {};
 const keyCooldowns: Map<string, number> = new Map();
 const KV_COOLDOWN_PREFIX = "cooldown:";
 
-// Keys this isolate put in cooldown, and model-block ids
-// (`<digest>:<model>`) it wrote. Credential changes delete their KV entries
-// (see `clearKeyCooldowns`).
-const markedKeys = new Set<string>();
-const markedModelIds = new Set<string>();
+// Key cooldowns are stored under a SHA-256 digest of the API key, never under
+// the raw key: KV listings (and anything that dumps the namespace) must not
+// leak secrets. `providerId` on each entry scopes the credential-change clear.
+const markedKeys = new Map<string, string>(); // apiKey -> providerId ("" = unknown)
+const markedModelIds = new Map<string, string>(); // `<digest>:<model>` -> providerId
 /** Stores seen by a cooldown write, so the change hook can reach their KV. */
 const knownCooldownEnvs = new Set<EnvBindings>();
 
@@ -92,38 +92,73 @@ onCredentialsChanged((providerId) => {
   // The listener is sync; the deletions run in the background but stay
   // awaitable (tests, `__resetKeyPoolStateForTests`).
   const envs = Array.from(knownCooldownEnvs);
-  cooldownClears = Promise.all(envs.map((env) => clearKeyCooldowns(env).catch(() => {}))).then(() => {});
+  const previous = cooldownClears;
+  cooldownClears = Promise.all([
+    previous.catch(() => {}),
+    ...envs.map((env) => clearKeyCooldowns(env, providerId).catch(() => {})),
+  ]).then(() => {});
 });
 let cooldownClears: Promise<void> = Promise.resolve();
 
 /**
- * Drops in-memory cooldowns / model blocks and the matching KV entries
- * (`cooldown:<apiKey>`, `cooldown_model:<digest>:<model>`) for every key this
- * isolate marked. Called when provider credentials change, so a fixed or
- * re-enabled key is usable immediately.
+ * Drops cooldowns / model blocks for **one provider** (or every provider when
+ * `providerId` is omitted) — in memory and in KV (`cooldown:<digest>`,
+ * `cooldown_model:<digest>:<model>`). Called when that provider's credentials
+ * change, so a fixed or re-enabled key is usable immediately while other
+ * providers keep their cooldowns (a credential change on provider A must not
+ * un-cool provider B's rate-limited keys).
  */
-export async function clearKeyCooldowns(env?: EnvBindings): Promise<void> {
-  const apiKeys = Array.from(markedKeys);
-  const modelIds = Array.from(markedModelIds);
-  markedKeys.clear();
-  markedModelIds.clear();
-  keyCooldowns.clear();
-  keyModelBlocks.clear();
+export async function clearKeyCooldowns(env?: EnvBindings, providerId?: string): Promise<void> {
+  // An unknown owner ("") is cleared too: on any credential change we cannot
+  // tell which provider it belonged to, so it must not survive as a stale block.
+  const wanted = providerId ? normalizeProviderId(providerId) : null;
+  const removeIf = (map: Map<string, string>): string[] => {
+    const ids: string[] = [];
+    for (const [id, owner] of map) {
+      if (wanted && owner !== wanted && owner !== "") continue;
+      ids.push(id);
+      map.delete(id);
+    }
+    return ids;
+  };
+  const apiKeys = removeIf(markedKeys);
+  const modelIds = removeIf(markedModelIds);
+  // In-memory entries are keyed by the digest id too; drop their expiry now.
+  for (const id of modelIds) keyModelBlocks.delete(id);
+  if (!wanted) {
+    keyCooldowns.clear();
+    keyModelBlocks.clear();
+  } else {
+    for (const apiKey of apiKeys) {
+      keyCooldowns.delete(await keyDigest(apiKey));
+    }
+  }
   const kv = env?.OMNI_CACHE;
   if (!kv) return;
   const keys: string[] = [];
-  for (const apiKey of apiKeys) {
-    keys.push(KV_COOLDOWN_PREFIX + apiKey);
-    const digest = await keyDigest(apiKey);
-    for (const id of modelIds) {
-      if (id.startsWith(digest + ":")) keys.push(KV_MODEL_BLOCK_PREFIX + id);
-    }
-  }
+  for (const apiKey of apiKeys) keys.push(KV_COOLDOWN_PREFIX + (await keyDigest(apiKey)));
+  for (const id of modelIds) keys.push(KV_MODEL_BLOCK_PREFIX + id);
   // One batched delete per namespace call instead of N round-trips.
   const batch = 100;
   for (let i = 0; i < keys.length; i += batch) {
     await Promise.all(keys.slice(i, i + batch).map((key) => kv.delete(key).catch(() => {})));
   }
+}
+
+/**
+ * Test helper: the KV cooldown key of an API key (`cooldown:<digest>`) and of
+ * one of its model blocks (`cooldown_model:<digest>:<model>`). Exposes only the
+ * digest, never the key itself.
+ */
+export async function __cooldownKeysForTests(
+  apiKey: string,
+  model?: string,
+): Promise<{ cooldownKey: string; modelKey?: string }> {
+  const digest = await keyDigest(apiKey);
+  return {
+    cooldownKey: KV_COOLDOWN_PREFIX + digest,
+    ...(model ? { modelKey: KV_MODEL_BLOCK_PREFIX + (await keyModelId(apiKey, model)) } : {}),
+  };
 }
 
 export async function getProviderCredentials(env: EnvBindings, providerId: string): Promise<ProviderCredential[]> {
@@ -159,17 +194,19 @@ export async function getProviderKeys(env: EnvBindings, providerId: string): Pro
 
 async function isKeyCooledDown(env: EnvBindings, apiKey: string): Promise<boolean> {
   const now = Date.now();
-  const localExpiry = keyCooldowns.get(apiKey);
+  // In-memory + KV entries are keyed by the key digest, never the raw key.
+  const id = await keyDigest(apiKey);
+  const localExpiry = keyCooldowns.get(id);
   if (localExpiry !== undefined) {
     if (now < localExpiry) return true;
-    keyCooldowns.delete(apiKey);
+    keyCooldowns.delete(id);
   }
   if (env.OMNI_CACHE) {
-    const kvVal = await env.OMNI_CACHE.get(KV_COOLDOWN_PREFIX + apiKey);
+    const kvVal = await env.OMNI_CACHE.get(KV_COOLDOWN_PREFIX + id);
     if (kvVal) {
       const kvExpiry = parseInt(kvVal, 10);
       if (!isNaN(kvExpiry) && now < kvExpiry) {
-        keyCooldowns.set(apiKey, kvExpiry);
+        keyCooldowns.set(id, kvExpiry);
         return true;
       }
     }
@@ -254,13 +291,19 @@ export async function selectActiveKey(env: EnvBindings, providerId: string): Pro
   return (await selectActiveCredential(env, providerId)).apiKey;
 }
 
-export async function markKeyRateLimited(env: EnvBindings, apiKey: string, cooldownSec = 60): Promise<void> {
+export async function markKeyRateLimited(
+  env: EnvBindings,
+  apiKey: string,
+  cooldownSec = 60,
+  providerId?: string,
+): Promise<void> {
   const expiryMs = Date.now() + cooldownSec * 1000;
-  keyCooldowns.set(apiKey, expiryMs);
-  markedKeys.add(apiKey);
+  const id = await keyDigest(apiKey);
+  keyCooldowns.set(id, expiryMs);
+  markedKeys.set(apiKey, providerId ? normalizeProviderId(providerId) : "");
   knownCooldownEnvs.add(env);
   if (env.OMNI_CACHE) {
-    await env.OMNI_CACHE.put(KV_COOLDOWN_PREFIX + apiKey, String(expiryMs), { expirationTtl: cooldownSec + 10 });
+    await env.OMNI_CACHE.put(KV_COOLDOWN_PREFIX + id, String(expiryMs), { expirationTtl: cooldownSec + 10 });
   }
 }
 
@@ -297,14 +340,15 @@ export async function markKeyModelUnavailable(
   env: EnvBindings,
   apiKey: string,
   model: string,
-  cooldownSec: number
+  cooldownSec: number,
+  providerId?: string,
 ): Promise<void> {
   const sec = Math.max(1, Math.min(cooldownSec, MODEL_BLOCK_MAX_SEC));
   const id = await keyModelId(apiKey, model);
   const expiryMs = Date.now() + sec * 1000;
   keyModelBlocks.set(id, expiryMs);
-  markedKeys.add(apiKey);
-  markedModelIds.add(id);
+  markedKeys.set(apiKey, providerId ? normalizeProviderId(providerId) : "");
+  markedModelIds.set(id, providerId ? normalizeProviderId(providerId) : "");
   knownCooldownEnvs.add(env);
   if (env.OMNI_CACHE) {
     await env.OMNI_CACHE.put(KV_MODEL_BLOCK_PREFIX + id, String(expiryMs), {
