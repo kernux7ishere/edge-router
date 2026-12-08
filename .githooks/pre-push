@@ -1,0 +1,31 @@
+#!/usr/bin/env bash
+# Reject a push whose HEAD does not build.
+#
+# Workers Builds runs `npm run build` (which ends in `tsc`), so a commit that
+# fails typecheck leaves production on the previous deploy — that is how
+# 4faef0b shipped without the `LIST_BITS` export it imported.
+#
+# Only typechecking runs here (fast, no network); the full test suite is the
+# caller's job. Enable with:  git config core.hooksPath .githooks
+set -euo pipefail
+
+cd "$(dirname "$0")/.."
+
+if ! command -v npx > /dev/null 2>&1; then
+  echo "[pre-push] npx not found; skipping the typecheck gate." >&2
+  exit 0
+fi
+
+echo "[pre-push] typechecking HEAD before pushing..." >&2
+if ! npx tsc --noEmit; then
+  echo "[pre-push] blocked: the worker typecheck fails, so Workers Builds would fail too." >&2
+  exit 1
+fi
+
+# The dashboard is a second tsconfig; it is checked by `npm run build` too.
+if [ -f tsconfig.web.json ] && ! npx tsc -p tsconfig.web.json --noEmit; then
+  echo "[pre-push] blocked: the dashboard typecheck fails." >&2
+  exit 1
+fi
+
+echo "[pre-push] typecheck ok." >&2
