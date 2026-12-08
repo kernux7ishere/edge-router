@@ -80,6 +80,9 @@ import {
   setModelOverride,
   syncModelsBatch,
   takeLastModelSyncError,
+  peekLastModelSyncError,
+  listCompiledProviders,
+  countCompiledList,
 } from "./modelRoutes";
 import {
   discoverAndStoreProviderIcon,
@@ -505,7 +508,8 @@ adminRouter.get("/providers/:id", async (c) => {
   if (!known) {
     return c.json({ error: { message: `Provider "${id}" not found.`, type: "not_found", code: "provider_not_found" } }, 404);
   }
-  const full = (await buildConfigResponse(c)) as unknown as { providers: Array<{ id: string }> };
+  // `buildConfigResponse` answers a Response (it calls `c.json`).
+  const full = (await (await buildConfigResponse(c)).json()) as { providers: Array<{ id: string }> };
   const provider = full.providers.find((p) => p.id === id);
   if (!provider) {
     return c.json({ error: { message: `Provider "${id}" not found.`, type: "not_found", code: "provider_not_found" } }, 404);
@@ -2283,6 +2287,35 @@ adminRouter.post("/models/sync", async (c) => {
   const run = await runModelSync(c, providerId, body.cursor, { useDict: true });
   if (!run.ok) return run.response;
   return c.json({ ok: true, ...run.result });
+});
+
+/**
+ * GET /models/sync/status — a one-call health check of the compiled store.
+ *
+ * Answers "is the compiled list authoritative, which providers/kind lists it
+ * has, and did the last compile fail?" so a live check does not have to
+ * infer it from /v1/models counts. `lastError` outlives the request that
+ * recorded it (sync failures are otherwise only visible in the 500 body).
+ */
+adminRouter.get("/models/sync/status", async (c) => {
+  const kv = c.env.OMNI_KEYS;
+  if (!kv) {
+    return c.json({ ok: false, error: "Model route store (OMNI_KEYS) is not configured", code: "kv_not_configured" }, 503);
+  }
+  const cfg = await getAdminConfig(c.env);
+  const providers = await listCompiledProviders(kv);
+  const lists: Record<string, number> = {};
+  for (const kind of ["all", "chat", "embedding", "image", "stt", "tts", "decision", "rerank"]) {
+    lists[kind] = await countCompiledList(kv, kind);
+  }
+  return c.json({
+    ok: true,
+    synced: await (await import("@/models/compile")).readSynced(kv as unknown as import("@/models/dict").DictKv),
+    lists,
+    providerCount: providers.length,
+    providers,
+    lastError: peekLastModelSyncError(),
+  });
 });
 
 adminRouter.post("/models/reclassify", async (c) => {

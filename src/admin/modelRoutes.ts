@@ -111,6 +111,11 @@ function kvFor(env: EnvBindings): DictKv | undefined {
  */
 let lastModelSyncError: string | null = null;
 
+/** Read the last sync error without clearing it (for status endpoints). */
+export function peekLastModelSyncError(): string | null {
+  return lastModelSyncError;
+}
+
 export function takeLastModelSyncError(): string | null {
   const message = lastModelSyncError;
   lastModelSyncError = null;
@@ -349,4 +354,49 @@ export async function listBodyFor(env: EnvBindings, endpoint: ListEndpoint): Pro
 export function canonOf(providerId: string, modelId: string): string {
   const prefix = `${providerId}/`;
   return canonicalId(modelId.startsWith(prefix) ? modelId.slice(prefix.length) : modelId, []);
+}
+
+/**
+ * Provider ids present in the compiled route store (the `provider/model` part
+ * before the first `/` of each route name), plus provider ids recorded in the
+ * model metadata (a provider with no route yet).
+ */
+export async function listCompiledProviders(kv: DictKv): Promise<string[]> {
+  const providers = new Set<string>();
+  const prefixes = ["model:route:"];
+  for (const prefix of prefixes) {
+    let cursor: string | undefined;
+    for (;;) {
+      const page = await (kv as unknown as KVNamespace).list({ prefix, cursor, limit: 1000 });
+      for (const key of page.keys ?? []) {
+        const name = typeof key === "string" ? key : key.name;
+        const id = name.slice(prefix.length).split("/")[0];
+        if (id) providers.add(id);
+      }
+      if (page.list_complete || !page.cursor) break;
+      cursor = page.cursor;
+    }
+  }
+  try {
+    const meta = await readMetaMapSafe(kv);
+    for (const key of Object.keys(meta ?? {})) {
+      const id = key.split("/")[0];
+      if (id) providers.add(id);
+    }
+  } catch {
+    // A missing/unreadable metadata map just means routes are the only source.
+  }
+  return Array.from(providers).sort();
+}
+
+/** Number of fragments in one compiled kind list (0 when `model:synced` is off). */
+export async function countCompiledList(kv: DictKv, endpoint: string): Promise<number> {
+  if (!(await readSynced(kv))) return 0;
+  try {
+    const { getModelList, normalizeStoredList } = await import("@/models/routeCache");
+    const parsed = JSON.parse(normalizeStoredList(await getModelList(kv, endpoint as never))) as unknown;
+    return Array.isArray(parsed) ? parsed.length : 0;
+  } catch {
+    return 0;
+  }
 }
