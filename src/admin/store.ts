@@ -674,7 +674,12 @@ export async function migrateAdminConfigToV2(
  */
 async function loadAdminConfig(env: EnvBindings): Promise<AdminConfig> {
   const now = Date.now();
-  if (cache && now - cache.ts < CACHE_TTL_MS) return cache.data;
+  if (cache && now - cache.ts < CACHE_TTL_MS) {
+    // A write this isolate already saw (via the mutation check) must not be
+    // shadowed by an older cached copy.
+    const known = env.OMNI_KEYS ? seenSeq.get(env.OMNI_KEYS as unknown as object) : undefined;
+    if (known === undefined || (cache.data._seq ?? 0) >= known) return cache.data;
+  }
 
   const kv = env.OMNI_KEYS;
   if (!kv) {
@@ -782,37 +787,83 @@ export async function saveAdminConfig(env: EnvBindings, cfg: AdminConfig): Promi
   cache = { data: cloneConfig(cfg), ts: Date.now() };
 }
 
+/**
+ * Last `_seq` this isolate observed for the admin config. When a cached read
+ * returns an older value than this, the cache is treated as stale (KV is
+ * eventually consistent across POPs, so a plain TTL cache misses concurrent
+ * writes for up to 5 s).
+ */
+const seenSeq = new WeakMap<object, number>();
+
+/** Per-environment mutex: serialises writers that share this isolate. */
+const adminConfigLocks = new WeakMap<object, Promise<void>>();
+async function adminConfigLock(env: EnvBindings): Promise<() => void> {
+  const key = env as unknown as object;
+  const previous = adminConfigLocks.get(key) ?? Promise.resolve();
+  let release!: () => void;
+  const current = new Promise<void>((resolve) => (release = resolve));
+  adminConfigLocks.set(key, previous.then(() => current));
+  await previous;
+  return () => {
+    release();
+    if (adminConfigLocks.get(key) === current) adminConfigLocks.delete(key);
+  };
+}
+
 export async function mutateAdminConfig(
   env: EnvBindings,
   mutator: (cfg: AdminConfig) => void,
   maxRetries = 3
 ): Promise<AdminConfig> {
-  for (let attempt = 0; attempt <= maxRetries; attempt++) {
+  // Read → verify → write: the `_seq` check runs *before* the write and the
+  // first version seen in this isolate is remembered, so a concurrent writer
+  // that landed since (the isolate cache may still hold the old copy) is
+  // detected and the mutation is replayed on top of it. KV has no CAS, so a
+  // small in-isolate mutex serialises writers that share an isolate.
+  const release = await adminConfigLock(env);
+  try {
+    for (let attempt = 0; attempt <= maxRetries; attempt++) {
+      invalidateCache();
+      const cfg = await getAdminConfig(env);
+      const seqBefore = cfg._seq;
+      cfg._seq = seqBefore + 1;
+      mutator(cfg);
+
+      if (env.OMNI_KEYS) {
+        const check = await env.OMNI_KEYS.get(KV_ADMIN_KEY);
+        // The authoritative sequence is the stored one: a later cached copy
+        // (another isolate's write) is rebuilt from disk by `continue`.
+        if (check) {
+          try {
+            const onDisk = (JSON.parse(check) as Partial<AdminConfig>)._seq ?? 0;
+            seenSeq.set(env.OMNI_KEYS as unknown as object, Math.max(onDisk, seqBefore));
+          } catch {}
+        }
+        if (check) {
+          try {
+            const onDisk = (JSON.parse(check) as Partial<AdminConfig>)._seq ?? 0;
+            if (onDisk !== seqBefore) {
+              seenSeq.set(env.OMNI_KEYS, onDisk);
+              continue;
+            }
+          } catch {}
+        }
+      }
+
+      await saveAdminConfig(env, cfg);
+      return cfg;
+    }
+    // Still contended after the retries: replay the mutation on the latest
+    // copy (never drop the caller's change silently).
     invalidateCache();
     const cfg = await getAdminConfig(env);
-    const seqBefore = cfg._seq;
-    cfg._seq = seqBefore + 1;
+    cfg._seq = (cfg._seq ?? 0) + 1;
     mutator(cfg);
-
-    if (env.OMNI_KEYS && attempt < maxRetries) {
-      const check = await env.OMNI_KEYS.get(KV_ADMIN_KEY);
-      if (check) {
-        try {
-          const onDisk = (JSON.parse(check) as Partial<AdminConfig>)._seq ?? 0;
-          if (onDisk !== seqBefore) continue;
-        } catch {}
-      }
-    }
-
     await saveAdminConfig(env, cfg);
     return cfg;
+  } finally {
+    release();
   }
-  invalidateCache();
-  const cfg = await getAdminConfig(env);
-  cfg._seq = (cfg._seq ?? 0) + 1;
-  mutator(cfg);
-  await saveAdminConfig(env, cfg);
-  return cfg;
 }
 
 export async function deleteCombo(env: EnvBindings, comboId: string): Promise<void> {

@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import app, { MAX_DECIDE_BODY_BYTES, MAX_DECIDE_STATE_BYTES } from "@/index";
+import app from "@/index";
+import { MAX_DECISIONS_BODY_BYTES as MAX_DECIDE_BODY_BYTES, MAX_DECISIONS_STATE_BYTES as MAX_DECIDE_STATE_BYTES } from "@/decisions/route";
 import { invalidateCache } from "@/admin/store";
 import { MAX_CRITERIA_ENTRIES, MAX_INSTRUCTIONS_CHARS, validateDecisionRequest } from "@/decisions/decide";
 import type { EnvBindings } from "@/types/provider";
