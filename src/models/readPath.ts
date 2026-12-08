@@ -21,7 +21,8 @@ import type { AdminConfig } from "@/admin/store";
 import { getProviderConfig } from "@/config/providers";
 import { normalizeProviderId } from "@/config/providerAliases";
 import { executeProviderRequest } from "@/adapters/dispatch";
-import { getProviderCredentials } from "@/routing/keyPool";
+import { getProviderCredentials, markKeyModelUnavailable, markKeyRateLimited, selectCredentialForAttempt } from "@/routing/keyPool";
+import { isProviderAvailable } from "@/routing/circuitBreaker";
 import { proxiedFetch } from "@/config/upstreamProxy";
 import { resolveRequestProxy } from "@/routing/proxyResolver";
 import type { ChatCompletionRequest } from "@/types/openai";
@@ -391,6 +392,7 @@ async function forwardNative(
   body: ReadableStream<Uint8Array> | null,
   headers: Headers,
   signal: AbortSignal,
+  chosen?: { apiKey: string } | null,
 ): Promise<Response | null> {
   const config = getProviderConfig(providerId);
   if (!config && !adminCfg.customProviders?.[providerId]) return null;
@@ -429,7 +431,7 @@ async function forwardNative(
     });
   }
 
-  const credential = (await getProviderCredentials(env, providerId))[0];
+  const credential = chosen ?? (await getProviderCredentials(env, providerId))[0];
   if (!credential) return errorBody(503, `No usable credential for ${providerId}.`, "no_credential");
   const token = credential.apiKey;
   const base = (
@@ -598,6 +600,10 @@ export interface RoutedDispatchOptions {
   record?: boolean;
   /** Timeout per target. */
   timeoutMs?: number;
+  /** Overall budget for the failover chain (default: 3 × the per-target timeout). */
+  deadlineMs?: number;
+  /** Key rotation strategy for a provider (default `priority`). */
+  keyStrategy?: "priority" | "round-robin" | "random" | "least-used";
 }
 
 /**
@@ -616,31 +622,72 @@ export async function dispatchRoutedTargets(
   const timeoutMs = options.timeoutMs ?? 30_000;
   let lastResponse: Response | null = null;
 
-  const targetBodies: Array<ReadableStream<Uint8Array> | null> = [];
+  // The payload is buffered once so every target (and every key rotation of a
+  // target) can be replayed without touching a locked/drained stream.
+  let bodyText: string | null = null;
   if (body) {
     try {
-      const [first, rest] = body.tee();
-      for (let i = 0; i < targets.length; i++) targetBodies.push(i === 0 ? first : rest);
+      bodyText = await new Response(body).text();
     } catch {
-      for (let i = 0; i < targets.length; i++) targetBodies.push(body);
+      bodyText = null;
     }
   }
+  const bodyFor = () => (bodyText !== null ? new Response(bodyText).body : null);
+  const targetBodies: Array<ReadableStream<Uint8Array> | null> = [];
+  for (let i = 0; i < targets.length; i++) targetBodies.push(bodyFor());
+  // One budget for the whole failover chain, not per target: a dead provider
+  // that hangs must not stretch the request to N × timeout (P2-R2).
+  const chainBudget =
+    Number((c.env as { READ_PATH_DEADLINE_MS?: string }).READ_PATH_DEADLINE_MS) > 0
+      ? Number((c.env as { READ_PATH_DEADLINE_MS?: string }).READ_PATH_DEADLINE_MS)
+      : timeoutMs * Math.min(targets.length, 3);
+  const deadline = Date.now() + (options.deadlineMs ?? chainBudget);
+  const triedKeys = new Set<string>();
+  targetLoop:
   for (const [index, [providerIdRaw, upstream]] of targets.entries()) {
     const providerId = normalizeProviderId(providerIdRaw);
-    const requestBody = targetBodies[index] ?? null;
-    const signal = AbortSignal.timeout(timeoutMs);
+    if (Date.now() >= deadline) break;
+    // A tripped provider is skipped without a request (P2-R2).
+    if (!(await isProviderAvailable(c.env, providerId))) continue;
+    // Several attempts per target: a 401/403 rotates to the provider's next key.
+    for (let attempt = 0; attempt < 4; attempt++) {
+    // A fresh replay per attempt: a rotated key must resend the whole body.
+    const requestBody: ReadableStream<Uint8Array> | null = bodyFor();
+    const remaining = Math.max(1_000, deadline - Date.now());
+    const signal = AbortSignal.timeout(Math.min(timeoutMs, remaining));
+    let credential: { apiKey: string } | null = null;
     try {
+      // Cooldown/model-block aware key rotation, like the chat cascade — also
+      // for native pass-throughs (P2-R2: the first credential used to be used
+      // even while cooled down).
+      credential = await selectCredentialForAttempt(
+        c.env,
+        providerId,
+        upstream,
+        triedKeys,
+        options.keyStrategy ?? "priority",
+      );
+      if (!credential) continue;
       let response: Response;
       if (isNative) {
-        const native = await forwardNative(c.env, adminCfg, providerId, upstream, path, requestBody, headers, signal);
+        const native = await forwardNative(
+          c.env,
+          adminCfg,
+          providerId,
+          upstream,
+          path,
+          requestBody,
+          headers,
+          signal,
+          credential,
+        );
         if (!native) continue;
         response = native;
       } else {
-        const credential = (await getProviderCredentials(c.env, providerId))[0];
-        if (!credential) continue;
         const { relayUrl, upstreamProxyUrl } = resolveRequestProxy(adminCfg, providerId, credential);
-        const text = requestBody ? await new Response(requestBody).text() : "{}";
-        const chat = JSON.parse(text) as ChatCompletionRequest;
+        // Buffer first: a full read of the attempt's branch leaves it complete,
+        // so the next key's replay (which drains it) starts from clean bytes.
+        const chat = JSON.parse(bodyText ?? "{}") as ChatCompletionRequest;
         response = await executeProviderRequest({
           request: { ...chat, model: `${providerId}/${upstream}` },
           env: c.env,
@@ -656,6 +703,9 @@ export async function dispatchRoutedTargets(
       }
       if (response.status === 429) {
         coolDown(providerId, upstream, retryAfterSeconds(response.headers));
+        // Also stop other isolates picking the same key for an hour; the next
+        // target may use a different one.
+        await markKeyRateLimited(c.env, credential?.apiKey ?? "", 60);
         lastResponse = response;
         continue;
       }
@@ -664,6 +714,12 @@ export async function dispatchRoutedTargets(
         continue;
       }
       if (isTargetScopeStatus(response.status)) {
+        // A dead key / model-for-this-key is retried on the provider's NEXT key
+        // before moving on (chat does the same); the outer loop then continues.
+        if (credential?.apiKey && (response.status === 401 || response.status === 403)) {
+          triedKeys.add(credential.apiKey);
+          continue;
+        }
         lastResponse = response;
         continue;
       }
@@ -672,7 +728,8 @@ export async function dispatchRoutedTargets(
       }
       return withRouteHeaders(response, corsHeaders(options.requestId), route);
     } catch {
-      continue;
+      continue targetLoop;
+    }
     }
   }
   return lastResponse
