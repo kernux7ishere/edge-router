@@ -49,6 +49,7 @@ import type { EnvBindings } from "@/types/provider";
 import { getCircuitStatus, resetCircuit } from "@/routing/circuitBreaker";
 import { getStaticCatalog, listAllAvailableModels } from "@/config/modelRegistry";
 import { buildModelsUrl, normalizeProviderId } from "@/config/providerAliases";
+import { EGRESS_REGIONS, isEgressRegion, isEgressMode, resolveEgress } from "@/routing/egress";
 import {
   SEARCH_PROVIDERS,
   SEARCH_PROVIDER_ORDER,
@@ -238,6 +239,21 @@ adminRouter.get("/config", async (c) => {
   }
 });
 
+/**
+ * The provider's effective egress route for the dashboard: the stored setting
+ * or the historical default, plus the regions the picker offers.
+ */
+function egressView(cfg: AdminConfig, id: string) {
+  const ps = cfg.providerSettings?.[id];
+  const effective = resolveEgress(id, ps ? { mode: ps.egressMode, region: ps.egressRegion } : undefined);
+  return {
+    mode: ps?.egressMode ?? null,
+    region: ps?.egressRegion ?? null,
+    effective,
+    regions: EGRESS_REGIONS,
+  };
+}
+
 async function buildConfigResponse(c: any) {
   const cfg = await getAdminConfig(c.env);
 
@@ -264,6 +280,7 @@ async function buildConfigResponse(c: any) {
         isBuiltIn: true,
         enabled: state,
         keyStrategy: cfg.providerSettings?.[id]?.keyStrategy ?? "priority",
+        egress: egressView(cfg, id),
         baseUrl: effectiveBaseUrl,
         defaultBaseUrl: staticCfg.baseUrl || "",
         hasCustomEndpoint: Boolean(customBaseUrl),
@@ -336,6 +353,7 @@ async function buildConfigResponse(c: any) {
         isBuiltIn: false,
         enabled: cfg.providerStates[id]?.enabled ?? true,
         keyStrategy: cfg.providerSettings?.[id]?.keyStrategy ?? "priority",
+        egress: egressView(cfg, id),
         baseUrl: customBaseUrl || cp.baseUrl,
         defaultBaseUrl: cp.baseUrl,
         hasCustomEndpoint: Boolean(customBaseUrl),
@@ -474,6 +492,88 @@ adminRouter.post("/providers/:id/toggle", async (c) => {
 });
 
 const KEY_STRATEGIES = new Set(["priority", "round-robin", "random", "least-used"]);
+
+/**
+ * GET /providers/:id — one provider entry, built by the same code as
+ * `/api/admin/config` so both views can never disagree (404 for an id that is
+ * neither built in nor a custom provider).
+ */
+adminRouter.get("/providers/:id", async (c) => {
+  const id = normalizeProviderId(c.req.param("id"));
+  const cfg = await getAdminConfig(c.env);
+  const known = Object.prototype.hasOwnProperty.call(PROVIDER_REGISTRY, id) || Boolean(cfg.customProviders?.[id]);
+  if (!known) {
+    return c.json({ error: { message: `Provider "${id}" not found.`, type: "not_found", code: "provider_not_found" } }, 404);
+  }
+  const full = (await buildConfigResponse(c)) as unknown as { providers: Array<{ id: string }> };
+  const provider = full.providers.find((p) => p.id === id);
+  if (!provider) {
+    return c.json({ error: { message: `Provider "${id}" not found.`, type: "not_found", code: "provider_not_found" } }, 404);
+  }
+  return c.json(provider);
+});
+
+/**
+ * POST /providers/:id/egress — where this provider reaches the internet.
+ *
+ * Body: `{ mode: "direct" | "do", region?: <location hint> }`. `null`/absent
+ * mode clears the setting and restores the historical default (`gemini` → DO
+ * in `wnam`, every other provider → direct). The region only applies to "do"
+ * and must be a Cloudflare Durable Object location hint; anything else is a
+ * 400 so a typo cannot silently move a provider to the wrong place.
+ */
+adminRouter.post("/providers/:id/egress", async (c) => {
+  const id = normalizeProviderId(c.req.param("id"));
+  const parsed = await readBodyStrict(c);
+  if (!parsed.ok) return parsed.response;
+  const body = parsed.body as { mode?: unknown; region?: unknown; clear?: unknown };
+  const clear = body.clear === true || body.mode === null || body.mode === undefined;
+  const mode = clear ? undefined : body.mode;
+  if (!clear && !isEgressMode(mode)) {
+    return c.json(
+      { error: { message: 'mode must be "direct" or "do"', type: "validation", code: "invalid_egress_mode" } },
+      400,
+    );
+  }
+  const rawRegion = typeof body.region === "string" ? body.region.trim() : "";
+  const region = clear || rawRegion === "" ? undefined : rawRegion;
+  // A region without the DO is meaningless; reject instead of storing a value
+  // that would be ignored.
+  if (region !== undefined && mode !== "do") {
+    return c.json(
+      { error: { message: 'region only applies when mode is "do"', type: "validation", code: "egress_region_requires_do" } },
+      400,
+    );
+  }
+  if (region !== undefined && !isEgressRegion(region)) {
+    return c.json(
+      {
+        error: {
+          message: `Invalid egress region "${region}". Valid regions: ${EGRESS_REGIONS.join(", ")}.`,
+          type: "validation",
+          code: "invalid_egress_region",
+          regions: EGRESS_REGIONS,
+        },
+      },
+      400,
+    );
+  }
+  const cfg = await mutateAdminConfig(c.env, (next) => {
+    if (!next.providerSettings) next.providerSettings = {};
+    const current = { ...(next.providerSettings[id] || {}) };
+    if (clear) {
+      delete current.egressMode;
+      delete current.egressRegion;
+    } else {
+      current.egressMode = mode as "direct" | "do";
+      if (region === undefined) delete current.egressRegion;
+      else current.egressRegion = region;
+    }
+    if (Object.keys(current).length === 0) delete next.providerSettings[id];
+    else next.providerSettings[id] = current;
+  });
+  return c.json({ ok: true, id, egress: egressView(cfg, id) });
+});
 
 adminRouter.post("/providers/:id/key-strategy", async (c) => {
   const id = normalizeProviderId(c.req.param("id"));
