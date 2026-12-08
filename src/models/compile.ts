@@ -127,7 +127,7 @@ export const LIST_ENDPOINTS = ["all", "chat", "embedding", "image", "stt", "tts"
 export type ListEndpoint = (typeof LIST_ENDPOINTS)[number];
 
 /** The default list hides decision/rerank (they would clutter chat UIs). */
-const LIST_BITS: Record<ListEndpoint, number> = {
+export const LIST_BITS: Record<ListEndpoint, number> = {
   all: KIND.CHAT | KIND.EMBEDDING | KIND.IMAGE | KIND.STT | KIND.TTS,
   chat: KIND.CHAT,
   embedding: KIND.EMBEDDING,
