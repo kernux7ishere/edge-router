@@ -9,63 +9,130 @@
  */
 
 /**
+ * Locates a TOP-LEVEL object member of `text` (a linear, depth-aware scan):
+ * strings are skipped, so a `"model"` inside a message's content or inside a
+ * nested object is never matched. Returns the value span of the first match
+ * (for string values) and/or the last boolean flag value.
+ */
+export interface TopLevelScan {
+  /** Span of the first top-level string value for `stringKey` (inside the quotes). */
+  stringSpan?: { valueStart: number; valueEnd: number };
+  /** Last top-level boolean value for `boolKey`. */
+  flag?: boolean;
+}
+
+export function scanTopLevel(text: string, stringKey?: string, boolKey?: string): TopLevelScan {
+  const out: TopLevelScan = {};
+  let depth = 0;
+  let inString = false;
+  let escape = false;
+  let keyStart = -1;
+  let i = 0;
+  while (i < text.length) {
+    const ch = text[i];
+    if (inString) {
+      if (escape) {
+        escape = false;
+      } else if (ch === "\\") {
+        escape = true;
+      } else if (ch === "\"") {
+        inString = false;
+        if (keyStart >= 0 && depth === 1) {
+          const key = text.slice(keyStart, i);
+          if (key === stringKey && !out.stringSpan) {
+            let cursor = i + 1;
+            while (cursor < text.length && /\s/.test(text[cursor])) cursor++;
+            if (cursor < text.length && text[cursor] === ":") {
+              cursor++;
+              while (cursor < text.length && /\s/.test(text[cursor])) cursor++;
+              if (cursor < text.length && text[cursor] === "\"") {
+                const end = rawStringEnd(text, cursor);
+                if (end >= 0) out.stringSpan = { valueStart: cursor + 1, valueEnd: end };
+              }
+            }
+          } else if (key === boolKey) {
+            let cursor = i + 1;
+            while (cursor < text.length && /\s/.test(text[cursor])) cursor++;
+            if (cursor < text.length && text[cursor] === ":") {
+              cursor++;
+              while (cursor < text.length && /\s/.test(text[cursor])) cursor++;
+              if (text.startsWith("true", cursor)) out.flag = true;
+              else if (text.startsWith("false", cursor)) out.flag = false;
+            }
+          }
+        }
+        keyStart = -1;
+      }
+      i++;
+      continue;
+    }
+    if (ch === "\"") {
+      inString = true;
+      keyStart = i + 1;
+    } else if (ch === "{" || ch === "[") {
+      depth++;
+    } else if (ch === "}" || ch === "]") {
+      depth--;
+    }
+    i++;
+  }
+  return out;
+}
+
+/** End quote index of the string opened at `start` (-1 when it never closes). */
+function rawStringEnd(text: string, start: number): number {
+  let i = start + 1;
+  while (i < text.length) {
+    if (text[i] === "\\") {
+      i += 2;
+      continue;
+    }
+    if (text[i] === "\"") return i;
+    i++;
+  }
+  return -1;
+}
+
+/**
  * Extracts the top-level `model` and `stream` fields from a raw JSON object
- * string without parsing the whole payload.
+ * string without parsing the whole payload (P1-R9: the scan is depth-aware, so
+ * a `"model"`/`"stream"` inside message content is never picked).
  *
- * Scans the leading `{...}` until the `messages`/`tools` array would begin, so
- * it stays bounded for huge bodies. Returns null if the shape is unexpected
- * (caller then falls back to a normal parse).
+ * Scans the head of the body; returns null if the shape is unexpected (caller
+ * then falls back to a normal parse).
  */
 export function peekRequestMeta(raw: string): { model?: string; stream?: boolean } | null {
   // Bound the scan: top-level scalar fields precede the big arrays in every
   // OpenAI-compatible body we generate or accept from clients.
   const head = raw.slice(0, 4096);
-  const modelMatch = /"model"\s*:\s*"((?:[^"\\]|\\.)*)"/.exec(head);
-  const streamMatch = /"stream"\s*:\s*(true|false)/.exec(head);
-
-  // basic sanity: it must look like an object
   if (!head.trimStart().startsWith("{")) return null;
-  if (!modelMatch) return null;
+  const scan = scanTopLevel(head, "model");
+  if (!scan.stringSpan) return null;
 
-  let model: string | undefined;
+  const { valueStart, valueEnd } = scan.stringSpan;
+  let model: string;
   try {
-    model = JSON.parse(`"${modelMatch[1]}"`);
+    model = JSON.parse(`"${head.slice(valueStart, valueEnd)}"`) as string;
   } catch {
-    model = modelMatch[1];
+    model = head.slice(valueStart, valueEnd);
   }
-
-  let stream: boolean | undefined;
-  if (streamMatch) stream = streamMatch[1] === "true";
-  return { model, stream };
+  return { model, stream: scanTopLevel(head, undefined, "stream").flag };
 }
 
 /**
  * Rewrites the top-level `"model"` value in a raw JSON body, leaving the rest
  * byte-for-byte intact. Returns null when no top-level model field is found
- * (caller should fall back to a full re-serialize).
+ * (caller should fall back to a full re-serialize). P1-R9: the span comes from
+ * the depth-aware scan, so a `"model":"x"` inside a message (or a nested
+ * object) is never spliced.
  */
 export function rewriteRawModel(raw: string, model: string): string | null {
-  // Find the first top-level "model" key. It precedes `messages` in practice;
-  // the 4096-char window keeps this O(1) for large payloads.
-  const head = raw.slice(0, 4096);
-  const idx = head.search(/"model"\s*:\s*"/);
-  if (idx === -1) return null;
-
-  const valueStart = head.indexOf('"', head.indexOf(":", idx)) + 1;
-  // Walk the (escaped) string literal to its closing quote.
-  let i = valueStart;
-  while (i < head.length) {
-    const ch = head[i];
-    if (ch === "\\") {
-      i += 2;
-      continue;
-    }
-    if (ch === '"') break;
-    i++;
-  }
-  if (i >= head.length) return null;
+  // Top-level scalars precede `messages` in practice; the bounded window keeps
+  // this O(1) for large payloads.
+  const span = scanTopLevel(raw.slice(0, 4096), "model").stringSpan;
+  if (!span) return null;
   const escaped = JSON.stringify(model).slice(1, -1);
-  return raw.slice(0, valueStart) + escaped + raw.slice(i);
+  return raw.slice(0, span.valueStart) + escaped + raw.slice(span.valueEnd);
 }
 
 /**

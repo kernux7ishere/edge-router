@@ -56,6 +56,8 @@ export interface ConnectionQuotaResult {
   message?: string;
   error?: string;
   fetchedAt: string;
+  /** Set when the probe was cut off by the handler's total deadline (P1-C6). */
+  timedOut?: boolean;
 }
 
 const QUOTA_SUPPORTED_PROVIDERS = new Set([
@@ -650,10 +652,14 @@ export async function listQuotaConnections(env: EnvBindings): Promise<QuotaConne
   return results;
 }
 
+/** Per-connection probe budget of `GET /quotas` (bounds worst-case handler time). */
+export const QUOTA_PROBE_TIMEOUT_MS = 8_000;
+
 export async function fetchConnectionQuota(
   env: EnvBindings,
   providerId: string,
-  target: { index?: number; id?: string }
+  target: { index?: number; id?: string },
+  options: { timeoutMs?: number } = {},
 ): Promise<ConnectionQuotaResult> {
   const normId = normalizeProviderId(providerId);
   const cfg = await getAdminConfig(env);
@@ -683,73 +689,435 @@ export async function fetchConnectionQuota(
     PROVIDER_REGISTRY[normId]?.baseUrl ||
     "";
 
-  try {
-    if (normId === "antigravity") {
-      const res = await fetchAntigravityQuota(env, cred, customBaseUrl);
-      return { connectionId, provider: normId, fetchedAt, ...res };
-    }
-    const extended = await fetchExtendedProviderQuota(env, normId, cred.apiKey);
-    if (extended) {
-      return { connectionId, provider: normId, fetchedAt, ...extended };
-    }
-    if (normId === "deepseek") {
-      const res = await fetchDeepseekQuota(cred.apiKey);
-      return { connectionId, provider: normId, fetchedAt, ...res };
-    }
-    if (normId === "openrouter") {
-      const res = await fetchOpenRouterQuota(cred.apiKey);
-      return { connectionId, provider: normId, fetchedAt, ...res };
-    }
-    if (normId === "gemini") {
-      const useBearer = isGoogleAiStudioKey(cred.apiKey);
-      const url = useBearer
-        ? "https://generativelanguage.googleapis.com/v1beta/openai/models"
-        : `https://generativelanguage.googleapis.com/v1beta/models?key=${encodeURIComponent(cred.apiKey)}`;
-      const res = await fetch(url, {
-        headers: useBearer ? { Authorization: `Bearer ${cred.apiKey}` } : {},
-        signal: AbortSignal.timeout(8000),
-      });
-      if (res.status === 401 || res.status === 403) {
+  const probe = (async (): Promise<ConnectionQuotaResult> => {
+    try {
+      if (normId === "antigravity") {
+        const res = await fetchAntigravityQuota(env, cred, customBaseUrl);
+        return { connectionId, provider: normId, fetchedAt, ...res };
+      }
+      const extended = await fetchExtendedProviderQuota(env, normId, cred.apiKey);
+      if (extended) {
+        return { connectionId, provider: normId, fetchedAt, ...extended };
+      }
+      if (normId === "deepseek") {
+        const res = await fetchDeepseekQuota(cred.apiKey);
+        return { connectionId, provider: normId, fetchedAt, ...res };
+      }
+      if (normId === "openrouter") {
+        const res = await fetchOpenRouterQuota(cred.apiKey);
+        return { connectionId, provider: normId, fetchedAt, ...res };
+      }
+      if (normId === "gemini") {
+        const useBearer = isGoogleAiStudioKey(cred.apiKey);
+        const url = useBearer
+          ? "https://generativelanguage.googleapis.com/v1beta/openai/models"
+          : `https://generativelanguage.googleapis.com/v1beta/models?key=${encodeURIComponent(cred.apiKey)}`;
+        const res = await fetch(url, {
+          headers: useBearer ? { Authorization: `Bearer ${cred.apiKey}` } : {},
+          signal: AbortSignal.timeout(8000),
+        });
+        if (res.status === 401 || res.status === 403) {
+          return {
+            connectionId,
+            provider: normId,
+            quotas: [],
+            quotaSupported: false,
+            error: `Authentication failed (${res.status})`,
+            fetchedAt,
+          };
+        }
         return {
           connectionId,
           provider: normId,
+          plan: "Google AI Studio",
           quotas: [],
           quotaSupported: false,
-          error: `Authentication failed (${res.status})`,
+          message: "Connected — Google AI Studio does not expose a quota API.",
           fetchedAt,
         };
       }
+      if (customBaseUrl && normId !== "cloudflare-ai") {
+        const res = await fetchOpenAICompatHeaderQuota(normId, cred.apiKey, customBaseUrl);
+        return { connectionId, provider: normId, fetchedAt, ...res };
+      }
+
       return {
         connectionId,
         provider: normId,
-        plan: "Google AI Studio",
         quotas: [],
         quotaSupported: false,
-        message: "Connected — Google AI Studio does not expose a quota API.",
+        message: `Quota API not available for ${normId}.`,
+        fetchedAt,
+      };
+    } catch (err: unknown) {
+      return {
+        connectionId,
+        provider: normId,
+        quotas: [],
+        quotaSupported: QUOTA_SUPPORTED_PROVIDERS.has(normId),
+        error: err instanceof Error ? err.message : String(err),
         fetchedAt,
       };
     }
-    if (customBaseUrl && normId !== "cloudflare-ai") {
-      const res = await fetchOpenAICompatHeaderQuota(normId, cred.apiKey, customBaseUrl);
-      return { connectionId, provider: normId, fetchedAt, ...res };
-    }
+  })();
 
-    return {
-      connectionId,
-      provider: normId,
-      quotas: [],
-      quotaSupported: false,
-      message: `Quota API not available for ${normId}.`,
-      fetchedAt,
-    };
-  } catch (err: unknown) {
-    return {
-      connectionId,
-      provider: normId,
-      quotas: [],
-      quotaSupported: QUOTA_SUPPORTED_PROVIDERS.has(normId),
-      error: err instanceof Error ? err.message : String(err),
-      fetchedAt,
-    };
+  const timeoutMs = options.timeoutMs ?? QUOTA_PROBE_TIMEOUT_MS;
+  if (!(timeoutMs > 0)) return probe;
+  // P1-C6: every probe is bounded. Individual upstream calls already carry
+  // AbortSignal timeouts, but chained calls (token -> models -> summary)
+  // multiplied them; one budget per connection keeps the handler deadline.
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const deadline = new Promise<ConnectionQuotaResult>((resolve) => {
+    timer = setTimeout(() => {
+      resolve({
+        connectionId,
+        provider: normId,
+        quotas: [],
+        quotaSupported: QUOTA_SUPPORTED_PROVIDERS.has(normId),
+        error: `Quota probe timed out after ${timeoutMs}ms`,
+        timedOut: true,
+        fetchedAt: new Date().toISOString(),
+      });
+    }, timeoutMs);
+  });
+  try {
+    return await Promise.race([probe, deadline]);
+  } finally {
+    if (timer) clearTimeout(timer);
   }
 }
+
+// ---------------------------------------------------------------------------
+// Cached quota reads (P1-C6)
+//
+// `GET /api/admin/quotas` probes every connection live; each probe is several
+// upstream calls (Antigravity: token + models + summary) that cost seconds and
+// real quota-budget on the provider side. A short TTL cache plus in-flight
+// dedup keeps a dashboard refresh (or two tabs) from re-probing the same key
+// within a minute, and successful reads are shared across isolates in KV.
+// ---------------------------------------------------------------------------
+
+/** KV-backed results are reused for this long (the dashboard refreshes ~60 s). */
+export const QUOTA_CACHE_TTL_MS = 90_000;
+/** Isolate-local results (including "no quota API" answers) live this long. */
+export const QUOTA_MEMO_TTL_MS = 90_000;
+const QUOTA_KV_CHECK_TTL_MS = 60_000;
+export interface QuotaListProbeResult {
+  connections: QuotaConnectionSummary[];
+  unsupported: QuotaConnectionSummary[];
+  /** Connections the pass did not get a live answer for (deadline). */
+  timedOut: boolean;
+}
+
+/**
+ * `GET /api/admin/quotas` body: lists the connections, live-probes the
+ * quota-capable ones with a cache, a concurrency cap and **one total
+ * deadline** covering the listing too (P1-C6). On deadline the static
+ * connection list is still answered, with a "retry" placeholder per row.
+ */
+export async function listAndProbeQuotas(
+  env: EnvBindings,
+  options: { concurrency?: number; deadlineMs?: number; force?: boolean; probeTimeoutMs?: number } = {},
+): Promise<QuotaListProbeResult> {
+  const deadlineMs = Math.max(1, options.deadlineMs ?? 12_000);
+  const started = Date.now();
+
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  // Shared-registry marker: readable from any copy of this module (spies).
+  const marker = Symbol.for("edge-router.quota-probe-timeout");
+  const isTimeoutMarker = (value: unknown): boolean =>
+    typeof value === "symbol" && value === marker;
+  const deadline = new Promise<typeof QUOTA_TIMEOUT>((resolve) => {
+    timer = setTimeout(() => resolve(QUOTA_TIMEOUT), deadlineMs);
+  });
+
+  const all: QuotaConnectionSummary[] = [];
+  const work = (async (): Promise<QuotaListProbeResult> => {
+    all.push(...(await listQuotaConnections(env)));
+    const probed = await probeQuotaConnections(env, all, {
+      ...options,
+      // Whatever the listing consumed is no longer available to the probes.
+      deadlineMs: Math.max(1, deadlineMs - (Date.now() - started)),
+    });
+    const { supported, unsupported } = Array.isArray(probed)
+      ? partitionQuotaConnections(probed)
+      : partitionQuotaConnections(all.map((conn) => quotaDeadlineResult(conn)));
+    return { connections: supported, unsupported, timedOut: !Array.isArray(probed) };
+  })();
+
+  try {
+    const result = await Promise.race([work, deadline]);
+    if (result === QUOTA_TIMEOUT || isTimeoutMarker(result)) {
+      // Listing (or the pass) outlived the deadline: answer the static rows.
+      const { supported, unsupported } = partitionQuotaConnections(
+        all.map((conn) => quotaDeadlineResult(conn)),
+      );
+      return { connections: supported, unsupported, timedOut: true };
+    }
+    return result as QuotaListProbeResult;
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
+/** Marker returned by `probeQuotaConnections` when the total deadline hit. */
+export const QUOTA_TIMEOUT: unique symbol = Symbol.for("edge-router.quota-probe-timeout");
+export type QuotaProbeOutcome = QuotaConnectionSummary[] | typeof QUOTA_TIMEOUT;
+/** Upper bound of concurrent live probes per invocation. */
+export const QUOTA_PROBE_CONCURRENCY = 4;
+
+type QuotaResultPayload = Omit<ConnectionQuotaResult, "connectionId" | "provider" | "fetchedAt">;
+
+interface MemoEntry {
+  at: number;
+  result: ConnectionQuotaResult;
+}
+
+const quotaMemo = new Map<string, MemoEntry>();
+const quotaInflight = new Map<string, Promise<ConnectionQuotaResult>>();
+const quotaKvChecked = new Map<string, number>();
+
+/** Test helper: forget every cached/in-flight quota read. */
+export function resetQuotaCache(): void {
+  quotaMemo.clear();
+  quotaInflight.clear();
+  quotaKvChecked.clear();
+}
+
+function memoKey(providerId: string, target: { index?: number; id?: string }): string {
+  return `${providerId}:${target.id ?? (typeof target.index === "number" ? `idx_${target.index}` : "any")}`;
+}
+
+/** The cache is keyed by connection id; the KV blob is per provider. */
+function quotaKvKey(providerId: string): string {
+  return `quota_cache_v1:${providerId}`;
+}
+
+function ageMemoized(result: ConnectionQuotaResult, ageMs: number): ConnectionQuotaResult {
+  return {
+    ...result,
+    fetchedAt: new Date(Date.now() - Math.max(0, Math.min(ageMs, QUOTA_CACHE_TTL_MS))).toISOString(),
+  };
+}
+
+async function readKvQuotaCache(
+  env: EnvBindings,
+  providerId: string,
+  connectionId: string,
+): Promise<ConnectionQuotaResult | null> {
+  const kv = env.OMNI_CACHE;
+  if (!kv) return null;
+  const raw = await kv.get(quotaKvKey(providerId)).catch(() => null);
+  if (!raw) return null;
+  try {
+    const parsed = JSON.parse(raw) as {
+      fetchedAt?: number;
+      connections?: Record<string, QuotaResultPayload & { fetchedAt?: string | number }>;
+    };
+    const at = Number(parsed?.fetchedAt);
+    if (!Number.isFinite(at) || Date.now() - at > QUOTA_CACHE_TTL_MS) return null;
+    const entry = parsed.connections?.[connectionId];
+    if (!entry) return null;
+    const { fetchedAt: entryFetchedAt, ...payload } = entry;
+    return {
+      connectionId,
+      provider: providerId,
+      ...payload,
+      fetchedAt:
+        typeof entryFetchedAt === "string"
+          ? entryFetchedAt
+          : typeof entryFetchedAt === "number"
+            ? new Date(entryFetchedAt).toISOString()
+            : new Date(at).toISOString(),
+    };
+  } catch {
+    return null;
+  }
+}
+
+async function writeKvQuotaCache(
+  env: EnvBindings,
+  providerId: string,
+  connectionId: string,
+  result: ConnectionQuotaResult,
+): Promise<void> {
+  const kv = env.OMNI_CACHE;
+  if (!kv || result.error) return;
+  const raw = await kv.get(quotaKvKey(providerId)).catch(() => null);
+  let connections: Record<string, unknown> = {};
+  if (raw) {
+    try {
+      const parsed = JSON.parse(raw) as { fetchedAt?: number; connections?: Record<string, unknown> };
+      connections = parsed.connections || {};
+    } catch {
+      connections = {};
+    }
+  }
+  const { connectionId: _id, provider: _provider, fetchedAt, ...payload } = result;
+  connections[connectionId] = { ...payload, fetchedAt };
+  const now = Date.now();
+  await kv
+    .put(
+      quotaKvKey(providerId),
+      JSON.stringify({ fetchedAt: now, connections }),
+      { expirationTtl: Math.max(1, Math.ceil(QUOTA_CACHE_TTL_MS / 1000) * 2) },
+    )
+    .catch(() => {});
+}
+
+/**
+ * Like `fetchConnectionQuota`, but served from a short-lived cache:
+ *  1. isolate memo (< 90 s) — no KV, no upstream;
+ *  2. in-flight dedup — concurrent callers share one probe;
+ *  3. KV cache shared across isolates (< 90 s), checked at most once per
+ *     provider per 60 s so a burst does not cost a KV read each;
+ *  4. a live probe, whose successful result is memoized and written to KV.
+ * Pass `{ force: true }` (manual refresh) to bypass all of it.
+ */
+export async function fetchConnectionQuotaCached(
+  env: EnvBindings,
+  providerId: string,
+  target: { index?: number; id?: string },
+  options: { force?: boolean; timeoutMs?: number } = {},
+): Promise<ConnectionQuotaResult> {
+  const normId = normalizeProviderId(providerId);
+  const key = memoKey(normId, target);
+  const now = Date.now();
+
+  if (!options.force) {
+    const hit = quotaMemo.get(key);
+    if (hit && now - hit.at < QUOTA_MEMO_TTL_MS) return ageMemoized(hit.result, now - hit.at);
+  }
+  const inflight = quotaInflight.get(key);
+  if (inflight) return inflight;
+
+  const run = (async (): Promise<ConnectionQuotaResult> => {
+    // Resolving the connection id is a cheap stored-credential read.
+    let connectionId = "";
+    if (!options.force) {
+      const stored = await getStoredProviderCredentials(env, normId).catch(() => []);
+      const idx =
+        typeof target.index === "number" && target.index >= 0 && target.index < stored.length
+          ? target.index
+          : stored.findIndex((c, i) => c.id === target.id || `idx_${i}` === target.id);
+      if (idx === -1) {
+        // Unknown connection: let the real fetch report "Connection not found".
+        return fetchConnectionQuota(env, normId, target);
+      }
+      connectionId = `${normId}:${stored[idx].id || `idx_${idx}`}`;
+
+      if (now - (quotaKvChecked.get(normId) ?? 0) >= QUOTA_KV_CHECK_TTL_MS) {
+        quotaKvChecked.set(normId, now);
+        const cached = await readKvQuotaCache(env, normId, connectionId);
+        if (cached) {
+          quotaMemo.set(key, { at: Date.now(), result: cached });
+          return cached;
+        }
+      }
+    }
+
+    // Per-connection probe budget: one slow upstream cannot outlive the
+    // handler deadline of `GET /quotas` (P1-C6).
+    const result = await fetchConnectionQuota(env, normId, target, {
+      timeoutMs: options.timeoutMs ?? QUOTA_PROBE_TIMEOUT_MS,
+    });
+    quotaMemo.set(key, { at: Date.now(), result });
+    if (!result.error) {
+      void writeKvQuotaCache(env, normId, result.connectionId, result).catch(() => {});
+    }
+    return result;
+  })();
+
+  quotaInflight.set(key, run);
+  try {
+    return await run;
+  } finally {
+    quotaInflight.delete(key);
+  }
+}
+
+/** Runs `worker` over `items` with at most `limit` calls in flight. */
+async function runWithConcurrency<T, R>(
+  items: T[],
+  limit: number,
+  worker: (item: T) => Promise<R>,
+): Promise<R[]> {
+  const results = new Array<R>(items.length);
+  let next = 0;
+  const runners = Array.from({ length: Math.max(1, Math.min(limit, items.length)) }, async () => {
+    for (;;) {
+      const index = next++;
+      if (index >= items.length) return;
+      results[index] = await worker(items[index]);
+    }
+  });
+  await Promise.all(runners);
+  return results;
+}
+
+/** Placeholder answer for a connection whose probe ran out of the handler deadline. */
+export function quotaDeadlineResult(conn: QuotaConnectionSummary): QuotaConnectionSummary {
+  return {
+    ...conn,
+    quotas: [],
+    quotaSupported: false,
+    message: "Quota check timed out for this connection — refresh to retry.",
+  };
+}
+
+/**
+ * Live-probes the quota-capable connections with a concurrency cap and a total
+ * deadline (P1-C6). Connections that do not finish in time answer with
+ * `quotaDeadlineResult` instead of hanging the whole dashboard.
+ */
+export async function probeQuotaConnections(
+  env: EnvBindings,
+  connections: QuotaConnectionSummary[],
+  options: { concurrency?: number; deadlineMs?: number; force?: boolean; probeTimeoutMs?: number } = {},
+): Promise<QuotaProbeOutcome> {
+  const concurrency = Math.max(1, options.concurrency ?? QUOTA_PROBE_CONCURRENCY);
+  const deadlineMs = Math.max(1, options.deadlineMs ?? 12_000);
+  const probeTimeoutMs = Math.max(1, Math.min(options.probeTimeoutMs ?? QUOTA_PROBE_TIMEOUT_MS, deadlineMs));
+
+  const probes = connections.map(async (conn) => {
+    if (!conn.quotaSupported) return conn;
+    try {
+      const result = await fetchConnectionQuotaCached(
+        env,
+        conn.provider,
+        { index: conn.index, id: conn.connectionId },
+        { force: options.force, timeoutMs: probeTimeoutMs },
+      );
+      return {
+        ...conn,
+        quotas: result.quotas || [],
+        plan: result.plan,
+        quotaSupported: result.quotaSupported !== false,
+        error: result.error,
+        message: result.message,
+      };
+    } catch (err) {
+      return { ...conn, quotas: [], error: err instanceof Error ? err.message : String(err) };
+    }
+  });
+
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const deadline = new Promise<typeof QUOTA_TIMEOUT>((resolve) => {
+    timer = setTimeout(() => resolve(QUOTA_TIMEOUT), deadlineMs);
+  });
+  try {
+    const completed = await Promise.race([
+      runWithConcurrency(probes, concurrency, (p) => p),
+      deadline,
+    ]);
+    // A spy on this module makes `QUOTA_TIMEOUT` a different binding inside the
+    // test; recognise the shared registry symbol either way.
+    const timedOut =
+      completed === QUOTA_TIMEOUT ||
+      (typeof completed === "symbol" && completed === Symbol.for("edge-router.quota-probe-timeout"));
+    return timedOut ? QUOTA_TIMEOUT : (completed as QuotaConnectionSummary[]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+

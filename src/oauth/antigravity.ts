@@ -314,7 +314,15 @@ function extractProjectId(data: any): string {
 export async function getValidAntigravityAccessToken(
   env: EnvBindings,
   preselected?: { apiKey: string },
-  egress?: AntigravityEgress
+  egress?: AntigravityEgress,
+  options: {
+    /**
+     * Never write to KV (status reads). A cached access token is still used;
+     * otherwise the token is refreshed live without being cached. Project
+     * discovery (which can create/onboard a project) is skipped in this mode.
+     */
+    readOnly?: boolean;
+  } = {},
 ): Promise<{ accessToken: string; projectId: string }> {
   const { clientId, clientSecret } = await getAntigravityOAuthCredentials(env);
 
@@ -364,11 +372,13 @@ export async function getValidAntigravityAccessToken(
       clientSecret || env.ANTIGRAVITY_CLIENT_SECRET,
       resolvedEgress
     );
-    if (!projectId) {
+    if (!projectId && !options.readOnly) {
       projectId = await discoverCompanionProject(renewed.access_token, resolvedEgress).catch(() => "");
     }
 
-    await env.OMNI_CACHE.put(cacheKey, renewed.access_token, { expirationTtl: 3000 });
+    if (!options.readOnly) {
+      await env.OMNI_CACHE.put(cacheKey, renewed.access_token, { expirationTtl: 3000 });
+    }
     return { accessToken: renewed.access_token, projectId };
   }
 
@@ -378,7 +388,7 @@ export async function getValidAntigravityAccessToken(
     clientSecret || env.ANTIGRAVITY_CLIENT_SECRET,
     resolvedEgress
   );
-  if (!projectId) {
+  if (!projectId && !options.readOnly) {
     projectId = await discoverCompanionProject(renewed.access_token, resolvedEgress).catch(() => "");
   }
   return { accessToken: renewed.access_token, projectId };
@@ -432,7 +442,17 @@ export async function upsertAntigravityAccount(
   await setStoredProviderCredentials(env, "antigravity", updated);
 }
 
-export async function listAntigravityAccounts(env: EnvBindings): Promise<AntigravityAccountSummary[]> {
+/**
+ * Lists the connected Antigravity accounts.
+ *
+ * `persist: false` (status reads) keeps this a pure read: emails resolved live
+ * are returned but never written back to KV (P2: a GET must not write).
+ */
+export async function listAntigravityAccounts(
+  env: EnvBindings,
+  options: { persist?: boolean } = {},
+): Promise<AntigravityAccountSummary[]> {
+  const persist = options.persist !== false;
   const creds = await getStoredProviderCredentials(env, "antigravity");
   if (creds.length === 0) return [];
 
@@ -447,7 +467,9 @@ export async function listAntigravityAccounts(env: EnvBindings): Promise<Antigra
 
     if (!email && parsed.refreshToken) {
       try {
-        const tok = await getValidAntigravityAccessToken(env, { apiKey: creds[i].apiKey });
+        const tok = await getValidAntigravityAccessToken(env, { apiKey: creds[i].apiKey }, undefined, {
+          readOnly: !persist,
+        });
         const resolved = await fetchGoogleUserEmail(
           tok.accessToken,
           resolveAntigravityEgress(env, creds[i].apiKey)
@@ -483,7 +505,9 @@ export async function listAntigravityAccounts(env: EnvBindings): Promise<Antigra
   }
 
   if (dirty) {
-    await setStoredProviderCredentials(env, "antigravity", updatedCreds).catch(() => {});
+    if (persist) {
+      await setStoredProviderCredentials(env, "antigravity", updatedCreds).catch(() => {});
+    }
   }
 
   return summaries;

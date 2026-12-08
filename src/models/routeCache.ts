@@ -17,6 +17,7 @@ import {
   LIST_ENDPOINTS,
   LIST_PREFIX,
   ROUTE_PREFIX,
+  routeTargetKind,
   type CompiledRoute,
   type ListEndpoint,
 } from "./compile";
@@ -209,6 +210,180 @@ export async function buildModelsBodyForKinds(
   return `{"object":"list","data":[${data}]}`;
 }
 
+// --- per-principal model lists (P1-R1) ---------------------------------------
+
+/** One entry of a compiled route fragment (only the fields the filter reads). */
+interface FragmentInfo {
+  id: string;
+  kind: number;
+}
+
+function parseFragment(frag: string): FragmentInfo | null {
+  const idAt = frag.indexOf('"id":"');
+  if (idAt < 0) return null;
+  const from = idAt + 6;
+  const idEnd = frag.indexOf('"', from);
+  if (idEnd < 0) return null;
+  const kindAt = frag.indexOf('"kind":');
+  let kind = 0;
+  if (kindAt >= 0) {
+    const kindEnd = frag.indexOf(",", kindAt + 7);
+    const parsed = Number(frag.slice(kindAt + 7, kindEnd < 0 ? frag.length : kindEnd).replace(/[}\s]/g, ""));
+    if (Number.isFinite(parsed)) kind = parsed;
+  }
+  return { id: frag.slice(from, idEnd), kind };
+}
+
+/**
+ * Splits a fragment id into the provider + upstream it resolves to, using the
+ * pinned target order (a bare id maps to its first *allowed* target).
+ */
+function resolveFragmentTargets(
+  id: string,
+  pinned: Map<string, Array<[string, string]>>,
+  allow: (provider: string, upstream: string) => boolean,
+  pinnedProviders: Set<string> = new Set(),
+): string | null {
+  if (pinned.has(id) && !pinnedProviders.has(id)) {
+    // A bare name: it resolves to its group's targets, so it is allowed when
+    // ANY member is (the read path's pick then only dispatches allowed ones).
+    for (const [provider, upstream] of pinned.get(id) || []) {
+      if (allow(provider, upstream)) return provider;
+    }
+    return null;
+  }
+  const slash = id.indexOf("/");
+  if (slash > 0) {
+    // A pinned name (`provider/model`); ids with nested vendor segments use the
+    // FIRST segment as the provider (`river/deepseek-ai/x`).
+    const provider = id.slice(0, slash);
+    const upstream = id.slice(slash + 1);
+    return allow(provider, upstream) ? provider : null;
+  }
+  return null;
+}
+
+/**
+ * Filters the `/v1/models` fragments (or whole `{"object":"list","data":[…]}`)
+ * of a principal (P1-R1).
+ *
+ * The compiled lists contain every model plus one pinned `provider/model`
+ * fragment per target, so a restricted key is served by: keeping only the
+ * fragments that resolve to an allowed provider (allowlist + usable provider)
+ * and, when the list answers for several providers under a bare name, exposing
+ * only the pinned ids (a bare id would be ambiguous). Combos the key may use
+ * are prepended, as the legacy catalog does.
+ *
+ * Pure (no I/O): the caller supplies `allow(provider, upstream)`.
+ */
+export function filterCompiledModelsForPrincipal(
+  input: string,
+  options: {
+    allow: (provider: string, upstream: string) => boolean;
+    /** Called for a combo id; true when the key may use it. */
+    allowCombo?: (id: string) => boolean;
+    /** Enabled combos, in list order. */
+    combos?: Array<{ id: string; description?: string }>;
+    /** Applied when restricted; true hides a bare id served by several providers. */
+    restricted?: boolean;
+  },
+): string {
+  const body = input.trim();
+  // Accept either the stored array or an already built list body.
+  const isList = body.startsWith("{");
+  let entries: unknown;
+  try {
+    entries = JSON.parse(body || "[]") as unknown;
+  } catch {
+    return input;
+  }
+  const fragments: unknown[] = isList
+    ? Array.isArray((entries as { data?: unknown })?.data)
+      ? ((entries as { data: unknown[] }).data as unknown[])
+      : []
+    : Array.isArray(entries)
+      ? (entries as unknown[])
+      : [];
+  const text = (entry: unknown): string => {
+    if (typeof entry === "string") {
+      // Stored lists hold fragments twice-encoded ("[\"{\\\"id...\"]") only when a
+      // previous pass stringified them; accept both.
+      if (entry.trim().startsWith("{") || entry.trim().startsWith("[")) return entry;
+      try {
+        const once = JSON.parse(entry);
+        return typeof once === "string" ? once : JSON.stringify(once);
+      } catch {
+        return entry;
+      }
+    }
+    return JSON.stringify(entry);
+  };
+
+  const infos: Array<{ frag: string; info: FragmentInfo }> = [];
+  for (const entry of fragments) {
+    const frag = text(entry);
+    const info = parseFragment(frag);
+    if (info) infos.push({ frag, info });
+  }
+
+  // provider/model for every pinned fragment. The upstream may itself contain
+  // slashes (`river/deepseek-ai/x`), so its own last segment is the fallback.
+  const pinned = new Map<string, Array<[string, string]>>();
+  const pinnedProviders = new Set<string>();
+  for (const { info } of infos) {
+    const slash = info.id.indexOf("/");
+    if (slash <= 0) continue;
+    const provider = info.id.slice(0, slash);
+    const upstream = info.id.slice(slash + 1);
+    const lastSlash = info.id.lastIndexOf("/");
+    const keys = new Set([upstream, info.id.slice(lastSlash + 1)]);
+    for (const key of keys) {
+      const list = pinned.get(key) || [];
+      list.push([provider, upstream]);
+      pinned.set(key, list);
+    }
+    pinnedProviders.add(provider);
+  }
+
+  const resolved = new Map<string, string | null>();
+  const providersOf = new Map<string, Set<string>>();
+  for (const { info } of infos) {
+    const provider = resolveFragmentTargets(info.id, pinned, options.allow, pinnedProviders);
+    resolved.set(info.id, provider);
+    if (!provider) continue;
+    const hasSlash = info.id.includes("/");
+    const key = hasSlash ? info.id.slice(info.id.indexOf("/") + 1) : info.id;
+    const set = providersOf.get(key) || new Set<string>();
+    set.add(provider);
+    providersOf.set(key, set);
+  }
+
+  const out: string[] = [];
+  for (const { id, description } of options.combos || []) {
+    if (options.allowCombo && !options.allowCombo(id)) continue;
+    out.push(
+      `{"id":${JSON.stringify(id)},"object":"model","created":1710000000,"owned_by":"edgerouter-combos"${description ? `,"description":${JSON.stringify(description)}` : ""}}`,
+    );
+  }
+  for (const entry of fragments) {
+    const frag = text(entry);
+    const info = parseFragment(frag);
+    // An unparseable fragment cannot be checked: only an unrestricted caller
+    // sees it (fail closed for restricted keys).
+    if (!info) {
+      if (!options.restricted) out.push(frag);
+      continue;
+    }
+    if (!resolved.get(info.id)) continue;
+    const hasSlash = info.id.includes("/");
+    if (!hasSlash && options.restricted && (providersOf.get(info.id)?.size || 0) > 1) continue;
+    out.push(frag);
+  }
+  // Every entry is a JSON string (a serialized model object), exactly like the
+  // stored lists and `buildModelsBody`.
+  return `{"object":"list","data":[${out.map((frag) => JSON.stringify(frag)).join(",")}]}`;
+}
+
 /** Returns the ready `/v1/models` body for an endpoint (60 s isolate cache). */
 export async function getModelList(
   kv: DictKv | undefined,
@@ -322,17 +497,27 @@ export interface PickTargetOptions {
   now?: number;
   /** Include targets whose ctx is too small anyway (last resort). */
   allowOverflow?: boolean;
+  /**
+   * Endpoint bit of the request (R6). Only targets whose own kind covers it
+   * are eligible; 0 (or an unclassified target) keeps every target.
+   */
+  kind?: number;
 }
 
 /**
- * Chooses the targets to try, in order: skip cooled-down ones, drop ones whose
- * known ctx is clearly too small for the request, and — if that removes
- * everything — fall back to the largest-context target instead of failing.
+ * Chooses the targets to try, in order: keep only targets that can serve the
+ * endpoint (R6), skip cooled-down ones, drop ones whose own ctx (R7) is
+ * clearly too small for the request, and — if that removes everything — fall
+ * back to the largest-context target instead of failing.
  */
 export function pickTargets(route: CompiledRoute, options: PickTargetOptions = {}): Array<[string, string]> {
   const now = options.now ?? Date.now();
   const est = estimateTokens(options.contentLength || 0);
-  const all = route.t.filter(([p, u]) => !isCoolingDown(p, u, now));
+  const kind = options.kind ?? 0;
+  const all = route.t
+    .filter((target) => (kind === 0 ? true : (routeTargetKind(route, target) & kind) !== 0))
+    .map((target) => [target[0], target[1]] as [string, string])
+    .filter(([p, u]) => !isCoolingDown(p, u, now));
   if (all.length === 0) return [];
   if (est <= 0) return all;
 
@@ -346,8 +531,23 @@ export function pickTargets(route: CompiledRoute, options: PickTargetOptions = {
   return [[...all].sort((a, b) => targetCtx(route, b[0], b[1]) - targetCtx(route, a[0], a[1]))[0]];
 }
 
-function targetCtx(route: CompiledRoute, _provider: string, _upstream: string): number {
-  // Route-level `x` is the smallest ctx across targets (a safe lower bound).
+/**
+ * Context window of one target. R7: the route-level `x` is the smallest ctx of
+ * the WHOLE group, so using it for every target made the filter all-or-nothing
+ * (one small member dropped the large ones from the fallback too). A target's
+ * own ctx comes from the optional 4th element of its `t` entry; legacy routes
+ * (no per-target ctx) keep the route-level lower bound.
+ */
+function targetCtx(route: CompiledRoute, provider: string, upstream: string): number {
+  for (const target of route.t) {
+    if (target[0] !== provider || target[1] !== upstream) continue;
+    const own = (target as [string, string, number?, number?])[3];
+    // An explicit per-target ctx (even 0 = unknown) wins over the group-wide
+    // lower bound: the group bound would be the SMALLEST member's ctx, which is
+    // exactly the all-or-nothing behaviour R7 removes.
+    if (typeof own === "number") return own > 0 ? own : 0;
+    break;
+  }
   return route.x || 0;
 }
 
@@ -478,7 +678,7 @@ const CLOSE_BRACKET = 0x5d;
 const COLON = 0x3a;
 
 export type ModelScan =
-  | { kind: "found"; value: string }
+  | { kind: "found"; value: string; span: { valueStart: number; valueEnd: number } }
   | { kind: "incomplete" }
   | { kind: "none" };
 
@@ -491,20 +691,20 @@ export function scanModel(text: string): ModelScan {
   let i = 0;
 
   while (i < text.length) {
-    const code = text.charCodeAt(i);
+    const ch = text[i];
     if (inString) {
       if (escape) {
         escape = false;
-      } else if (code === BACKSLASH) {
+      } else if (ch === "\\") {
         escape = true;
-      } else if (code === QUOTE) {
+      } else if (ch === "\"") {
         inString = false;
         if (keyStart >= 0 && depth === 1 && i - keyStart === 5 && text.startsWith("model", keyStart)) {
           // After the key: `:` then a string value.
           let cursor = i + 1;
           while (cursor < text.length && /\s/.test(text[cursor])) cursor++;
           if (cursor >= text.length) return { kind: "incomplete" };
-          if (text.charCodeAt(cursor) !== COLON) {
+          if (text[cursor] !== ":") {
             keyStart = -1;
             i++;
             continue;
@@ -512,7 +712,7 @@ export function scanModel(text: string): ModelScan {
           cursor++;
           while (cursor < text.length && /\s/.test(text[cursor])) cursor++;
           if (cursor >= text.length) return { kind: "incomplete" };
-          if (text.charCodeAt(cursor) !== QUOTE) {
+          if (text[cursor] !== "\"") {
             keyStart = -1;
             i++;
             continue;
@@ -521,20 +721,22 @@ export function scanModel(text: string): ModelScan {
           let j = cursor + 1;
           let out = "";
           while (j < text.length) {
-            const ch = text[j];
-            if (ch === "\\") {
-              out += ch + (text[j + 1] ?? "");
+            const valueCh = text[j];
+            if (valueCh === "\\") {
+              out += valueCh + (text[j + 1] ?? "");
               j += 2;
               continue;
             }
-            if (ch === '"') {
+            if (valueCh === "\"") {
+              // `span` is relative to `text` (valueStart/End exclude the quotes).
+              const span = { valueStart: cursor + 1, valueEnd: j };
               try {
-                return { kind: "found", value: JSON.parse(`"${out}"`) as string };
+                return { kind: "found", value: JSON.parse(`"${out}"`) as string, span };
               } catch {
-                return { kind: "found", value: out };
+                return { kind: "found", value: out, span };
               }
             }
-            out += ch;
+            out += valueCh;
             j++;
           }
           return { kind: "incomplete" };
@@ -544,17 +746,94 @@ export function scanModel(text: string): ModelScan {
       i++;
       continue;
     }
-    if (code === QUOTE) {
+    if (ch === "\"") {
       inString = true;
       keyStart = i + 1;
-    } else if (code === OPEN_BRACE || code === OPEN_BRACKET) {
+    } else if (ch === "{" || ch === "[") {
       depth++;
-    } else if (code === CLOSE_BRACE || code === CLOSE_BRACKET) {
+    } else if (ch === "}" || ch === "]") {
       depth--;
     }
     i++;
   }
-  return inString ? { kind: "incomplete" } : { kind: "none" };
+  // An unterminated string at the window edge is "read more" only when this
+  // text IS the payload; a scanner window retries from the key itself.
+  return inString ? { kind: "none" } : { kind: "incomplete" };
+}
+
+/**
+ * Scans a text WINDOW that starts in the middle of a payload (e.g. the tail of
+ * a large request body). The shared scanner reports an unterminated string as
+ * "the string is cut", which is only right when the window IS the payload: a
+ * window start can coincidentally fall on the opening quote of `"model"` and
+ * would read the rest of the well-formed payload as one long string.
+ *
+ * The retry starts from the `"model"` key itself (the only key this scanner
+ * looks for): scanning from a key finds the member it belongs to without
+ * depending on the depth tracked before the window.
+ */
+export function scanModelWindow(text: string): ModelScan {
+  // One interpretation for a complete window.
+  if (isBalancedWindow(text, text.length)) return scanModel(text);
+
+  // The window may start inside a string (the tail of a large body starts in
+  // the middle of message content). An unterminated string at the end is then
+  // expected; every `"model"` key candidate is checked on its own instead of
+  // relying on the depth tracked before the window. The last candidate wins
+  // (the nested `"model"` of a later member never shadows the top-level one
+  // found earlier in a real body).
+  let found: Extract<ModelScan, { kind: "found" }> | null = null;
+  let from = 0;
+  while (true) {
+    const key = text.indexOf(KEY_MODEL, from);
+    if (key < 0) break;
+    from = key + KEY_MODEL.length;
+    if (key > 0 && text[key - 1] === "\\") continue;
+    let cursor = key + KEY_MODEL.length;
+    while (cursor < text.length && /\s/.test(text[cursor])) cursor++;
+    if (text[cursor] !== ":") continue;
+    cursor++;
+    while (cursor < text.length && /\s/.test(text[cursor])) cursor++;
+    if (text[cursor] !== "\"") continue;
+    const end = stringEndFrom(text, cursor);
+    if (end < 0) return { kind: "incomplete" };
+    let value: string;
+    try {
+      value = JSON.parse(text.slice(cursor, end + 1)) as string;
+    } catch {
+      value = text.slice(cursor + 1, end);
+    }
+    found = { kind: "found", value, span: { valueStart: cursor + 1, valueEnd: end } };
+    // The first candidate wins: later nested `"model"` keys of a body sit
+    // after the real top-level one.
+    break;
+  }
+  return found ?? (isBalancedWindow(text, text.length) ? scanModel(text) : { kind: "none" });
+}
+
+/** End index of the string whose opening quote is at `start` (-1 when cut). */
+function stringEndFrom(text: string, start: number): number {
+  let i = start + 1;
+  while (i < text.length) {
+    if (text[i] === "\\") {
+      i += 2;
+      continue;
+    }
+    if (text[i] === "\"") return i;
+    i++;
+  }
+  return -1;
+}
+
+/** True when every quote in `text` pairs up (no string runs off the end). */
+function isBalancedWindow(text: string, end: number): boolean {
+  let open = false;
+  for (let i = 0; i < end; i++) {
+    if (text[i] !== "\"") continue;
+    if (i > 0 && text[i - 1] === "\\") continue;
+    open = !open;
+  }
+  return !open;
 }
 
 /** Readers the peek drained to EOF or cancelled. */

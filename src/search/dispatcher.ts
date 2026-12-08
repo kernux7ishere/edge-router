@@ -95,29 +95,60 @@ export async function dispatchSearch(
   let results: SearchResultItem[] = [];
   let usedProvider = (requested || "auto").toLowerCase();
 
+  // P1-S15: a failing provider used to be logged and dropped, so an outage of
+  // every engine answered 200 with an empty list (indistinguishable from "no
+  // matches"). Failures are collected and surfaced now.
+  const errors: Array<{ provider: string; error: string }> = [];
+  let answered = false;
+  let attempted = 0;
+
   for (const providerId of order) {
     if (results.length > 0) break;
 
     try {
       const providerResults = await runProvider(providerId, req, env, adminCfg);
-      if (providerResults && providerResults.length > 0) {
+      if (providerResults === null) continue; // disabled / no key: not attempted
+      attempted++;
+      if (providerResults.length > 0) {
         results = providerResults;
         usedProvider = providerId;
+        answered = true;
       }
     } catch (err) {
+      attempted++;
+      const message = err instanceof Error ? err.message : String(err);
+      errors.push({ provider: providerId, error: message });
       console.warn(`[search] ${providerId} failed:`, err);
     }
   }
 
   const tookMs = Date.now() - startTime;
-
-  return {
+  const allFailed = !answered && errors.length > 0 && errors.length >= attempted;
+  const response: SearchResponse = {
     query: req.query,
     provider: usedProvider,
     took_ms: tookMs,
     results,
     total_results: results.length,
   };
+  if (allFailed) {
+    response.all_failed = true;
+    response.errors = errors;
+    // A provider that answered with zero results still proves the search ran;
+    // when none did, say so explicitly in the body.
+    response.error = `All search providers failed: ${errors.map((e) => `${e.provider}: ${e.error}`).join("; ")}`;
+  } else if (errors.length > 0) {
+    response.errors = errors;
+  }
+  return response;
+}
+
+/**
+ * The HTTP answer for a dispatch result: 502 when every provider failed
+ * (P1-S15), so a caller/monitor can tell an outage apart from "no results".
+ */
+export function searchResponseStatus(result: SearchResponse): Response {
+  return Response.json(result, { status: result.all_failed ? 502 : 200 });
 }
 
 /**

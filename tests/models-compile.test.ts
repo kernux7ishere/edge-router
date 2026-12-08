@@ -56,6 +56,7 @@ describe("namesForTarget", () => {
     expect(namesForTarget(target("river", "deepseek-ai/DeepSeek-V4.1-Flash"))).toEqual({
       pinned: "river/deepseek-ai/DeepSeek-V4.1-Flash",
       bare: "deepseek-v4.1-flash",
+      canon: "deepseek-v4.1-flash",
     });
     // The bare group keeps real variants apart.
     expect(namesForTarget(target("openrouter", "deepseek/deepseek-r1:free")).bare).toBe("deepseek-r1");
@@ -129,9 +130,11 @@ describe("compileTargets — routes and groups", () => {
     const route = JSON.parse(kv.data.get(`${ROUTE_PREFIX}vision-model`)!);
     expect(route.c).toBe(CAPS.TOOLS); // intersection
     expect(route.x).toBe(100000); // smallest known
+    // Each target carries its own kind + ctx (R6/R7); the route keeps the
+    // union kind and the smallest window.
     expect(route.t).toEqual([
-      ["acme", "vision-model"],
-      ["beta", "vision-model"],
+      ["acme", "vision-model", 1, 200000],
+      ["beta", "vision-model", 1, 100000],
     ]);
   });
 

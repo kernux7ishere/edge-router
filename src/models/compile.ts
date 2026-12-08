@@ -137,7 +137,12 @@ const LIST_BITS: Record<ListEndpoint, number> = {
 };
 
 export interface CompiledRoute {
-  /** Endpoint bitmask. */
+  /**
+   * Endpoint bitmask: the UNION of the targets' kinds (R6). A provider that
+   * classifies a model as chat and another that classifies it as embedding
+   * must both stay reachable, so the route is callable on either endpoint and
+   * the per-target kind (`t[n][2]`) decides who actually serves each call.
+   */
   k: number;
   /** Intersection of the targets' caps. */
   c: number;
@@ -145,8 +150,42 @@ export interface CompiledRoute {
   x: number;
   /** Fallback group key (the bare model name for pinned routes). */
   g: string;
-  /** Targets: [providerId, upstreamModelId]. */
-  t: Array<[string, string]>;
+  /**
+   * Targets: `[providerId, upstreamModelId, kind?, ctx?]`. The optional third
+   * element is the target's own endpoint kind (omitted when it equals the
+   * route kind, so single-kind routes keep its compact form); the optional
+   * fourth is its own context window (0/absent when unknown).
+   */
+  t: Array<[string, string] | [string, string, number] | [string, string, number, number]>;
+}
+
+/** The target's own kind, falling back to the route kind for legacy entries. */
+export function routeTargetKind(route: CompiledRoute, target: CompiledRoute["t"][number]): number {
+  const kind = target[2];
+  return typeof kind === "number" && kind > 0 ? kind : route.k;
+}
+
+/** Targets of the route that can serve `bit` (kind gate, R6). */
+export function routeTargetsForBit(route: CompiledRoute, bit: number): CompiledRoute["t"] {
+  if (bit === 0) return route.t;
+  return route.t.filter((target) => (routeTargetKind(route, target) & bit) !== 0);
+}
+
+/**
+ * Serialized target, in the compact form when its kind/ctx add nothing over
+ * the route-level values.
+ */
+function serializeTarget(
+  member: GroupMember,
+  routeKind: number,
+  kind: number,
+  ctx = 0,
+): CompiledRoute["t"][number] {
+  const kindPart = kind === routeKind ? undefined : kind;
+  if (typeof kindPart !== "number" && !(ctx > 0)) return [member.p, member.u];
+  // The kind slot is always explicit once the tuple grows (a per-target ctx
+  // that the route-level `x` cannot express).
+  return [member.p, member.u, kindPart ?? routeKind, ctx > 0 ? ctx : 0];
 }
 
 export interface ModelTargetInput {
@@ -159,6 +198,21 @@ export interface ModelTargetInput {
   discoveredCtx?: number;
   /** Context window from the model's catalog/docs (known: src <= family). */
   catalogCtx?: number;
+  /**
+   * Key of this target's `model:meta` entry, when it differs from the model's
+   * canonical id (the pinned `provider/model` name). Set by `pinnedTargetInput`
+   * so one provider's kind never decides the whole bare route.
+   */
+  baseKey?: string;
+}
+
+/**
+ * The target as the pinned route (`provider/model`) sees it: its kind override
+ * and its metadata live under its own key, while the bare fallback group keeps
+ * the canonical-id metadata of every member (R6).
+ */
+export function pinnedTargetInput(target: ModelTargetInput): ModelTargetInput {
+  return { ...target, baseKey: `${target.providerId}/${upstreamModelId(target)}`.toLowerCase() };
 }
 
 export interface CompileResult {
@@ -190,6 +244,96 @@ export interface CompileCounters {
 }
 
 const collator = new Intl.Collator("en");
+
+/** Identity of one compile input (provider + model id, kind key included). */
+function targetKey(target: ModelTargetInput): string {
+  return `${target.providerId}\u0000${target.modelId}\u0000${target.baseKey ?? ""}`;
+}
+
+/**
+ * Route of a group: the UNION of its targets' kinds (R6), each target keeping
+ * its own kind (`t[n][2]`) and ctx (`t[n][3]`).
+ */
+function buildRoute(
+  name: string,
+  members: GroupMember[],
+  meta: Map<string, ModelMeta>,
+  storedRaw?: string | null,
+): CompiledRoute | null {
+  const previous = parseRouteValue(storedRaw);
+  const entries = members.map((member) => {
+    // The member's OWN row first (a pinned override is private to it, R6).
+    const ownKey = meta.get(`${member.p}/${member.u}`);
+    if (ownKey) return { member, meta: ownKey };
+    const shared = meta.get(canonicalId(member.u, []));
+    if (shared) return { member, meta: shared };
+    // A member this pass did not classify (or that predates the pinned-key
+    // metadata) keeps the values its route entry had.
+    const before = previous?.t.find((entry) => entry[0] === member.p && entry[1] === member.u);
+    const kind = before?.[2];
+    if (typeof kind !== "number") return { member, meta: null as ModelMeta | null };
+    const ctx = before?.[3];
+    return { member, meta: { kind, caps: 0, ctx: typeof ctx === "number" ? ctx : 0, src: SRC.DEFAULT } };
+  });
+  if (entries.every((entry) => entry.meta === null)) return null;
+  const kinds = entries.map((entry) => entry.meta?.kind ?? 0);
+  const routeKind = routeKindFor(kinds);
+  const known = entries.filter((entry) => entry.meta).map((entry) => entry.meta!);
+  const isPinned = members.length === 1 && name.includes("/") && name.slice(name.indexOf("/") + 1) === members[0].u;
+  return {
+    k: routeKind,
+    c: intersectionCaps(known.map((m) => m.caps)),
+    x: smallestCtx(known.map((m) => m.ctx)),
+    g: isPinned ? routeGroup(name.slice(name.indexOf("/") + 1), []) : name,
+    t: entries.map((entry) => serializeTarget(entry.member, routeKind, entry.meta?.kind ?? 0, entry.meta?.ctx ?? 0)),
+  };
+}
+
+/** The stored route of a bare group (pre-pass values for members with no metadata). */
+function parseRouteValue(raw: string | null | undefined): CompiledRoute | null {
+  if (!raw) return null;
+  try {
+    const parsed = JSON.parse(raw) as CompiledRoute;
+    return parsed && typeof parsed.k === "number" && Array.isArray(parsed.t) ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+/** Route kind of a set of targets: the UNION of their kinds (R6). */
+export function routeKindFor(kinds: number[]): number {
+  return kinds.reduce((acc, kind) => acc | kind, 0);
+}
+
+/** The pinned route name (`provider/upstream`) of a compile input. */
+function pinnedRouteName(target: ModelTargetInput): string {
+  return `${target.providerId}/${upstreamModelId(target)}`;
+}
+
+/** The single member a pinned route name describes (`p`, `u` at the first `/`). */
+function pinnedMemberFor(name: string): GroupMember {
+  const slash = name.indexOf("/");
+  return slash < 0 ? { p: name, u: "" } : { p: name.slice(0, slash), u: name.slice(slash + 1) };
+}
+
+/**
+ * Metadata key of every pinned route built with its own kind metadata
+ * (`baseKey`). Kept in `model:meta` itself so no extra key/read is needed:
+ * a pinned route's kind entry also carries its bare group name in `pinned`.
+ */
+type PinnedMetaTuple = MetaTuple & { pinned?: string };
+
+async function readPinnedIndex(kv: DictKv | undefined): Promise<Map<string, string>> {
+  const out = new Map<string, string>();
+  if (!kv) return out;
+  const raw = await readMetaMapSafe(kv);
+  if (!raw) return out;
+  for (const [canon, tuple] of Object.entries(raw)) {
+    const pinned = (tuple as PinnedMetaTuple).pinned;
+    if (typeof pinned === "string" && pinned) out.set(pinned, canon);
+  }
+  return out;
+}
 
 const intersectionCaps = (caps: number[]): number =>
   caps.length === 0 ? 0 : caps.reduce((acc, value) => acc & value, caps[0]);
@@ -224,20 +368,26 @@ function metaKeyFor(
   input: ModelTargetInput,
   metas: Map<string, unknown>,
   lookup: Map<string, string>,
+  /** Override for the base key (`metaKeyForBare`); defaults to `canonicalId`. */
+  bareKey: string = canonicalId(upstreamModelId(input), []),
 ): string {
   const canon = metaCanonFor(input);
   if (!canon) return "";
   const provider = input.providerId.toLowerCase();
-  const exact = canonicalId(upstreamModelId(input), []).toLowerCase();
+  const exact = bareKey;
   const raw = upstreamModelId(input).toLowerCase();
+  // A pinned route with its own kind key (`target.baseKey`) records its key in
+  // ITSELF: it must neither claim nor block the case slot of the bare group, or
+  // the bare route would see a second variant without metadata (R6).
+  const slot = input.baseKey ? `base\u0000${exact}` : exact;
   // Same case as the canonical id (or the case a previous variant used): share.
-  if (raw === exact || lookup.get(exact) === raw) {
-    lookup.set(exact, lookup.get(exact) ?? raw);
+  if (raw === exact || lookup.get(slot) === raw) {
+    lookup.set(slot, lookup.get(slot) ?? raw);
     return exact;
   }
-  const current = lookup.get(exact);
+  const current = lookup.get(slot);
   if (current === undefined) {
-    lookup.set(exact, raw);
+    lookup.set(slot, raw);
     return exact;
   }
   let key = `${exact}~${provider}`;
@@ -249,12 +399,21 @@ function metaKeyFor(
   return key;
 }
 
-/** The callable names of one model: `provider/model` plus the bare group name. */
-export function namesForTarget(input: ModelTargetInput): { pinned: string; bare: string } {
+/**
+ * The callable names of one model: `provider/model` and the bare group name.
+ *
+ * R5: the bare fallback group uses the conservative `routeGroup`, not
+ * `canonicalId` — the latter strips version dates and quantization suffixes
+ * (`model-2026-01-01` vs `model-2026-02-01`, `-fp8` vs `-bf16`) and merged
+ * genuinely different variants into one fallback group. `canon` is the
+ * metadata key (`canonicalId`), still used for classification.
+ */
+export function namesForTarget(input: ModelTargetInput): { pinned: string; bare: string; canon: string } {
   const upstream = upstreamModelId(input);
   return {
-    pinned: `${input.providerId}/${upstream}`,
-    bare: canonicalId(upstream, []),
+    pinned: input.baseKey ? pinnedRouteName(input) : `${input.providerId}/${upstream}`,
+    bare: routeGroup(upstream, []),
+    canon: canonicalId(upstream, []),
   };
 }
 
@@ -371,6 +530,111 @@ function fragmentKind(frag: string): number {
   return Number.isFinite(value) ? value : 0;
 }
 
+/** What one target of a compile pass resolves to (kind/ctx per target, R6). */
+interface TargetResolution {
+  target: ModelTargetInput;
+  /** `model:meta` key of this target's group (`canonicalId` of its upstream id). */
+  groupKey: string;
+  /** Key this target's OWN row is stored under (its pinned `provider/model`). */
+  pinnedKey: string;
+}
+
+/**
+ * Resolves the metadata every target reads (P1-R6), per target:
+ *
+ *  - the shared group row (`groupKey`) is the first resolution of the
+ *    canonical model: an override of the first provider, or the stored
+ *    classification (recomputed when its source may be). It never holds a
+ *    second provider's values.
+ *  - a target whose own kind key (`baseKey`, the admin pinned
+ *    `provider/model` input) or whose override differs from the shared row
+ *    gets its OWN row under `provider/upstream` (flagged `pinned` so a later
+ *    pass finds it again).
+ *
+ * `unknown` lists the group keys that still need a classification.
+ */
+function resolveTargets(
+  targets: ModelTargetInput[],
+  metas: Map<string, ModelMeta>,
+  requested: boolean,
+): {
+  resolutions: Map<string, TargetResolution>;
+  /** Rows to write: the shared group rows and the per-target rows. */
+  patches: Map<string, PinnedMetaTuple>;
+  /** Group rows this pass resolved (keyed by groupKey). */
+  resolved: Map<string, ModelMeta>;
+  /** Per-target rows of this pass (keyed by the pinned name). */
+  ownRows: Map<string, ModelMeta>;
+  unknown: string[];
+} {
+  const resolutions = new Map<string, TargetResolution>();
+  const patches = new Map<string, PinnedMetaTuple>();
+  const resolved = new Map<string, ModelMeta>();
+  const ownRows = new Map<string, ModelMeta>();
+  const unknown: string[] = [];
+
+  for (const target of targets) {
+    const groupKey = metaCanonFor(target);
+    if (!groupKey) continue;
+    const pinnedKey = `${target.providerId}/${upstreamModelId(target)}`;
+    resolutions.set(targetKey(target), { target, groupKey, pinnedKey });
+    const pinnedName = pinnedRouteName(target);
+    const stored = metas.get(groupKey) ?? null;
+    // The stored classification of the target itself: a pinned target has its
+    // own row, a plain one shares the group row.
+    const storedOwn = target.baseKey ? metas.get(pinnedKey) ?? null : stored;
+
+    // The shared row for this canonical model is already decided.
+    const sharedDecided = resolved.has(groupKey);
+    const sharedStored = stored !== null && !isReclassifiable(stored);
+
+    if (target.override) {
+      const classified = classifyModel({
+        name: target.modelId,
+        providerIds: [target.providerId],
+        override: target.override,
+      });
+      // A pinned override (Add Model with an explicit kind) is private to that
+      // provider: under its own `provider/model` key, never the shared row.
+      if (target.baseKey) {
+        ownRows.set(pinnedKey, classified);
+        patches.set(pinnedKey, Object.assign([...toTuple(classified)], { pinned: pinnedName }) as PinnedMetaTuple);
+      } else if (!sharedDecided && !sharedStored) {
+        resolved.set(groupKey, classified);
+        patches.set(groupKey, toTuple(classified));
+      } else {
+        // The shared row belongs to another target: this override is its own.
+        ownRows.set(pinnedKey, classified);
+        patches.set(pinnedKey, Object.assign([...toTuple(classified)], { pinned: pinnedName }) as PinnedMetaTuple);
+      }
+      metas.set(target.baseKey ? pinnedKey : sharedDecided || sharedStored ? pinnedKey : groupKey, classified);
+      continue;
+    }
+
+    if (storedOwn && !isReclassifiable(storedOwn)) {
+      if (target.baseKey) ownRows.set(pinnedKey, storedOwn);
+      // The group row is the first target's classification: a plain target
+      // provides it, a pinned one only when nobody else did.
+      if (!sharedDecided) {
+        if (!target.baseKey && stored && !isReclassifiable(stored)) resolved.set(groupKey, stored);
+        else if (target.baseKey && !(stored && !isReclassifiable(stored))) resolved.set(groupKey, storedOwn);
+        else if (stored && !isReclassifiable(stored)) resolved.set(groupKey, stored);
+      }
+      continue;
+    }
+    if (!sharedDecided) {
+      if (stored && !isReclassifiable(stored)) {
+        resolved.set(groupKey, stored);
+        continue;
+      }
+      // Needs a classification (first pass reports it, the second writes it).
+      if (requested) unknown.push(target.modelId);
+      continue;
+    }
+  }
+  return { resolutions, patches, resolved, ownRows, unknown };
+}
+
 /**
  * Compiles a set of targets into route/group/list KV writes.
  *
@@ -389,14 +653,13 @@ export async function compileTargets(
     forceDict?: boolean;
     now?: number;
     fetchImpl?: typeof fetch;
-    /** Reclassify entries with src >= family even when they already exist. */
+    /** Kept for callers: entries with src >= family are always recomputed. */
     reclassify?: boolean;
     metaMap?: Record<string, MetaTuple>;
     counters?: CompileCounters;
   } = {},
 ): Promise<CompileResult> {
   const counters = options.counters ?? { reads: 0, writes: 0 };
-  // Meta read counts even when the caller pre-loaded it (it still did the work).
   counters.reads += 1;
   const result: CompileResult = {
     routesWritten: 0,
@@ -413,46 +676,27 @@ export async function compileTargets(
   };
   if (targets.length === 0) return result;
 
-  let rawMeta: Record<string, MetaTuple> = options.metaMap ? { ...options.metaMap } : {};
-  if (!options.metaMap && kv) {
-    // Writes must not fail on a corrupt map: it is rebuilt by this pass. The
-    // read path and the dashboard use `readMetaMapSafe` and surface it instead.
-    rawMeta = (await readMetaMapSafe(kv)) ?? {};
-  }
+  const storedMeta: Record<string, MetaTuple> = options.metaMap
+    ? { ...options.metaMap }
+    : kv
+      ? ((await readMetaMapSafe(kv)) ?? {})
+      : {};
+  /**
+   * The stored metadata, keyed by its group key AND by the pinned route that
+   * owns it (`tuple.pinned`), so a per-target row is found by `provider/model`.
+   */
   const metas = new Map<string, ModelMeta>();
-  for (const [canon, tuple] of Object.entries(rawMeta)) {
+  for (const [canon, tuple] of Object.entries(storedMeta)) {
     const parsed = fromTuple(tuple);
-    if (parsed) metas.set(canon, parsed);
+    if (!parsed) continue;
+    const pin = (tuple as PinnedMetaTuple).pinned;
+    if (typeof pin === "string" && pin) metas.set(pin, parsed);
+    else metas.set(canon, parsed);
   }
 
-  // --- classify ---------------------------------------------------------------
-  const patches: Record<string, MetaTuple> = {};
-  const canonByTarget = new Map<string, string>();
-  const unknown: string[] = [];
-  const canonCases = new Map<string, string>();
-
-  for (const target of targets) {
-    const canon = metaKeyFor(target, metas, canonCases);
-    if (!canon) continue;
-    canonByTarget.set(`${target.providerId}\u0000${target.modelId}`, canon);
-    const existing = metas.get(canon) ?? null;
-
-    if (target.override) {
-      const classified = classifyModel({
-        name: target.modelId,
-        providerIds: [target.providerId],
-        override: target.override,
-      });
-      patches[canon] = toTuple(classified);
-      metas.set(canon, classified);
-      result.metaClassified++;
-      continue;
-    }
-    if (existing && !options.reclassify) continue;
-    if (existing && !isReclassifiable(existing)) continue;
-    if (!existing) unknown.push(target.modelId);
-  }
-
+  // --- classify (per target, R6) ---------------------------------------------
+  const firstPass = resolveTargets(targets, metas, true);
+  const unknown = firstPass.unknown;
   let dictEntries: Record<string, import("./types").DictEntry> = {};
   if (options.useDict && unknown.length > 0) {
     const dict = await resolveFromDict(kv, {
@@ -466,63 +710,66 @@ export async function compileTargets(
     result.dict = dict.result as CompileResult["dict"];
   }
   result.unknownModels = unknown;
+  const { patches, resolved } = firstPass;
 
-  // Family pool: everything already known (never the model itself).
-  const pool = Array.from(metas.entries()).map(([canon, meta]) => ({
-    canon,
-    kind: meta.kind,
-    caps: meta.caps,
-    ctx: meta.ctx,
-    src: meta.src,
-  }));
-
-  for (const target of targets) {
-    const canon = canonByTarget.get(`${target.providerId}\u0000${target.modelId}`);
-    if (!canon) continue;
-    const existing = metas.get(canon) ?? null;
-    if (existing && !options.reclassify) continue;
-    if (existing && !isReclassifiable(existing)) continue;
-    const classified = classifyModel({
-      name: target.modelId,
-      providerIds: [target.providerId],
-      dict: dictEntries[canon],
-      family: pool,
-      // A provider's own discovery wins as a temporary ctx (src = default) when
-      // neither an override, the dictionary nor the family knows one.
-      discoveredCtx: target.discoveredCtx,
-      catalogCtx: target.catalogCtx,
-    });
-    patches[canon] = toTuple(classified);
-    metas.set(canon, classified);
-    result.metaClassified++;
-    if (!pool.some((entry) => entry.canon === canon)) {
-      pool.push({ canon, kind: classified.kind, caps: classified.caps, ctx: classified.ctx, src: classified.src });
+  // Classify the ids still unknown (or due a refresh): one row per group key.
+  if (unknown.length > 0 || targets.some((t) => !resolved.has(metaCanonFor(t)) && !resolved.has(`${t.providerId}/${upstreamModelId(t)}`))) {
+    const pool = Array.from(metas.entries()).map(([canon, meta]) => ({
+      canon,
+      kind: meta.kind,
+      caps: meta.caps,
+      ctx: meta.ctx,
+      src: meta.src,
+    }));
+    const done = new Set<string>();
+    for (const target of targets) {
+      const groupKey = metaCanonFor(target);
+      if (!groupKey || resolved.has(groupKey) || done.has(groupKey)) continue;
+      const classified = classifyModel({
+        name: target.modelId,
+        providerIds: [target.providerId],
+        dict: dictEntries[groupKey],
+        family: pool,
+        discoveredCtx: target.discoveredCtx,
+        catalogCtx: target.catalogCtx,
+      });
+      done.add(groupKey);
+      resolved.set(groupKey, classified);
+      metas.set(groupKey, classified);
+      patches.set(groupKey, toTuple(classified));
+      result.metaClassified++;
     }
   }
+  // R6 overrides from the first pass survive; the rest read their group row.
+  for (const [pinnedKey, meta] of firstPass.ownRows) resolved.set(pinnedKey, meta);
+  // Every target reads its own (pinned) key, then its group key.
+  for (const resolution of firstPass.resolutions.values()) {
+    const { groupKey, pinnedKey } = resolution;
+    if (resolved.has(pinnedKey)) continue;
+    const groupMeta = resolved.get(groupKey);
+    if (groupMeta) resolved.set(pinnedKey, groupMeta);
+  }
 
-  if (Object.keys(patches).length > 0 && kv) {
-    await patchMetaMap(kv, patches);
+  if (patches.size > 0 && kv) {
+    await patchMetaMap(kv, Object.fromEntries(patches));
     counters.writes++;
   }
 
   // --- groups (one bare group per model, stored in the single `model:groups`) --
   const touched: GroupMap = {};
   for (const target of targets) {
-    const canon = canonByTarget.get(`${target.providerId}\u0000${target.modelId}`);
-    if (!canon || !metas.has(canon)) continue;
+    const resolution = firstPass.resolutions.get(targetKey(target));
+    if (!resolution || !resolved.has(resolution.pinnedKey)) continue;
+    // R5: the bare fallback group is keyed by the conservative `routeGroup`,
+    // not `canonicalId` (which strips version dates/quantization).
     const { bare } = namesForTarget(target);
     const upstream = upstreamModelId(target);
-    // Groups store the REAL upstream id of each provider (e.g. `@cf/...`), so
-    // one `model:route:<bare>` read is enough to call the provider directly.
-    // The bare name is the canonical id, which collapses providers that serve
-    // the same model into one fallback group.
     const list = touched[bare] || [];
     if (!list.some((m) => m.p === target.providerId && m.u === upstream)) {
       list.push({ p: target.providerId, u: upstream });
     }
     touched[bare] = list;
   }
-
   const touchedNames = Object.keys(touched);
   if (touchedNames.length === 0) return result;
 
@@ -555,26 +802,16 @@ export async function compileTargets(
   const routeWrites: Array<[string, string]> = [];
   const currentRoutes = new Map<string, CompiledRoute>();
   for (const name of routeNames) {
-    // A pinned name (`provider/model`) has exactly one target, taken from the
-    // name itself; a bare name falls back across its group members.
     const isPinned = !(name in groups);
-    const targetsForName: GroupMember[] = isPinned
-      ? [{ p: name.slice(0, name.indexOf("/")), u: name.slice(name.indexOf("/") + 1) }]
-      : groups[name] || [];
-    if (targetsForName.length === 0) continue;
-
-    const targetMetas = targetsForName
-      .map((member) => metas.get(canonicalId(member.u, [])) ?? null)
-      .filter((m): m is ModelMeta => m !== null);
-    if (targetMetas.length === 0) continue;
-
-    const route: CompiledRoute = {
-      k: targetMetas.map((m) => m.kind).reduce((acc, kind) => acc & kind, targetMetas[0].kind),
-      c: intersectionCaps(targetMetas.map((m) => m.caps)),
-      x: smallestCtx(targetMetas.map((m) => m.ctx)),
-      g: isPinned ? routeGroup(name.slice(name.indexOf("/") + 1), []) : name,
-      t: targetsForName.map((member) => [member.p, member.u] as [string, string]),
-    };
+    const members: GroupMember[] = isPinned ? [pinnedMemberFor(name)] : groups[name] || [];
+    if (members.length === 0) continue;
+    if (isPinned && !resolved.has(name)) {
+      // Pinned route built earlier: its kind lives in ITS own metadata row.
+      const meta = metas.get(name);
+      if (meta) resolved.set(name, meta);
+    }
+    const route = buildRoute(name, members, resolved, routeValues.get(`${ROUTE_PREFIX}${name}`));
+    if (!route) continue;
     currentRoutes.set(name, route);
     result.names.push(name);
     const json = JSON.stringify(route);
@@ -584,7 +821,6 @@ export async function compileTargets(
       routeWrites.push([`${ROUTE_PREFIX}${name}`, json]);
     }
   }
-
   if (kv) {
     for (const [key, value] of routeWrites) await kv.put(key, value);
     counters.writes += routeWrites.length;
@@ -605,19 +841,42 @@ export async function compileTargets(
 export interface RemoveTargetResult {
   groupsTouched: string[];
   routesDeleted: string[];
+  /** Bare routes rewritten because one of their members was removed (R4). */
+  routesRebuilt?: string[];
   listsWritten: ListEndpoint[];
 }
 
 /**
- * Removes provider/model targets from every group they belong to. A route is
- * deleted only when nothing is left (the bare name survives while another
- * provider still serves the model). The lists are patched exactly.
+ * Builds the route of one bare group from its current members: the union of
+ * their kinds, with each target keeping its own kind (R6).
+ */
+function buildGroupRoute(name: string, members: GroupMember[], metas: Map<string, ModelMeta>): CompiledRoute | null {
+  const entries = members.map((member) => ({ member, meta: metas.get(canonicalId(member.u, [])) ?? null }));
+  if (entries.every((entry) => entry.meta === null)) return null;
+  const kinds = entries.map((entry) => entry.meta?.kind ?? 0);
+  const routeKind = routeKindFor(kinds);
+  const known = entries.filter((entry) => entry.meta).map((entry) => entry.meta!);
+  return {
+    k: routeKind,
+    c: intersectionCaps(known.map((meta) => meta.caps)),
+    x: smallestCtx(known.map((meta) => meta.ctx)),
+    g: name,
+    t: entries.map((entry) => serializeTarget(entry.member, routeKind, entry.meta?.kind ?? 0, entry.meta?.ctx ?? 0)),
+  };
+}
+
+/**
+ * Removes provider/model targets from every group they belong to. A bare route
+ * is rewritten from its remaining members, or deleted when nothing is left
+ * (R4: a group with survivors used to keep a bare route that still listed the
+ * removed provider, so a bare request kept reaching a disabled target). The
+ * lists are patched exactly.
  */
 export async function removeTargets(
   kv: DictKv | undefined,
   targets: ModelTargetInput[],
 ): Promise<RemoveTargetResult> {
-  const out: RemoveTargetResult = { groupsTouched: [], routesDeleted: [], listsWritten: [] };
+  const out: RemoveTargetResult = { groupsTouched: [], routesDeleted: [], routesRebuilt: [], listsWritten: [] };
   if (!kv || targets.length === 0) return out;
 
   // A removal must match the stored upstream id, which is not always the input
@@ -635,6 +894,7 @@ export async function removeTargets(
 
   const groups: GroupMap = (await readGroupsSafe(kv)) ?? {};
   const deletedRoutes = new Set<string>();
+  const rebuiltGroups = new Set<string>();
   let groupsChanged = false;
 
   for (const removal of removals) {
@@ -644,19 +904,47 @@ export async function removeTargets(
       if (kept.length === members.length) continue;
       out.groupsTouched.push(group);
       groupsChanged = true;
-      if (kept.length === 0) deletedRoutes.add(group);
-      else groups[group] = kept;
-      if (kept.length === 0) delete groups[group];
+      if (kept.length === 0) {
+        deletedRoutes.add(group);
+        delete groups[group];
+      } else {
+        groups[group] = kept;
+        rebuiltGroups.add(group);
+      }
     }
     // Pinned routes of this provider are removed unconditionally (the exact
     // upstream spelling may differ, e.g. `@cf/...`), so list both spellings.
     deletedRoutes.add(`${removal.providerId}/${removal.upstream}`);
     deletedRoutes.add(`${removal.providerId}/${removal.canon}`);
   }
+  // A group deleted here must not also be rebuilt from stale members.
+  for (const group of deletedRoutes) rebuiltGroups.delete(group);
 
   if (groupsChanged) await writeGroupsIfChanged(kv, groups);
+
+  const rebuildWrites: Array<[string, string]> = [];
+  if (rebuiltGroups.size > 0) {
+    const rawMeta = (await readMetaMapSafe(kv)) ?? {};
+    const metas = new Map<string, ModelMeta>();
+    for (const [canon, tuple] of Object.entries(rawMeta)) {
+      const parsed = fromTuple(tuple);
+      if (parsed) metas.set(canon, parsed);
+    }
+    for (const group of rebuiltGroups) {
+      const route = buildGroupRoute(group, groups[group] || [], metas);
+      if (!route) {
+        // No member has metadata left: the group is not routable any more.
+        deletedRoutes.add(group);
+        continue;
+      }
+      rebuildWrites.push([`${ROUTE_PREFIX}${group}`, JSON.stringify(route)]);
+    }
+  }
+
   for (const name of deletedRoutes) await kv.put(`${ROUTE_PREFIX}${name}`, "");
+  for (const [key, value] of rebuildWrites) await kv.put(key, value);
   out.routesDeleted = Array.from(deletedRoutes);
+  out.routesRebuilt = rebuildWrites.map(([key]) => key.slice(ROUTE_PREFIX.length));
 
   const listValues = await kv.get(LIST_ENDPOINTS.map((endpoint) => `${LIST_PREFIX}${endpoint}`), "text");
   out.listsWritten = await patchLists(kv, listValues, [], out.routesDeleted);

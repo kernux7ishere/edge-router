@@ -42,21 +42,63 @@ export async function handleAudioSpeech(c: Context<{ Bindings: EnvBindings }>) {
   }
 }
 
+/** OpenAI's upload limit for audio files (25 MB). */
+export const MAX_AUDIO_UPLOAD_BYTES = 25 * 1024 * 1024;
+
+/** 413 response for an upload that is too large (checked before buffering). */
+export function audioTooLargeResponse(size: number, limit = MAX_AUDIO_UPLOAD_BYTES): Response {
+  return Response.json(
+    {
+      error: {
+        message: `Audio file is too large (${size} bytes); the limit is ${limit} bytes (25 MB).`,
+        type: "invalid_request_error",
+        code: "file_too_large",
+      },
+    },
+    { status: 413 },
+  );
+}
+
+/**
+ * Size guard for a multipart upload (P1-S13): the Content-Length header is
+ * checked before the body is read at all, so an oversized upload is rejected
+ * without ever being buffered into the isolate's memory.
+ */
+export function oversizeUploadResponse(contentLength: string | null | undefined, limit = MAX_AUDIO_UPLOAD_BYTES): Response | null {
+  if (!contentLength) return null;
+  const size = Number(contentLength);
+  return Number.isFinite(size) && size > limit ? audioTooLargeResponse(size, limit) : null;
+}
+
+async function readAudioForm(c: Context<{ Bindings: EnvBindings }>): Promise<
+  { file: File } | { response: Response }
+> {
+  // P1-S13: reject before `formData()` buffers the whole upload.
+  const tooLarge = oversizeUploadResponse(c.req.header("content-length"));
+  if (tooLarge) return { response: tooLarge };
+  const formData = await c.req.formData().catch(() => null);
+  if (!formData) {
+    return {
+      response: c.json({ error: { message: "Multipart FormData is required", type: "invalid_request_error" } }, 400),
+    };
+  }
+  const file = formData.get("file") as File | null;
+  if (!file || typeof file === "string") {
+    return { response: c.json({ error: { message: "File field 'file' is required", type: "invalid_request_error" } }, 400) };
+  }
+  if (file.size > MAX_AUDIO_UPLOAD_BYTES) return { response: audioTooLargeResponse(file.size) };
+  return { file };
+}
+
 /**
  * Audio transcription: POST /v1/audio/transcriptions
  * Uses Cloudflare Workers AI (@cf/openai/whisper) or OpenAI fallback.
  */
 export async function handleAudioTranscriptions(c: Context<{ Bindings: EnvBindings }>) {
   try {
-    const formData = await c.req.formData().catch(() => null);
-    if (!formData) {
-      return c.json({ error: { message: "Multipart FormData is required", type: "invalid_request_error" } }, 400);
-    }
-
-    const file = formData.get("file") as File | null;
-    if (!file) {
-      return c.json({ error: { message: "File field 'file' is required", type: "invalid_request_error" } }, 400);
-    }
+    const form = await readAudioForm(c);
+    if ("response" in form) return form.response;
+    const file = form.file;
 
     if (c.env.AI) {
       try {
@@ -85,8 +127,75 @@ export async function handleAudioTranscriptions(c: Context<{ Bindings: EnvBindin
 }
 
 /**
- * Audio translation to English: POST /v1/audio/translations
+ * Audio translation to English: POST /v1/audio/translations (P1-S12).
+ *
+ * Cloudflare's Whisper binding (`@cf/openai/whisper`) only transcribes (task is
+ * fixed), so translation cannot be served without an OpenAI-compatible
+ * `whisper-1` endpoint. The endpoint used to return the raw transcript (the
+ * source language), silently breaking the API contract: it now answers 501
+ * `not_supported` when translation is unavailable, and passes `task: "translate"`
+ * through when a configured provider offers the OpenAI audio API.
  */
 export async function handleAudioTranslations(c: Context<{ Bindings: EnvBindings }>) {
-  return handleAudioTranscriptions(c);
+  try {
+    const form = await readAudioForm(c);
+    if ("response" in form) return form.response;
+    const upstream = await translateWithOpenAi(c, form.file);
+    if (upstream) return upstream;
+    return c.json(
+      {
+        error: {
+          message:
+            "Audio translation requires an OpenAI-compatible whisper-1 provider (task=translate); the Workers AI Whisper binding can only transcribe. Use /v1/audio/transcriptions instead.",
+          type: "invalid_request_error",
+          code: "not_supported",
+        },
+      },
+      501,
+    );
+  } catch (err: any) {
+    return c.json({ error: { message: err.message, type: "api_error" } }, 500);
+  }
+}
+
+/**
+ * Real translation via a configured OpenAI `whisper-1` audio endpoint: the
+ * file is re-posted as multipart with `task=translate`. Returns null when no
+ * such provider is usable.
+ */
+async function translateWithOpenAi(
+  c: Context<{ Bindings: EnvBindings }>,
+  file: File,
+): Promise<Response | null> {
+  const env = c.env as EnvBindings & {
+    OPENAI_API_KEY?: string;
+    OPENAI_BASE_URL?: string;
+  };
+  const apiKey = env.OPENAI_API_KEY?.trim();
+  if (!apiKey) return null;
+  const base = (env.OPENAI_BASE_URL?.trim() || "https://api.openai.com/v1").replace(/\/+$/, "");
+  const form = new FormData();
+  const model = c.req.header("x-audio-model") || "whisper-1";
+  form.set("file", file, file.name || "audio.mp3");
+  form.set("model", model);
+  // The OpenAI audio API translates with the `translate` task (whisper-1 only).
+  form.set("task", "translate");
+  const res = await fetch(`${base}/audio/translations`, {
+    method: "POST",
+    headers: { Authorization: `Bearer ${apiKey}` },
+    body: form,
+    signal: AbortSignal.timeout(60_000),
+  });
+  const text = await res.text();
+  let payload: string;
+  try {
+    // The OpenAI shape is `{text}`; keep it as the endpoint's answer.
+    payload = JSON.stringify(JSON.parse(text));
+  } catch {
+    payload = JSON.stringify({ error: { message: text.slice(0, 400), type: "upstream_error" } });
+  }
+  return new Response(payload, {
+    status: res.status,
+    headers: { "Content-Type": "application/json" },
+  });
 }

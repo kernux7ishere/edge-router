@@ -48,6 +48,13 @@ export async function executeMcpTool(
   switch (name) {
     case "web_search": {
       const searchRes = await dispatchSearch({ query: args.query, limit: args.limit || 5 }, env);
+      // P1-S15: an all-provider outage must not look like "no results".
+      if (searchRes.all_failed) {
+        return {
+          content: [{ type: "text", text: JSON.stringify({ error: searchRes.error, errors: searchRes.errors }, null, 2) }],
+          isError: true,
+        };
+      }
       return {
         content: [
           {

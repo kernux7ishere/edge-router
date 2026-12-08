@@ -14,7 +14,6 @@
     "resolveJsonModule": true,
     "paths": {
       "@/*": ["./src/*"],
-      "@web/*": ["./web/src/*"],
       "@web/*": ["./web/src/*"]
     }
   },

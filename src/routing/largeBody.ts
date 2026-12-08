@@ -10,6 +10,9 @@
  * `makeBody()` (forward) or `readAllText()` (fall back to the normal parser).
  */
 
+import { scanTopLevel } from "./rawBody";
+import { scanModelWindow } from "@/models/routeCache";
+
 const DEFAULT_THRESHOLD_BYTES = 256 * 1024;
 const DEFAULT_HEAD_SCAN_BYTES = 64 * 1024;
 const DEFAULT_TAIL_SCAN_BYTES = 4 * 1024;
@@ -125,7 +128,7 @@ function decodeJsonString(bytes: Uint8Array, valueStart: number, valueEnd: numbe
  * Only ASCII structural bytes are interpreted; message content is skipped as a
  * string literal, so a nested `"model"` inside a message is never selected.
  */
-function findTopLevelModel(bytes: Uint8Array, end = bytes.length): ModelSpan | null {
+export function findTopLevelModel(bytes: Uint8Array, end = bytes.length): ModelSpan | null {
   let depth = 0;
   let inString = false;
   let escape = false;
@@ -173,44 +176,38 @@ function findTopLevelModel(bytes: Uint8Array, end = bytes.length): ModelSpan | n
   return null;
 }
 
+export type TailModelScan =
+  | { kind: "found"; span: ModelSpan }
+  | { kind: "none" }
+  | { kind: "incomplete" };
+
 /**
- * Locates the last `"model"` key in a tail window. Used when clients place
- * `"model"` after the messages array: we only need to decode/scan the final few
- * kilobytes instead of the whole multi-megabyte payload.
+ * Locates the top-level `"model"` key inside a tail window with the shared
+ * depth-aware scanner (P1-R9). The old byte scan took the LAST `"model"` it
+ * could see — including one nested inside a message's content.
+ *
+ * The window is the body's final bytes, so it usually starts in the middle of
+ * a string (message content). The shared scanner then reports its string as
+ * running to the end (`incomplete`), with the real key behind it at depth 0:
+ * that is a normal scan, not a cut value. Only a key at depth 1 whose value
+ * runs off the edge is reported as `incomplete` (caller reads more).
  */
-function findModelInTail(bytes: Uint8Array, baseOffset: number): ModelSpan | null {
-  let found: ModelSpan | null = null;
-  for (let i = 0; i + 7 <= bytes.length; i++) {
-    if (!asciiAt(bytes, i, '"model"')) continue;
-
-    // The key must be an object member, not text inside a JSON string value.
-    let before = i - 1;
-    while (before >= 0 && isWhitespace(bytes[before])) before--;
-    if (before >= 0 && bytes[before] !== COMMA && bytes[before] !== OPEN_BRACE) continue;
-
-    let cursor = skipWhitespace(bytes, i + 7, bytes.length);
-    if (cursor >= bytes.length || bytes[cursor] !== COLON) continue;
-    cursor = skipWhitespace(bytes, cursor + 1, bytes.length);
-    if (cursor >= bytes.length || bytes[cursor] !== QUOTE) continue;
-
-    const valueEnd = stringEnd(bytes, cursor, bytes.length);
-    if (valueEnd == null) continue;
-
-    let after = skipWhitespace(bytes, valueEnd + 1, bytes.length);
-    if (after < bytes.length && bytes[after] !== COMMA && bytes[after] !== CLOSE_BRACE) continue;
-
-    found = {
-      valueStart: baseOffset + cursor + 1,
-      valueEnd: baseOffset + valueEnd,
-      value: decodeJsonString(bytes, cursor + 1, valueEnd),
-    };
+export function scanTailModel(bytes: Uint8Array): TailModelScan {
+  const text = textDecoder.decode(bytes);
+  const scan = scanModelWindow(text);
+  if (scan.kind === "found") {
+    return { kind: "found", span: { valueStart: scan.span.valueStart, valueEnd: scan.span.valueEnd, value: scan.value } };
   }
-  return found;
+  if (scan.kind === "incomplete" && scanTopLevel(text, "model").stringSpan) {
+    return { kind: "incomplete" };
+  }
+  return { kind: "none" };
 }
 
+/** Depth-aware top-level `"stream"` flag from a text window (P1-R9). */
 function findStreamFlag(text: string): boolean | undefined {
-  const match = /"stream"\s*:\s*(true|false)/.exec(text);
-  return match ? match[1] === "true" : undefined;
+  if (!text) return undefined;
+  return scanTopLevel(text, undefined, "stream").flag;
 }
 
 function hasGatewayFields(text: string): boolean {
@@ -233,7 +230,7 @@ function concatBytes(chunks: Uint8Array[], maxBytes?: number): Uint8Array {
 }
 
 /** Concatenates only the final `maxBytes` bytes without copying the full body. */
-function concatTail(chunks: Uint8Array[], maxBytes: number): Uint8Array {
+export function concatTail(chunks: Uint8Array[], maxBytes: number): Uint8Array {
   const selected: Uint8Array[] = [];
   let remaining = maxBytes;
   for (let i = chunks.length - 1; i >= 0 && remaining > 0; i--) {
@@ -513,7 +510,15 @@ export async function prepareChatRequestBody(
   if (!span) {
     const tailBytes = concatTail(chunks, tailScan);
     tailText = textDecoder.decode(tailBytes);
-    span = findModelInTail(tailBytes, totalBytes - tailBytes.byteLength);
+    const tailBase = totalBytes - tailBytes.byteLength;
+    const tail = scanTailModel(tailBytes);
+    if (tail.kind === "found") {
+      span = {
+        valueStart: tail.span.valueStart + tailBase,
+        valueEnd: tail.span.valueEnd + tailBase,
+        value: tail.span.value,
+      };
+    }
   }
 
   return {

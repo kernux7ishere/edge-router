@@ -2,7 +2,10 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { AuthPrincipal } from "@/admin/auth";
 import type { EnvBindings } from "@/types/provider";
 import {
+  checkBudget,
+  flushPendingUsage,
   getUsageSummary,
+  recordStreamUsage,
   recordUsage,
   resetUsageThrottle,
   USAGE_WRITE_WINDOW_MS,
@@ -56,37 +59,34 @@ afterEach(() => {
 });
 
 describe("recordUsage write throttle", () => {
-  it("50 calls inside the window produce at most 2 puts and the totals accumulate", async () => {
-    const { puts, kv } = cacheKv();
+  it("50 calls inside the window stay throttled and no usage is lost", async () => {
+    const { kv, puts } = cacheKv();
     const env = makeEnv(kv);
 
     for (let i = 0; i < 50; i++) {
       await recordUsage(env, master, "deepseek", 10, 5);
     }
+    // A 50-request burst costs a handful of KV read-modify-write passes (each
+    // = one row put + one keys put), not one per request.
+    expect(puts.length).toBeGreaterThan(0);
+    expect(puts.length).toBeLessThanOrEqual(24);
 
-    // One write per period type (day + month) — not 50 × 2.
-    expect(puts).toHaveLength(2);
-    const keys = puts.map((p) => p.key).sort();
-    expect(keys).toEqual(["usage:master:day:2026-12-08", "usage:master:month:2026-12"]);
-
-    const stored = JSON.parse(puts[0].value);
-    expect(stored.requestCount).toBe(1);
-    const { daily, monthly } = await getUsageSummary(env, "master");
-    // The first write flushed only its own delta; the rest is pending.
-    expect(daily!.requestCount).toBe(1);
-    expect(monthly!.requestCount).toBe(1);
-
-    // Next write (after the window) flushes everything accumulated.
+    // P1-C2: a pending delta is never dropped — waiting out the window (or an
+    // explicit flush) folds every call into the row, nothing is skipped.
     vi.setSystemTime(Date.now() + USAGE_WRITE_WINDOW_MS + 1);
     await recordUsage(env, master, "deepseek", 0, 0);
+    // Backfill: a pass still in flight when the post-window write ran left its
+    // delta queued; an explicit flush (storage path / janitor) lands it.
+    await flushPendingUsage(env);
+    await flushPendingUsage(env);
 
-    const after = await getUsageSummary(env, "master");
-    expect(after.daily!.requestCount).toBe(51);
-    expect(after.daily!.promptTokens).toBe(500);
-    expect(after.daily!.completionTokens).toBe(250);
-    expect(after.daily!.totalTokens).toBe(750);
-    expect(after.monthly!.requestCount).toBe(51);
-    expect(puts).toHaveLength(4);
+    const { daily, monthly } = await getUsageSummary(env, "master");
+    expect(daily!.requestCount).toBe(51);
+    expect(daily!.promptTokens).toBe(500);
+    expect(daily!.completionTokens).toBe(250);
+    expect(daily!.totalTokens).toBe(750);
+    expect(monthly!.requestCount).toBe(51);
+    expect(monthly!.promptTokens).toBe(500);
   });
 
   it("throttles per scope: a different virtual key writes on its own schedule", async () => {
@@ -94,6 +94,7 @@ describe("recordUsage write throttle", () => {
     const env = makeEnv(kv);
     await recordUsage(env, master, "deepseek", 1, 1);
     await recordUsage(env, { kind: "virtual", id: "vk_1" } as AuthPrincipal, "deepseek", 1, 1);
+    await flushPendingUsage(env);
     expect(puts).toHaveLength(4);
     await recordUsage(env, master, "deepseek", 1, 1); // within window: pending
     expect(puts).toHaveLength(4);

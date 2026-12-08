@@ -15,7 +15,7 @@ import { withDeadline, UpstreamTimeout, boundedInt } from "./resilience";
 import { recordTtft } from "./latency";
 import { enforceRateLimit } from "./rateLimiter";
 import { getCachedResponse, cacheResponse, isRequestCacheable } from "./responseCache";
-import { recordUsage, checkBudget } from "./costTracker";
+import { recordUsage, checkBudget, meterStreamResponse } from "./costTracker";
 import { isProviderAvailable, recordProviderFailure, recordProviderSuccess } from "./circuitBreaker";
 import type { ChatCompletionRequest } from "@/types/openai";
 import type { EnvBindings } from "@/types/provider";
@@ -342,8 +342,9 @@ function extractTokenUsage(body: any): { prompt: number; completion: number } {
  * provider adapters, payload rewrites and streaming.
  */
 export interface RouteDispatchPlan {
+  /** [providerId, upstreamModelId, kind?] — the per-target kind is optional (R6). */
+  targets: Array<[string, string, number?]>;
   name: string;
-  targets: Array<[string, string]>;
   kind: number;
   ctx: number;
   /** True when the caller already checked the endpoint bitmask. */
@@ -381,6 +382,8 @@ export async function dispatchWithCascade(
   // re-filters it. Otherwise a request falls through to a provider the key may
   // not use as soon as the allowed one fails or is cooled down.
   const routeTargets = route && route.targets.length > 0 ? route.targets : null;
+  // P1-R6: the plan is already endpoint-filtered; its third element carries the
+  // target's own kind so the adapter side keeps seeing plain 2-tuples.
   const routeCandidates: TargetCandidate[] | null = routeTargets
     ? routeTargets
         .map(([provider, upstream], index) => ({ provider, model: upstream, priority: index + 1, weight: 1, cost: 0 }))
@@ -420,11 +423,17 @@ export async function dispatchWithCascade(
     adminCfg.gatewaySettings?.defaultRoutingStrategy ||
     env.DEFAULT_ROUTING_STRATEGY ||
     "priority";
+  // Session key for `session-affinity` / `auto-combo`: a client-chosen header
+  // groups a conversation, `request.user` is the OpenAI-compatible user id.
+  const sessionId =
+    (request as { session_id?: string; user?: string }).session_id ||
+    (request as { user?: string }).user ||
+    undefined;
   // Route targets keep their compiled order (no weight/rr reshuffle) and skip
   // the ctx filter/cooldown logic in `pickTargets` only when the caller did it.
   const ordered = routeCandidates
-    ? applyRoutingStrategy(routeCandidates, "priority", request.model)
-    : applyRoutingStrategy(candidates, strategyName, request.model);
+    ? applyRoutingStrategy(routeCandidates, "priority", sessionId)
+    : applyRoutingStrategy(candidates, strategyName, sessionId);
 
   // Combo (and single) steps whose provider has no usable credential cannot
   // serve anything: drop them up front so a dead first step does not burn an
@@ -470,7 +479,17 @@ export async function dispatchWithCascade(
     }
   }
 
+  // P1-A3: a combo step (or compiled target) the key's allowlist does not
+  // cover is skipped *before* dispatch, exactly like the non-combo filter in
+  // resolveCandidates, and reported as forbidden when nothing is left.
+  let deniedByAllowlist = 0;
   for (const candidate of live) {
+    if (principal && isPrincipalRestricted(principal) &&
+        !isModelAllowed(principal, candidate.model, candidate.provider)) {
+      deniedByAllowlist += 1;
+      attempts.push({ provider: candidate.provider, model: candidate.model, status: 403, message: "Model not allowed for this key" });
+      continue;
+    }
     const cbEnabled = cbGlobalEnabled && !cbDisabledSet.has(candidate.provider);
     const available = cbEnabled ? await isProviderAvailable(env, candidate.provider) : true;
     if (!available) {
@@ -565,7 +584,7 @@ export async function dispatchWithCascade(
 
         if (response.ok) {
           if (cbEnabled) await recordProviderSuccess(env, candidate.provider, ctx);
-          recordCandidateSuccess(candidate);
+          recordCandidateSuccess(candidate, sessionId);
 
           // Latency signal for the next request: time to first token. For a
           // stream that is when the headers / first chunk arrive (no buffering);
@@ -627,6 +646,12 @@ export async function dispatchWithCascade(
           // caused by dead combo steps.
           if (!responseIsStream) recordLatency();
 
+          // P1-C1: a streamed answer is reported when the stream ends —
+          // tokens from its SSE `usage`, otherwise one request with unknown
+          // tokens — so budgets/usage see stream traffic (the default).
+          if (responseIsStream) {
+            return meterStreamResponse(env, principal, candidate.provider, response);
+          }
           const skipped = attempts.filter((a) => a.message === "Skipped: no usable credential");
           if (skipped.length > 0) {
             const headers = new Headers(response.headers);
@@ -687,6 +712,18 @@ export async function dispatchWithCascade(
     }
   }
 
+  if (deniedByAllowlist > 0 && deniedByAllowlist === live.length) {
+    return Response.json(
+      {
+        error: {
+          message: `Model '${request.model}' has no provider allowed for this key.`,
+          type: "invalid_request_error",
+          code: "model_not_allowed",
+        },
+      },
+      { status: 403 },
+    );
+  }
   console.warn("Cascade exhausted:", JSON.stringify(attempts));
   return Response.json(
     {

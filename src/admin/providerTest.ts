@@ -60,6 +60,13 @@ export function classifyError(status: number, errText?: string): TestClassificat
   return "other_error";
 }
 
+/** True for ids that need `max_completion_tokens` (o1/o3/o4…, gpt-5…). */
+export function isReasoningModelId(model: string): boolean {
+  const id = (model || "").toLowerCase().trim();
+  const bare = id.slice(id.indexOf("/") + 1);
+  return /(?:^|[\/])o\d/.test(id) || /(?:^|[\/])o\d/.test(bare) || bare.includes("gpt-5");
+}
+
 export async function executeDirectProviderTest(
   env: EnvBindings,
   providerId: string,
@@ -76,11 +83,10 @@ export async function executeDirectProviderTest(
   const effectiveProxy = proxyUrl?.trim() || fromPool.relayUrl || adminCfg?.providerProxyUrls?.[providerId] || "";
   const effectiveUpstreamProxy = proxyUrl?.trim() ? upstreamProxyUrl : fromPool.upstreamProxyUrl;
 
-  const isReasoningOrNewOpenAI =
-    model.includes("o1") ||
-    model.includes("o3") ||
-    model.includes("gpt-5") ||
-    model.startsWith("o");
+  // P1-S10: only the reasoning `o` models (o1/o3/o4 family) and gpt-5 reject
+  // `max_tokens`/`temperature`; a model that merely starts with "o" (openai,
+  // openai/gpt-oss-20b, opus-*, ollama/*) takes the normal parameters.
+  const isReasoningOrNewOpenAI = isReasoningModelId(model);
 
   const needsHigherTestBudget =
     model.startsWith("gemma-") ||

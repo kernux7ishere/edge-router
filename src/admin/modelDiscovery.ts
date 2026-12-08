@@ -255,6 +255,21 @@ export async function fetchGeminiOpenAICompatModels(
   }
 }
 
+/**
+ * `api/tags` URL for an Ollama base URL: strips a trailing `api/chat` /
+ * `api/generate` / `/v1` or chat path, then appends `/api/tags`. Falls back to
+ * ollama.com only when no base URL is configured.
+ */
+export function ollamaTagsUrl(baseUrl: string): string {
+  let base = (baseUrl || "").trim().replace(/\/+$/, "");
+  if (!base) return "https://ollama.com/api/tags";
+  base = base.replace(/\/api\/(?:chat|generate|tags)$/i, "");
+  // A chat-completions style path (`/v1/chat/completions`).
+  base = base.replace(/\/v1\/chat\/completions$/i, "").replace(/\/chat\/completions$/i, "");
+  base = base.replace(/\/+$/, "");
+  return `${base}/api/tags`;
+}
+
 export async function discoverModels(
   providerId: string,
   credentials: DiscoverCredentials = {},
@@ -278,7 +293,10 @@ export async function discoverModels(
   }
 
   if (id === "ollama") {
-    const tagsUrl = "https://ollama.com/api/tags";
+    // P1-S9: discover from the CONFIGURED base URL (a self-hosted Ollama),
+    // not a hardcoded ollama.com. The base URL is the chat endpoint
+    // (`.../api/chat`); the listing lives beside it at `.../api/tags`.
+    const tagsUrl = ollamaTagsUrl(baseUrl);
     try {
       const res = await fetch(tagsUrl, {
         headers: { Accept: "application/json", ...(apiKey ? { Authorization: `Bearer ${apiKey}` } : {}) },

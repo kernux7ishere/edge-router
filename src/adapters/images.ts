@@ -59,20 +59,41 @@ export async function handleGenerateImages(c: Context<{ Bindings: EnvBindings }>
   }
 }
 
+/** OpenAI's upload limit for image edit inputs (50 MB). */
+export const MAX_IMAGE_EDIT_UPLOAD_BYTES = 50 * 1024 * 1024;
+
 /**
- * Image editing / variation: POST /v1/images/edits
+ * Image editing / variation: POST /v1/images/edits (P1-S14).
+ *
+ * The handler used to parse the upload, ignore the image and return a fresh
+ * text-to-image URL built from the prompt — an "edit" unrelated to the input.
+ * No provider behind this gateway can edit an uploaded image, so the endpoint
+ * now says so (501 `not_supported`) instead of pretending.
  */
 export async function handleEditImages(c: Context<{ Bindings: EnvBindings }>) {
-  try {
-    const formData = await c.req.formData().catch(() => null);
-    const prompt = formData?.get("prompt")?.toString() || "enhance image";
-    const encodedPrompt = encodeURIComponent(prompt);
-
-    return c.json({
-      created: Math.floor(Date.now() / 1000),
-      data: [{ url: `https://image.pollinations.ai/prompt/${encodedPrompt}?nologo=true` }],
-    });
-  } catch (err: any) {
-    return c.json({ error: { message: err.message || "Image edit error", type: "api_error" } }, 500);
+  // Reject an oversized edit upload before it is buffered.
+  const length = Number(c.req.header("content-length") || 0);
+  if (Number.isFinite(length) && length > MAX_IMAGE_EDIT_UPLOAD_BYTES) {
+    return c.json(
+      {
+        error: {
+          message: `Image upload is too large (${length} bytes); the limit is ${MAX_IMAGE_EDIT_UPLOAD_BYTES} bytes.`,
+          type: "invalid_request_error",
+          code: "file_too_large",
+        },
+      },
+      413,
+    );
   }
+  return c.json(
+    {
+      error: {
+        message:
+          "Image editing is not supported by this gateway: no configured provider can edit an uploaded image. Use /v1/images/generations instead.",
+        type: "invalid_request_error",
+        code: "not_supported",
+      },
+    },
+    501,
+  );
 }

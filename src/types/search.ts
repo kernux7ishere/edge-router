@@ -44,6 +44,16 @@ export interface SearchResponse {
   took_ms: number;
   results: SearchResultItem[];
   total_results: number;
+  /** Provider failures, surfaced instead of swallowed (P1-S15). */
+  errors?: Array<{ provider: string; error: string }>;
+  /**
+   * True when every provider that could run failed (or none is configured) and
+   * `results` is therefore not an answer: callers must not treat it as "no
+   * matches". HTTP responses use status 502 for this case.
+   */
+  all_failed?: boolean;
+  /** Human-readable summary when `all_failed` (otherwise absent). */
+  error?: string;
 }
 
 export interface WebFetchResponse {

@@ -1,5 +1,5 @@
 import { Hono } from "hono";
-import { PROVIDER_REGISTRY, getProviderConfig } from "@/config/providers";
+import { PROVIDER_REGISTRY, getProviderConfig, registerCustomProvider } from "@/config/providers";
 import {
   getAdminConfig,
   mutateAdminConfig,
@@ -54,7 +54,7 @@ import {
 import { discoverModels } from "./modelDiscovery";
 import { classifyError, executeDirectProviderTest } from "./providerTest";
 import { resolveRequestProxy } from "@/routing/proxyResolver";
-import { fetchConnectionQuota, listQuotaConnections, partitionQuotaConnections } from "./quotaTracker";
+import { fetchConnectionQuotaCached, listAndProbeQuotas } from "./quotaTracker";
 import { getSearchProviderBaseUrl } from "@/search/providers";
 import {
   compileProviderModels,
@@ -64,6 +64,7 @@ import {
   routeTargetsFor,
   setModelOverride,
   syncModelsBatch,
+  takeLastModelSyncError,
 } from "./modelRoutes";
 import {
   discoverAndStoreProviderIcon,
@@ -414,27 +415,41 @@ async function buildConfigResponse(c: any) {
 
 adminRouter.post("/providers/:id/toggle", async (c) => {
   const id = normalizeProviderId(c.req.param("id"));
-  const body = (await readBody(c)) as { enabled?: boolean };
+  const parsed = await readBodyStrict(c, { allowEmpty: true });
+  if (!parsed.ok) return parsed.response;
+  const body = parsed.body as { enabled?: boolean };
   const enabled = typeof body.enabled === "boolean" ? body.enabled : undefined;
   const cfg = await mutateAdminConfig(c.env, (cfg) => {
     const known = PROVIDER_REGISTRY[id] || cfg.customProviders[id] || isSearchProviderId(id);
     const current = cfg.providerStates[id]?.enabled ?? (known ? true : false);
     cfg.providerStates[id] = { enabled: enabled ?? !current };
   });
-  if (cfg.providerStates[id]?.enabled === false) {
+  // P1-S8: the compile result is reported (and a failed compile is `ok: false`)
+  // so a provider toggled on with broken routes is visible instead of 200 ok.
+  let compiled: { ok: boolean; routes?: number; lists?: number; error?: string } | null = null;
+  const finalState = cfg.providerStates[id]?.enabled !== false;
+  if (!finalState) {
     const all = routeTargetsFor(cfg, id).allModels.map((modelId) => ({ providerId: id, modelId }));
-    await removeCompiled(c.env, all);
+    compiled = await removeCompiled(c.env, all);
   } else {
-    await compileProvider(c.env, cfg, id, { useDict: false });
+    compiled = await compileProvider(c.env, cfg, id, { useDict: false });
   }
-  return c.json({ ok: true, id, providerStates: cfg.providerStates });
+  return c.json({
+    ok: compiled?.ok !== false,
+    id,
+    enabled: finalState,
+    providerStates: cfg.providerStates,
+    compiled,
+  });
 });
 
 const KEY_STRATEGIES = new Set(["priority", "round-robin", "random", "least-used"]);
 
 adminRouter.post("/providers/:id/key-strategy", async (c) => {
   const id = normalizeProviderId(c.req.param("id"));
-  const body = (await readBody(c)) as { strategy?: string };
+  const parsed = await readBodyStrict(c);
+  if (!parsed.ok) return parsed.response;
+  const body = parsed.body as { strategy?: string };
   const strategy = String(body.strategy || "").trim();
   if (!KEY_STRATEGIES.has(strategy)) {
   return c.json({ error: { message: "Invalid key strategy", type: "validation" } }, 400);
@@ -451,7 +466,9 @@ adminRouter.post("/providers/:id/key-strategy", async (c) => {
 
 adminRouter.post("/providers/:id/endpoint", async (c) => {
   const id = normalizeProviderId(c.req.param("id"));
-  const body = (await readBody(c)) as { baseUrl?: string };
+  const parsed = await readBodyStrict(c);
+  if (!parsed.ok) return parsed.response;
+  const body = parsed.body as { baseUrl?: string };
   const rawUrl = (body.baseUrl || "").trim();
   const cfg = await setProviderBaseUrl(c.env, id, rawUrl);
   const staticCfg = PROVIDER_REGISTRY[id];
@@ -482,7 +499,9 @@ adminRouter.delete("/providers/:id/endpoint", async (c) => {
 
 adminRouter.post("/providers/:id/proxy", async (c) => {
   const id = normalizeProviderId(c.req.param("id"));
-  const body = (await readBody(c)) as { proxyUrl?: string };
+  const parsed = await readBodyStrict(c);
+  if (!parsed.ok) return parsed.response;
+  const body = parsed.body as { proxyUrl?: string };
   const rawProxy = (body.proxyUrl || "").trim();
   if (!isValidProxyUrl(rawProxy)) {
     return c.json(
@@ -575,12 +594,14 @@ function parseProxyPoolBody(body: ProxyPoolBody): { error?: string; pool?: Param
 }
 
 adminRouter.post("/proxy-pools", async (c) => {
-  const body = (await readBody(c)) as ProxyPoolBody;
-  const parsed = parseProxyPoolBody(body);
-  if (!parsed.pool) {
-    return c.json({ error: { message: parsed.error, type: "validation" } }, 400);
+  const parsed = await readBodyStrict(c);
+  if (!parsed.ok) return parsed.response;
+  const body = parsed.body as ProxyPoolBody;
+  const poolInput = parseProxyPoolBody(body);
+  if (!poolInput.pool) {
+    return c.json({ error: { message: poolInput.error, type: "validation" } }, 400);
   }
-  const pool = await upsertProxyPool(c.env, parsed.pool);
+  const pool = await upsertProxyPool(c.env, poolInput.pool);
   return c.json({ ok: true, pool });
 });
 
@@ -590,12 +611,14 @@ adminRouter.put("/proxy-pools/:id", async (c) => {
   if (!cfg.proxyPools?.[id]) {
     return c.json({ error: { message: "Proxy pool not found", type: "not_found" } }, 404);
   }
-  const body = (await readBody(c)) as ProxyPoolBody;
-  const parsed = parseProxyPoolBody(body);
-  if (!parsed.pool) {
-    return c.json({ error: { message: parsed.error, type: "validation" } }, 400);
+  const parsed = await readBodyStrict(c);
+  if (!parsed.ok) return parsed.response;
+  const body = parsed.body as ProxyPoolBody;
+  const poolInput = parseProxyPoolBody(body);
+  if (!poolInput.pool) {
+    return c.json({ error: { message: poolInput.error, type: "validation" } }, 400);
   }
-  const pool = await upsertProxyPool(c.env, { ...parsed.pool, id });
+  const pool = await upsertProxyPool(c.env, { ...poolInput.pool, id });
   return c.json({ ok: true, pool });
 });
 
@@ -610,7 +633,9 @@ adminRouter.delete("/proxy-pools/:id", async (c) => {
 
 adminRouter.post("/proxy-pools/:id/toggle", async (c) => {
   const id = c.req.param("id");
-  const body = (await readBody(c)) as { enabled?: boolean };
+  const parsed = await readBodyStrict(c);
+  if (!parsed.ok) return parsed.response;
+  const body = parsed.body as { enabled?: boolean };
   const cfg = await getAdminConfig(c.env);
   const existing = cfg.proxyPools?.[id];
   if (!existing) {
@@ -627,7 +652,9 @@ adminRouter.post("/proxy-pools/:id/toggle", async (c) => {
 
 adminRouter.post("/proxy-pools/:id/probe", async (c) => {
   const id = c.req.param("id");
-  const body = (await readBody(c)) as { entryId?: string };
+  const parsed = await readBodyStrict(c, { allowEmpty: true });
+  if (!parsed.ok) return parsed.response;
+  const body = parsed.body as { entryId?: string };
   const cfg = await getAdminConfig(c.env);
   const pool = cfg.proxyPools?.[id];
   if (!pool) {
@@ -691,7 +718,9 @@ adminRouter.post("/proxy-pools/:id/probe", async (c) => {
 
 adminRouter.post("/providers/:id/proxy-assignment", async (c) => {
   const id = normalizeProviderId(c.req.param("id"));
-  const body = (await readBody(c)) as {
+  const parsed = await readBodyStrict(c);
+  if (!parsed.ok) return parsed.response;
+  const body = parsed.body as {
     poolId?: string;
     strategy?: ProxyStrategy;
   };
@@ -708,7 +737,9 @@ adminRouter.post("/providers/:id/proxy-assignment", async (c) => {
 });
 
 adminRouter.post("/proxy-relay", async (c) => {
-  const body = (await readBody(c)) as { relayUrl?: string };
+  const parsed = await readBodyStrict(c);
+  if (!parsed.ok) return parsed.response;
+  const body = parsed.body as { relayUrl?: string };
   const relayUrl = (body.relayUrl || "").trim();
   if (relayUrl && !isValidProxyUrl(relayUrl)) {
     return c.json(
@@ -745,12 +776,25 @@ async function compileProvider(
   env: any,
   cfg: any,
   providerId: string,
-  options: { useDict?: boolean; reclassify?: boolean; forceDict?: boolean } = {},
+  options: {
+    useDict?: boolean;
+    reclassify?: boolean;
+    forceDict?: boolean;
+    overrideFor?: (modelId: string) => { kind?: number; caps?: number; ctx?: number } | undefined;
+  } = {},
 ): Promise<{ ok: boolean; routes?: number; lists?: number; error?: string }> {
   try {
+    takeLastModelSyncError();
     const result = await compileProviderModels(env, cfg, providerId, options);
     await bustModelCaches();
-    return result ? { ok: true, routes: result.routesWritten, lists: result.listsWritten.length } : { ok: true };
+    if (!result) {
+      // `null` means "nothing to compile" (empty provider) or "the compile
+      // failed" — the second case carries the caught error (P1-S7/S8).
+      const error = takeLastModelSyncError();
+      if (error) return { ok: false, error };
+      return { ok: true, routes: 0, lists: 0 };
+    }
+    return { ok: true, routes: result.routesWritten, lists: result.listsWritten.length };
   } catch (err) {
     console.error("[admin] compileProviderModels failed:", err);
     return { ok: false, error: err instanceof Error ? err.message : String(err) };
@@ -769,26 +813,130 @@ async function removeCompiled(env: any, targets: any[]): Promise<{ ok: boolean; 
   }
 }
 
+/** A readBody outcome: either the parsed object or the 400 to answer with. */
+type BodyResult = { ok: true; body: Record<string, any> } | { ok: false; response: Response };
+
+function invalidBody(kind: "invalid_json" | "not_object" | "empty"): Response {
+  const message =
+    kind === "empty"
+      ? "A JSON body is required for this request."
+      : kind === "not_object"
+        ? "The request body must be a JSON object."
+        : "The request body is not valid JSON.";
+  return Response.json({ error: { message, type: "validation", code: "invalid_body" } }, { status: 400 });
+}
+
 /**
- * Parses a JSON body, never throwing: a truncated or empty POST (double click,
- * aborted fetch) must answer 400 with a reason, not Hono's text/plain 500
- * ("Internal Server Error") that the dashboard can only show as "HTTP 500".
+ * Parses a JSON body, never throwing. State-changing endpoints must use this
+ * and answer `400` on `{ ok: false }`: an aborted or truncated request used to
+ * be read as `{}`, which on e.g. `DELETE /providers/:id/keys` degraded into
+ * "delete every key". `allowEmpty` keeps the historical `{}` for endpoints
+ * whose body is genuinely optional (a bare toggle POST).
  */
-async function readBody(c: any): Promise<Record<string, any>> {
+async function readBodyStrict(c: any, options: { allowEmpty?: boolean } = {}): Promise<BodyResult> {
+  let raw: unknown;
   try {
-    const parsed = await c.req.json();
-    return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : {};
+    raw = await c.req.json();
   } catch {
-    return {};
+    if (options.allowEmpty) {
+      const text = await c.req.text().catch(() => "");
+      if (!String(text || "").trim()) return { ok: true, body: {} };
+    }
+    return { ok: false, response: invalidBody("invalid_json") };
   }
+  if (raw === null || raw === undefined || raw === "") {
+    return options.allowEmpty
+      ? { ok: true, body: {} }
+      : { ok: false, response: invalidBody("empty") };
+  }
+  if (typeof raw !== "object" || Array.isArray(raw)) {
+    return { ok: false, response: invalidBody("not_object") };
+  }
+  return { ok: true, body: raw as Record<string, any> };
+}
+
+/** Legacy permissive reader for endpoints whose body is entirely optional. */
+async function readBody(c: any): Promise<Record<string, any>> {
+  const parsed = await readBodyStrict(c, { allowEmpty: true });
+  return parsed.ok ? parsed.body : {};
+}
+
+/**
+ * Budget / rate fields posted on a virtual key.
+ *
+ * A stored non-positive budget used to brick the key (`checkBudget` treated
+ * any truthy limit as active and `spent >= -5` is always true → 402 forever).
+ * Values are validated here as well as clamped in `checkBudget`. `null` /
+ * `undefined` / `""` clear the field (meaning "no limit").
+ */
+interface VirtualKeyLimits {
+  rpmLimit?: number;
+  dailyBudgetUsd?: number;
+  monthlyBudgetUsd?: number;
+}
+
+function parseVirtualKeyLimits(
+  body: Record<string, any>,
+): { ok: true; limits: VirtualKeyLimits } | { ok: false; message: string } {
+  const limits: VirtualKeyLimits = {};
+  if (body.rpmLimit !== undefined) {
+    const raw = body.rpmLimit;
+    if (raw !== null && raw !== "") {
+      if (typeof raw !== "number" || !Number.isInteger(raw) || raw <= 0) {
+        return { ok: false, message: "rpmLimit must be a positive integer (leave it empty for no limit)." };
+      }
+      limits.rpmLimit = raw;
+    } else {
+      limits.rpmLimit = undefined;
+    }
+  }
+  for (const field of ["dailyBudgetUsd", "monthlyBudgetUsd"] as const) {
+    if (body[field] === undefined) continue;
+    const raw = body[field];
+    if (raw !== null && raw !== "") {
+      if (typeof raw !== "number" || !Number.isFinite(raw) || raw <= 0) {
+        return {
+          ok: false,
+          message: `${field} must be a positive number of USD (leave it empty for no limit).`,
+        };
+      }
+      limits[field] = raw;
+    } else {
+      limits[field] = undefined;
+    }
+  }
+  return { ok: true, limits };
 }
 
 adminRouter.post("/providers", async (c) => {
-  const body = (await readBody(c)) as Partial<CustomProvider>;
+  const parsed = await readBodyStrict(c);
+  if (!parsed.ok) return parsed.response;
+  const body = parsed.body as Partial<CustomProvider> & { overwrite?: boolean };
   const name = body.name?.trim();
   const baseUrl = body.baseUrl?.trim();
   if (!name || !baseUrl) {
     return c.json({ error: { message: "name and baseUrl are required", type: "validation" } }, 400);
+  }
+  if (!/^https?:\/\/[^\s]+$/i.test(baseUrl)) {
+    return c.json({ error: { message: "baseUrl must be an http:// or https:// URL.", type: "validation" } }, 400);
+  }
+  if (body.protocol !== undefined && body.protocol !== "openai" && body.protocol !== "anthropic") {
+    return c.json({ error: { message: 'protocol must be "openai" or "anthropic".', type: "validation" } }, 400);
+  }
+  for (const field of ["costPerMillionInput", "costPerMillionOutput"] as const) {
+    const value = body[field];
+    if (value !== undefined && (typeof value !== "number" || !Number.isFinite(value) || value < 0)) {
+      return c.json(
+        { error: { message: `${field} must be a finite, non-negative number.`, type: "validation" } },
+        400,
+      );
+    }
+  }
+  if (body.models !== undefined && (!Array.isArray(body.models) || body.models.some((m) => typeof m !== "string"))) {
+    return c.json({ error: { message: "models must be an array of model ids.", type: "validation" } }, 400);
+  }
+  if (body.apiKeys !== undefined && (!Array.isArray(body.apiKeys) || body.apiKeys.some((k) => typeof k !== "string"))) {
+    return c.json({ error: { message: "apiKeys must be an array of strings.", type: "validation" } }, 400);
   }
   const rawId = body.id?.trim() ? slugifyProviderId(body.id.trim()) : slugifyProviderId(name);
   const id = normalizeProviderId(rawId);
@@ -836,6 +984,27 @@ adminRouter.post("/providers", async (c) => {
     });
   }
 
+  // P1-S3: creating over an existing custom provider (e.g. two names that
+  // slugify to the same id) used to replace its models/settings silently. The
+  // client sends `overwrite: true` after confirmation; anything else is 409.
+  {
+    const current = await getAdminConfig(c.env);
+    if (current.customProviders?.[id] && body.overwrite !== true) {
+      return c.json(
+        {
+          ok: false,
+          error: {
+            message: `A provider with id "${id}" already exists. Confirm to overwrite it.`,
+            type: "conflict",
+            code: "provider_exists",
+            id,
+          },
+        },
+        409,
+      );
+    }
+  }
+
   const cfg = await mutateAdminConfig(c.env, (cfg) => {
     cfg.customProviders[id] = {
       id,
@@ -846,8 +1015,7 @@ adminRouter.post("/providers", async (c) => {
       models: body.models || [],
       freeTier: body.freeTier ?? false,
       costPerMillionInput: body.costPerMillionInput ?? 0,
-      costPerMillionOutput: body.costPerMillionOutput ?? 0,
-      supportsStreaming: body.supportsStreaming ?? true,
+      costPerMillionOutput: body.costPerMillionOutput ?? 0,      supportsStreaming: body.supportsStreaming ?? true,
       supportsTools: body.supportsTools ?? false,
       supportsVision: body.supportsVision ?? false,
       ...(body.iconUrl?.trim() ? { iconUrl: body.iconUrl.trim() } : {}),
@@ -883,7 +1051,9 @@ adminRouter.post("/providers", async (c) => {
 
 adminRouter.post("/providers/:id/icon", async (c) => {
   const id = normalizeProviderId(c.req.param("id"));
-  const body = (await readBody(c)) as { iconUrl?: string };
+  const parsed = await readBodyStrict(c);
+  if (!parsed.ok) return parsed.response;
+  const body = parsed.body as { iconUrl?: string };
   const cfg = await getAdminConfig(c.env);
   const custom = cfg.customProviders[id];
   const explicitIconUrl = body.iconUrl?.trim() || custom?.iconUrl?.trim() || "";
@@ -940,18 +1110,39 @@ adminRouter.delete("/providers/:id/icon", async (c) => {
 
 adminRouter.delete("/providers/:id", async (c) => {
   const id = normalizeProviderId(c.req.param("id"));
-  const existing = (await getAdminConfig(c.env)).customProviders[id];
+  const current = await getAdminConfig(c.env);
+  const existing = current.customProviders[id];
   if (!existing) return c.json({ error: { message: "Provider not found", type: "not_found" } }, 404);
+
+  // P1-S4: remove everything keyed by this provider, not only the definition:
+  // compiled routes (the read path resolves `model:route:*` directly), toggles,
+  // added/removed models, proxy wiring. Otherwise a re-created provider
+  // inherits the old state and its models stay callable until a full sync.
+  const targets = routeTargetsFor(current, id).allModels.map((modelId) => ({ providerId: id, modelId }));
+  const compiled = await removeCompiled(c.env, targets);
   const cfg = await mutateAdminConfig(c.env, (cfg) => {
     delete cfg.customProviders[id];
+    delete cfg.providerStates[id];
+    delete cfg.providerSettings?.[id];
+    delete cfg.customModels[id];
+    delete cfg.removedModels[id];
+    delete cfg.providerBaseUrls?.[id];
+    delete cfg.providerProxyUrls?.[id];
+    delete cfg.proxyAssignments?.[id];
+    const prefix = `${id}/`;
+    for (const key of Object.keys(cfg.modelStates || {})) {
+      if (key.startsWith(prefix)) delete cfg.modelStates[key];
+    }
   });
   await removeProviderKeys(c.env, id, await getCustomProviderKeys(c.env, id));
-  return c.json({ ok: true, id, customProviders: cfg.customProviders });
+  return c.json({ ok: true, id, customProviders: cfg.customProviders, compiled });
 });
 
 adminRouter.post("/providers/:id/keys", async (c) => {
   const id = normalizeProviderId(c.req.param("id"));
-  const body = (await readBody(c)) as {
+  const parsed = await readBodyStrict(c);
+  if (!parsed.ok) return parsed.response;
+  const body = parsed.body as {
     keys?: string[];
     credentials?: Array<{
       apiKey?: string;
@@ -995,7 +1186,9 @@ adminRouter.post("/providers/:id/keys", async (c) => {
 
 adminRouter.patch("/providers/:id/keys", async (c) => {
   const id = normalizeProviderId(c.req.param("id"));
-  const body = (await readBody(c)) as {
+  const parsed = await readBodyStrict(c);
+  if (!parsed.ok) return parsed.response;
+  const body = parsed.body as {
     id?: string;
     index?: number;
     name?: string;
@@ -1051,7 +1244,9 @@ adminRouter.patch("/providers/:id/keys", async (c) => {
 
 adminRouter.post("/providers/:id/validate", async (c) => {
   const id = normalizeProviderId(c.req.param("id"));
-  const body = (await readBody(c)) as {
+  const parsed = await readBodyStrict(c);
+  if (!parsed.ok) return parsed.response;
+  const body = parsed.body as {
     apiKey?: string;
     baseUrl?: string;
     model?: string;
@@ -1179,15 +1374,36 @@ adminRouter.post("/providers/:id/validate", async (c) => {
 
 adminRouter.delete("/providers/:id/keys", async (c) => {
   const id = normalizeProviderId(c.req.param("id"));
-  const body = (await readBody(c)) as { keys?: string[]; index?: number };
+  // P1-S2: an empty/truncated body used to read as `{}` and delete EVERY
+  // credential. Bulk deletion now needs an explicit `{"all": true}`; anything
+  // else must name an index or the keys to remove.
+  const parsed = await readBodyStrict(c);
+  if (!parsed.ok) return parsed.response;
+  const body = parsed.body as { keys?: unknown; index?: unknown; all?: unknown };
+  const keys = Array.isArray(body.keys) ? body.keys.filter((k): k is string => typeof k === "string" && Boolean(k.trim())) : [];
+  if (body.all === true) {
+    await setStoredProviderCredentials(c.env, id, []);
+    return c.json({ ok: true, id, keyCount: 0, count: 0, keys: [] as string[] });
+  }
   let remaining: string[];
   if (typeof body.index === "number" && Number.isInteger(body.index) && body.index >= 0) {
     remaining = await removeProviderKeyByIndex(c.env, id, body.index);
-  } else if (!body.keys || body.keys.length === 0) {
-    await setStoredProviderCredentials(c.env, id, []);
-    remaining = [];
+  } else if (keys.length > 0) {
+    remaining = await removeProviderKeys(c.env, id, keys);
   } else {
-    remaining = await removeProviderKeys(c.env, id, body.keys);
+    if (body.keys !== undefined && !Array.isArray(body.keys)) {
+      return c.json({ error: { message: "keys must be an array of API keys.", type: "validation" } }, 400);
+    }
+    return c.json(
+      {
+        error: {
+          message: 'Specify index, keys, or "all": true to delete every key.',
+          type: "validation",
+          code: "keys_required",
+        },
+      },
+      400,
+    );
   }
   return c.json({
     ok: true,
@@ -1200,7 +1416,9 @@ adminRouter.delete("/providers/:id/keys", async (c) => {
 
 adminRouter.post("/providers/:id/models", async (c) => {
   const id = normalizeProviderId(c.req.param("id"));
-  const body = (await readBody(c)) as { model?: string; models?: string[] };
+  const parsed = await readBodyStrict(c);
+  if (!parsed.ok) return parsed.response;
+  const body = parsed.body as { model?: string; models?: string[]; kind?: number; caps?: number };
   const rawModelsToAdd = (body.models && Array.isArray(body.models) ? body.models : [body.model])
     .map((m) => m?.trim())
     .filter((m): m is string => Boolean(m));
@@ -1235,7 +1453,20 @@ adminRouter.post("/providers/:id/models", async (c) => {
     }
   });
   // Write path: classify the new ids and compile their route/group/list rows.
-  const compiled = await compileProvider(c.env, cfg, id, { useDict: true });
+  // An explicit `kind` (or `caps`) on the request becomes a manual override
+  // for exactly these models, used by the add-model callers that know better
+  // than the heuristics (a pinned Workers AI id, a decision model, …).
+  const added = new Set(rawModelsToAdd);
+  const compiled =
+    typeof body.kind === "number" || typeof body.caps === "number"
+      ? await compileProvider(c.env, cfg, id, {
+          useDict: true,
+          overrideFor: (modelId) =>
+            added.has(modelId)
+              ? { ...(typeof body.kind === "number" ? { kind: body.kind } : {}), ...(typeof body.caps === "number" ? { caps: body.caps } : {}) }
+              : undefined,
+        })
+      : await compileProvider(c.env, cfg, id, { useDict: true });
   return c.json({
     ok: true,
     id,
@@ -1249,7 +1480,9 @@ adminRouter.post("/providers/:id/models", async (c) => {
 
 adminRouter.post("/providers/:id/fetch-models", async (c) => {
   const id = normalizeProviderId(c.req.param("id"));
-  const body = (await readBody(c)) as {
+  const parsed = await readBodyStrict(c);
+  if (!parsed.ok) return parsed.response;
+  const body = parsed.body as {
     apiKey?: string;
     baseUrl?: string;
     apply?: boolean;
@@ -1338,10 +1571,15 @@ adminRouter.post("/providers/:id/fetch-models", async (c) => {
       }
 
       const prefix = `${id}/`;
+      // P1-S6: only state of models the upstream used to list is obsolete.
+      // Admin-added entries (`customModels`) that the listing does not return
+      // keep their state — otherwise a sync silently re-enabled a model the
+      // admin had disabled.
+      const trackedCustom = new Set(mut.customModels[id] || []);
       for (const key of Object.keys(mut.modelStates)) {
         if (key.startsWith(prefix)) {
           const modelName = key.slice(prefix.length);
-          if (!upstreamSet.has(modelName)) {
+          if (!upstreamSet.has(modelName) && !trackedCustom.has(modelName)) {
             delete mut.modelStates[key];
           }
         }
@@ -1398,7 +1636,9 @@ const TEST_MODELS_PER_INVOCATION = 40;
 
 adminRouter.post("/providers/:id/test-models", async (c) => {
   const id = normalizeProviderId(c.req.param("id"));
-  const body = (await readBody(c)) as {
+  const parsed = await readBodyStrict(c);
+  if (!parsed.ok) return parsed.response;
+  const body = parsed.body as {
     apiKey?: string;
     baseUrl?: string;
     models?: string[];
@@ -1550,7 +1790,9 @@ adminRouter.post("/providers/:id/test-models", async (c) => {
 
 adminRouter.delete("/providers/:id/models", async (c) => {
   const id = normalizeProviderId(c.req.param("id"));
-  const body = (await readBody(c)) as { model: string };
+  const parsed = await readBodyStrict(c);
+  if (!parsed.ok) return parsed.response;
+  const body = parsed.body as { model: string };
   const model = body.model?.trim();
   if (!model) return c.json({ error: { message: "Model name is required", type: "validation" } }, 400);
   const cfg = await mutateAdminConfig(c.env, (cfg) => {
@@ -1613,7 +1855,9 @@ adminRouter.get("/models", async (c) => {
 });
 
 adminRouter.post("/models", async (c) => {
-  const body = (await readBody(c)) as { provider: string; model: string };
+  const parsed = await readBodyStrict(c);
+  if (!parsed.ok) return parsed.response;
+  const body = parsed.body as { provider: string; model: string };
   const model = body.model?.trim();
   const provider = normalizeProviderId(body.provider?.trim() || "");
   if (!model || !provider) {
@@ -1646,7 +1890,9 @@ adminRouter.post("/models", async (c) => {
 });
 
 adminRouter.post("/models/toggle", async (c) => {
-  const body = (await readBody(c)) as { provider: string; model: string; enabled?: boolean };
+  const parsed = await readBodyStrict(c);
+  if (!parsed.ok) return parsed.response;
+  const body = parsed.body as { provider: string; model: string; enabled?: boolean };
   const provider = normalizeProviderId(body.provider?.trim() || "");
   const model = body.model?.trim();
   if (!provider || !model) {
@@ -1658,12 +1904,19 @@ adminRouter.post("/models/toggle", async (c) => {
     cfg.modelStates[mk] = { enabled: typeof body.enabled === "boolean" ? body.enabled : !current };
   });
   const target = { providerId: provider, modelId: model };
-  if (cfg.modelStates[mk].enabled) {
-    await compileProvider(c.env, cfg, provider, { useDict: false });
-  } else {
-    await removeCompiled(c.env, [target]);
-  }
-  return c.json({ ok: true, provider, model, enabled: cfg.modelStates[mk].enabled });
+  const enabledNow = cfg.modelStates[mk].enabled;
+  const compiled = enabledNow
+    ? await compileProvider(c.env, cfg, provider, { useDict: false })
+    : await removeCompiled(c.env, [target]);
+  // P1-S8: a failed compile/remove is not a successful toggle: the model would
+  // stay unroutable (or stay routable while "disabled") and the 200 hid it.
+  return c.json({
+    ok: compiled?.ok !== false,
+    provider,
+    model,
+    enabled: enabledNow,
+    compiled,
+  });
 });
 
 /**
@@ -1672,7 +1925,9 @@ adminRouter.post("/models/toggle", async (c) => {
  * N requests × (config read-modify-write + compile).
  */
 adminRouter.post("/models/toggle-batch", async (c) => {
-  const body = (await readBody(c)) as { provider: string; models?: string[]; enabled?: boolean };
+  const parsed = await readBodyStrict(c);
+  if (!parsed.ok) return parsed.response;
+  const body = parsed.body as { provider: string; models?: string[]; enabled?: boolean };
   const provider = normalizeProviderId(body.provider?.trim() || "");
   const models = Array.from(
     new Set(
@@ -1713,38 +1968,77 @@ adminRouter.post("/models/toggle-batch", async (c) => {
 // ---------------------------------------------------------------------------
 // Compiled model routes — batch sync + reclassify (Phase 3 write path)
 // ---------------------------------------------------------------------------
+/**
+ * Runs a model sync batch and separates the two `null` outcomes (P1-S7): a
+ * missing KV (503, "not configured") and a compile/storage failure (500 with
+ * the caught reason) used to be reported as the same "OMNI_KEYS is not
+ * configured" 503.
+ */
+async function runModelSync(
+  c: any,
+  providerId: string | undefined,
+  cursor: number | undefined,
+  options: { useDict?: boolean; reclassify?: boolean; forceDict?: boolean },
+): Promise<{ ok: true; result: Record<string, unknown> } | { ok: false; response: Response }> {
+  if (!c.env.OMNI_KEYS) {
+    return {
+      ok: false,
+      response: c.json(
+        { ok: false, error: "Model route store (OMNI_KEYS) is not configured", code: "kv_not_configured", processed: 0, nextCursor: null },
+        503,
+      ),
+    };
+  }
+  const cfg = await getAdminConfig(c.env);
+  // Compile errors are logged inside syncModelsBatch; surface the last one.
+  takeLastModelSyncError();
+  const result = await syncModelsBatch(c.env, cfg, providerId, cursor, options);
+  if (!result) {
+    const reason = takeLastModelSyncError() || "Model sync failed";
+    return {
+      ok: false,
+      response: c.json(
+        { ok: false, error: reason, code: "compile_failed", processed: 0, nextCursor: null },
+        500,
+      ),
+    };
+  }
+  return { ok: true, result: result as unknown as Record<string, unknown> };
+}
+
 adminRouter.post("/models/sync", async (c) => {
-  const body = (await readBody(c)) as {
+  // No body is the common dashboard call (full sync): body is optional.
+  const parsed = await readBodyStrict(c, { allowEmpty: true });
+  if (!parsed.ok) return parsed.response;
+  const body = parsed.body as {
     provider?: string;
     cursor?: number;
   };
   const providerId = body.provider ? normalizeProviderId(body.provider) : undefined;
-  const cfg = await getAdminConfig(c.env);
-  const result = await syncModelsBatch(c.env, cfg, providerId, body.cursor, { useDict: true });
-  if (!result) {
-    return c.json({ ok: false, error: "Model route store (OMNI_KEYS) is not configured", processed: 0, nextCursor: null }, 503);
-  }
-  return c.json({ ok: true, ...result });
+  const run = await runModelSync(c, providerId, body.cursor, { useDict: true });
+  if (!run.ok) return run.response;
+  return c.json({ ok: true, ...run.result });
 });
 
 adminRouter.post("/models/reclassify", async (c) => {
-  const body = (await readBody(c)) as { provider?: string; cursor?: number; forceDict?: boolean };
+  const parsed = await readBodyStrict(c);
+  if (!parsed.ok) return parsed.response;
+  const body = parsed.body as { provider?: string; cursor?: number; forceDict?: boolean };
   const providerId = body.provider ? normalizeProviderId(body.provider) : undefined;
-  const cfg = await getAdminConfig(c.env);
   // Re-classify family/default-grade entries with the current rules.
-  const result = await syncModelsBatch(c.env, cfg, providerId, body.cursor, {
+  const run = await runModelSync(c, providerId, body.cursor, {
     useDict: true,
     forceDict: body.forceDict === true,
     reclassify: true,
   });
-  if (!result) {
-    return c.json({ ok: false, error: "Model route store (OMNI_KEYS) is not configured", processed: 0, nextCursor: null }, 503);
-  }
-  return c.json({ ok: true, reclassified: true, ...result });
+  if (!run.ok) return run.response;
+  return c.json({ ok: true, reclassified: true, ...run.result });
 });
 
 adminRouter.put("/models/override", async (c) => {
-  const body = (await readBody(c)) as {
+  const parsed = await readBodyStrict(c);
+  if (!parsed.ok) return parsed.response;
+  const body = parsed.body as {
     provider?: string;
     model?: string;
     kind?: number;
@@ -1759,6 +2053,27 @@ adminRouter.put("/models/override", async (c) => {
     return c.json({ error: { message: "provider and model are required", type: "validation" } }, 400);
   }
   const num = (value: unknown) => (typeof value === "number" && Number.isFinite(value) && value >= 0 ? Math.floor(value) : undefined);
+  const KIND_MASK = 127; // CHAT|EMBEDDING|IMAGE|STT|TTS|DECISION|RERANK
+  const CAPS_MASK = 31; // TOOLS|VISION|REASONING|CODING|STRUCTURED_OUTPUT
+  const reject = (message: string) =>
+    c.json({ error: { message, type: "validation", code: "invalid_override" } }, 400);
+  if (!body.reset) {
+    if (body.kind !== undefined && body.kind !== null) {
+      const kind = num(body.kind);
+      if (kind === undefined || (kind & ~KIND_MASK) !== 0) {
+        return reject(`kind must be an endpoint bitmask integer 0-${KIND_MASK}.`);
+      }
+    }
+    if (body.caps !== undefined && body.caps !== null) {
+      const caps = num(body.caps);
+      if (caps === undefined || (caps & ~CAPS_MASK) !== 0) {
+        return reject(`caps must be a capability bitmask integer 0-${CAPS_MASK}.`);
+      }
+    }
+    if (body.ctx !== undefined && body.ctx !== null && num(body.ctx) === undefined) {
+      return reject("ctx must be a non-negative integer (0 = unknown).");
+    }
+  }
   const patch = body.reset
     ? undefined
     : {
@@ -1911,7 +2226,9 @@ adminRouter.get("/search", async (c) => {
 });
 
 adminRouter.post("/search", async (c) => {
-  const body = (await readBody(c)) as Record<string, string>;
+  const parsed = await readBodyStrict(c);
+  if (!parsed.ok) return parsed.response;
+  const body = parsed.body as Record<string, string>;
   const activeProvider = body.engine || body.activeProvider;
 
   // Never activate a search engine that cannot serve a request: a provider
@@ -1974,7 +2291,9 @@ adminRouter.post("/search", async (c) => {
 
 adminRouter.post("/search/test", async (c) => {
   const { dispatchSearch } = await import("@/search/dispatcher");
-  const body = (await readBody(c)) as { query: string; provider?: string };
+  const parsed = await readBodyStrict(c, { allowEmpty: true });
+  if (!parsed.ok) return parsed.response;
+  const body = parsed.body as { query: string; provider?: string };
   if (!body.query) return c.json({ error: "query is required" }, 400);
   try {
     const rr = await dispatchSearch({ query: body.query, provider: body.provider as any }, c.env);
@@ -1989,6 +2308,8 @@ adminRouter.post("/search/test", async (c) => {
 // ---------------------------------------------------------------------------
 function isVirtualKeyRestricted(vk: { restricted?: boolean; allowedModels?: string[] }): boolean {
   if (typeof vk.restricted === "boolean") return vk.restricted;
+  // Same rule `isPrincipalRestricted` applies to the resolved principal: an
+  // empty allowlist or a bare "*" does not restrict anything (P1-A1).
   const list = vk.allowedModels || [];
   return list.length > 0 && !list.includes("*");
 }
@@ -2059,28 +2380,55 @@ adminRouter.get("/virtual-keys", async (c) => {
     })),
   });
 });
+/**
+ * Validates and normalizes the allowlist of a (potentially) restricted key.
+ *
+ * P1-A2: `restricted: true` with `["*"]` was stored as "Restricted" while the
+ * matcher lets `*` through every model. The wildcard is stripped (an empty
+ * allowlist on a restricted key is deny-all, which the UI already warns about).
+ */
+function normalizeAllowedModels(raw: unknown, restricted: boolean): { ok: true; allowed: string[] } | { ok: false; message: string } {
+  if (raw !== undefined && (!Array.isArray(raw) || raw.some((s) => typeof s !== "string"))) {
+    return { ok: false, message: "allowedModels must be an array of model ids." };
+  }
+  const list = (Array.isArray(raw) ? raw : []).map((s) => s.trim()).filter(Boolean);
+  const nonStar = list.filter((s) => s !== "*");
+  if (restricted) return { ok: true, allowed: nonStar };
+  return { ok: true, allowed: nonStar.length > 0 ? nonStar : ["*"] };
+}
+
 adminRouter.post("/virtual-keys", async (c) => {
-  const body = (await readBody(c)) as {
-    name?: string;
+  const parsed = await readBodyStrict(c);
+  if (!parsed.ok) return parsed.response;
+  const body = parsed.body as {
+    name?: unknown;
     restricted?: boolean;
-    allowedModels?: string[];
-    rpmLimit?: number;
-    dailyBudgetUsd?: number;
-    monthlyBudgetUsd?: number;
+    allowedModels?: unknown;
+    rpmLimit?: unknown;
+    dailyBudgetUsd?: unknown;
+    monthlyBudgetUsd?: unknown;
   };
-  const name = body.name?.trim() || "EdgeRouter Client";
+  if (body.name !== undefined && typeof body.name !== "string") {
+    return c.json({ error: { message: "name must be a string.", type: "validation" } }, 400);
+  }
+  const name = (body.name as string | undefined)?.trim() || "EdgeRouter Client";
+  const limits = parseVirtualKeyLimits(body);
+  if (!limits.ok) {
+    return c.json({ error: { message: limits.message, type: "validation" } }, 400);
+  }
   const keyId = "sk-" + crypto.randomUUID().replace(/-/g, "").slice(0, 24);
   const hasExplicitRestricted = typeof body.restricted === "boolean";
+  const rawList = Array.isArray(body.allowedModels)
+    ? body.allowedModels.map((s) => (typeof s === "string" ? s.trim() : "")).filter(Boolean)
+    : [];
   const restricted = hasExplicitRestricted
     ? Boolean(body.restricted)
-    : Boolean(body.allowedModels?.length && !body.allowedModels.includes("*"));
-  const allowed = restricted
-    ? Array.isArray(body.allowedModels)
-      ? body.allowedModels.map((s) => s.trim()).filter(Boolean)
-      : []
-    : body.allowedModels?.length
-      ? body.allowedModels
-      : ["*"];
+    : Boolean(rawList.length && !rawList.includes("*"));
+  const normalized = normalizeAllowedModels(body.allowedModels, restricted);
+  if (!normalized.ok) {
+    return c.json({ error: { message: normalized.message, type: "validation" } }, 400);
+  }
+  const allowed = normalized.allowed;
   const createdAt = new Date().toISOString();
   await mutateAdminConfig(c.env, (cfg) => {
     cfg.virtualKeys[keyId] = {
@@ -2089,9 +2437,9 @@ adminRouter.post("/virtual-keys", async (c) => {
       createdAt,
       restricted,
       allowedModels: allowed,
-      rpmLimit: body.rpmLimit,
-      dailyBudgetUsd: body.dailyBudgetUsd,
-      monthlyBudgetUsd: body.monthlyBudgetUsd,
+      rpmLimit: limits.limits.rpmLimit,
+      dailyBudgetUsd: limits.limits.dailyBudgetUsd,
+      monthlyBudgetUsd: limits.limits.monthlyBudgetUsd,
       totalRequests: 0,
       enabled: true,
     };
@@ -2107,9 +2455,9 @@ adminRouter.post("/virtual-keys", async (c) => {
       requestsCount: 0,
       restricted,
       allowedModels: allowed,
-      rpmLimit: body.rpmLimit,
-      dailyBudgetUsd: body.dailyBudgetUsd,
-      monthlyBudgetUsd: body.monthlyBudgetUsd,
+      rpmLimit: limits.limits.rpmLimit,
+      dailyBudgetUsd: limits.limits.dailyBudgetUsd,
+      monthlyBudgetUsd: limits.limits.monthlyBudgetUsd,
       enabled: true,
     },
   });
@@ -2117,30 +2465,60 @@ adminRouter.post("/virtual-keys", async (c) => {
 
 adminRouter.patch("/virtual-keys/:id", async (c) => {
   const id = c.req.param("id");
-  const body = (await readBody(c)) as {
-    name?: string;
-    enabled?: boolean;
-    restricted?: boolean;
-    allowedModels?: string[];
-    rpmLimit?: number | null;
-    dailyBudgetUsd?: number | null;
-    monthlyBudgetUsd?: number | null;
+  const parsed = await readBodyStrict(c);
+  if (!parsed.ok) return parsed.response;
+  const body = parsed.body as {
+    name?: unknown;
+    enabled?: unknown;
+    restricted?: unknown;
+    allowedModels?: unknown;
+    rpmLimit?: unknown;
+    dailyBudgetUsd?: unknown;
+    monthlyBudgetUsd?: unknown;
   };
+  if (body.name !== undefined && typeof body.name !== "string") {
+    return c.json({ error: { message: "name must be a string.", type: "validation" } }, 400);
+  }
+  if (body.enabled !== undefined && typeof body.enabled !== "boolean") {
+    return c.json({ error: { message: "enabled must be a boolean.", type: "validation" } }, 400);
+  }
+  if (body.restricted !== undefined && typeof body.restricted !== "boolean") {
+    return c.json({ error: { message: "restricted must be a boolean.", type: "validation" } }, 400);
+  }
+  const limits = parseVirtualKeyLimits(body);
+  if (!limits.ok) {
+    return c.json({ error: { message: limits.message, type: "validation" } }, 400);
+  }
+  const current = await getAdminConfig(c.env);
+  if (!current.virtualKeys?.[id]) {
+    return c.json({ error: { message: "Virtual key not found", type: "not_found" } }, 404);
+  }
+  const nextRestricted =
+    typeof body.restricted === "boolean"
+      ? body.restricted
+      : Array.isArray(body.allowedModels)
+        ? Boolean(
+            body.allowedModels.map((s) => (typeof s === "string" ? s.trim() : "")).filter(Boolean).length &&
+              !body.allowedModels.includes("*"),
+          )
+        : isVirtualKeyRestricted(current.virtualKeys[id]);
+  const normalized = normalizeAllowedModels(body.allowedModels, nextRestricted);
+  if (!normalized.ok) {
+    return c.json({ error: { message: normalized.message, type: "validation" } }, 400);
+  }
   const cfg = await mutateAdminConfig(c.env, (cfg) => {
     const v = cfg.virtualKeys[id];
     if (!v) return;
     if (typeof body.name === "string" && body.name.trim()) v.name = body.name.trim();
     if (typeof body.enabled === "boolean") v.enabled = body.enabled;
     if (typeof body.restricted === "boolean") v.restricted = body.restricted;
-    if (Array.isArray(body.allowedModels)) {
-      v.allowedModels = body.allowedModels.map((s) => s.trim()).filter(Boolean);
-      if (typeof body.restricted !== "boolean") {
-        v.restricted = v.allowedModels.length > 0 && !v.allowedModels.includes("*");
-      }
+    if (Array.isArray(body.allowedModels) || typeof body.restricted === "boolean") {
+      v.allowedModels = normalized.allowed;
+      if (typeof body.restricted !== "boolean") v.restricted = nextRestricted;
     }
-    if (body.rpmLimit !== undefined) v.rpmLimit = body.rpmLimit ?? undefined;
-    if (body.dailyBudgetUsd !== undefined) v.dailyBudgetUsd = body.dailyBudgetUsd ?? undefined;
-    if (body.monthlyBudgetUsd !== undefined) v.monthlyBudgetUsd = body.monthlyBudgetUsd ?? undefined;
+    if ("rpmLimit" in body) v.rpmLimit = limits.limits.rpmLimit;
+    if ("dailyBudgetUsd" in body) v.dailyBudgetUsd = limits.limits.dailyBudgetUsd;
+    if ("monthlyBudgetUsd" in body) v.monthlyBudgetUsd = limits.limits.monthlyBudgetUsd;
   });
   const v = cfg.virtualKeys[id];
   if (!v) return c.json({ error: { message: "Virtual key not found", type: "not_found" } }, 404);
@@ -2178,7 +2556,9 @@ adminRouter.get("/combos", async (c) => {
 });
 
 adminRouter.post("/combos", async (c) => {
-  const body = (await readBody(c)) as Partial<ComboConfig> & { overwrite?: boolean };
+  const parsed = await readBodyStrict(c);
+  if (!parsed.ok) return parsed.response;
+  const body = parsed.body as Partial<ComboConfig> & { overwrite?: boolean };
   const rawId = body.id?.trim() || body.name?.trim();
   if (!rawId) return c.json({ error: { message: "Combo ID/Name is required", type: "validation" } }, 400);
   const id = slugifyProviderId(rawId);
@@ -2228,9 +2608,15 @@ adminRouter.delete("/combos/:id", async (c) => {
 
 adminRouter.post("/combos/:id/models", async (c) => {
   const id = c.req.param("id");
-  const body = (await readBody(c)) as { provider: string; model: string; weight?: number; priority?: number };
+  const parsed = await readBodyStrict(c);
+  if (!parsed.ok) return parsed.response;
+  const body = parsed.body as { provider: string; model: string; weight?: number; priority?: number };
   if (!body.provider || !body.model) {
     return c.json({ error: { message: "provider and model are required", type: "validation" } }, 400);
+  }
+  const before = await getAdminConfig(c.env);
+  if (!before.combos?.[id]) {
+    return c.json({ error: { message: `Combo "${id}" not found`, type: "not_found", code: "combo_not_found" } }, 404);
   }
   const cfg = await mutateAdminConfig(c.env, (cfg) => {
     if (!cfg.combos[id]) return;
@@ -2245,14 +2631,24 @@ adminRouter.post("/combos/:id/models", async (c) => {
     }
     cfg.combos[id].updatedAt = new Date().toISOString();
   });
+  if (!cfg.combos[id]) {
+    // Deleted between the read and the mutation: same answer as "missing".
+    return c.json({ error: { message: `Combo "${id}" not found`, type: "not_found", code: "combo_not_found" } }, 404);
+  }
   return c.json({ ok: true, id, combo: cfg.combos[id] });
 });
 
 adminRouter.delete("/combos/:id/models", async (c) => {
   const id = c.req.param("id");
-  const body = (await readBody(c)) as { provider: string; model: string };
+  const parsed = await readBodyStrict(c);
+  if (!parsed.ok) return parsed.response;
+  const body = parsed.body as { provider: string; model: string };
   if (!body.provider || !body.model) {
     return c.json({ error: { message: "provider and model are required", type: "validation" } }, 400);
+  }
+  const before = await getAdminConfig(c.env);
+  if (!before.combos?.[id]) {
+    return c.json({ error: { message: `Combo "${id}" not found`, type: "not_found", code: "combo_not_found" } }, 404);
   }
   const cfg = await mutateAdminConfig(c.env, (cfg) => {
     if (cfg.combos[id]) {
@@ -2262,11 +2658,16 @@ adminRouter.delete("/combos/:id/models", async (c) => {
       cfg.combos[id].updatedAt = new Date().toISOString();
     }
   });
+  if (!cfg.combos[id]) {
+    return c.json({ error: { message: `Combo "${id}" not found`, type: "not_found", code: "combo_not_found" } }, 404);
+  }
   return c.json({ ok: true, id, combo: cfg.combos[id] });
 });
 
 adminRouter.post("/combos/test", async (c) => {
-  const body = (await readBody(c)) as {
+  const parsed = await readBodyStrict(c, { allowEmpty: true });
+  if (!parsed.ok) return parsed.response;
+  const body = parsed.body as {
     comboId?: string;
     targets?: Array<{ provider: string; model: string }>;
   };
@@ -2284,6 +2685,15 @@ adminRouter.post("/combos/test", async (c) => {
       { provider: "cerebras", model: "llama3.3-70b" },
       { provider: "cloudflare-ai", model: "@cf/meta/llama-3.3-70b-instruct-fp8-fast" },
     ];
+  }
+
+  // P1-S5: `getProviderConfig` only knows custom providers this isolate
+  // registered (chat traffic does that lazily). Hydrate from the config so a
+  // custom-provider step does not 404 depending on which isolate answered.
+  for (const custom of Object.values(cfg.customProviders || {})) {
+    if (custom && typeof custom === "object" && custom.baseUrl && !getProviderConfig(normalizeProviderId(custom.id))) {
+      registerCustomProvider(normalizeProviderId(custom.id), custom as any);
+    }
   }
 
   const results: Array<Awaited<ReturnType<typeof executeDirectProviderTest>>> = [];
@@ -2339,7 +2749,9 @@ adminRouter.get("/antigravity/status", async (c) => {
   const { listAntigravityAccounts } = await import("@/oauth/antigravity");
   const [{ clientId, isConfigured }, accounts] = await Promise.all([
     getAntigravityOAuthCredentials(c.env),
-    listAntigravityAccounts(c.env),
+    // Read-only (P2): a status GET must never write KV — accounts whose email
+    // is not cached yet resolve it live and leave the stored row untouched.
+    listAntigravityAccounts(c.env, { persist: false }),
   ]);
   return c.json({
     ok: true,
@@ -2354,7 +2766,10 @@ adminRouter.get("/antigravity/status", async (c) => {
 
 adminRouter.delete("/antigravity/accounts", async (c) => {
   const { removeAntigravityAccounts } = await import("@/oauth/antigravity");
-  const body = (await readBody(c)) as {
+  // Optional body (id / index / all may come from the query string).
+  const parsed = await readBodyStrict(c, { allowEmpty: true });
+  if (!parsed.ok) return parsed.response;
+  const body = parsed.body as {
     index?: number;
     id?: string;
     all?: boolean;
@@ -2378,6 +2793,40 @@ adminRouter.delete("/antigravity/accounts", async (c) => {
 
   const result = await removeAntigravityAccounts(c.env, { index, id, all });
   if (!all && result.removed === 0) {
+    // Comma-separated ids: each dialect has its own id form (stored id since
+    // credentials got ids, token-hash / `idx_N` for legacy rows), and the
+    // status list exposes only one. Try the others before answering 404.
+    const fallbackIds = id
+      ? Array.from(new Set(id.split(",").map((s) => s.trim()).filter(Boolean)))
+      : [];
+    const fallbackIndexes = fallbackIds
+      .map((candidate) => /^idx_(\d+)$/.exec(candidate))
+      .filter((m): m is RegExpExecArray => Boolean(m))
+      .map((m) => Number(m[1]));
+    for (const candidate of fallbackIds) {
+      const retry = await removeAntigravityAccounts(c.env, { id: candidate, all: false });
+      if (retry.removed > 0) {
+        return c.json({
+          ok: true,
+          removed: retry.removed,
+          accountCount: retry.accounts.length,
+          accounts: retry.accounts,
+          message: "Antigravity account removed.",
+        });
+      }
+    }
+    for (const candidateIndex of fallbackIndexes) {
+      const retry = await removeAntigravityAccounts(c.env, { index: candidateIndex, all: false });
+      if (retry.removed > 0) {
+        return c.json({
+          ok: true,
+          removed: retry.removed,
+          accountCount: retry.accounts.length,
+          accounts: retry.accounts,
+          message: "Antigravity account removed.",
+        });
+      }
+    }
     return c.json({ error: { message: "Antigravity account not found", type: "not_found" } }, 404);
   }
 
@@ -2391,7 +2840,9 @@ adminRouter.delete("/antigravity/accounts", async (c) => {
 });
 
 adminRouter.post("/antigravity/config", async (c) => {
-  const body = (await readBody(c)) as { clientId: string; clientSecret: string };
+  const parsed = await readBodyStrict(c);
+  if (!parsed.ok) return parsed.response;
+  const body = parsed.body as { clientId: string; clientSecret: string };
   const clientId = body.clientId?.trim();
   const clientSecret = body.clientSecret?.trim();
   if (!clientId || !clientSecret) {
@@ -2421,7 +2872,9 @@ adminRouter.get("/settings/auth-token", async (c) => {
 });
 
 adminRouter.put("/settings/auth-token", async (c) => {
-  const body = (await readBody(c)) as { token: string };
+  const parsed = await readBodyStrict(c);
+  if (!parsed.ok) return parsed.response;
+  const body = parsed.body as { token: string };
   const token = body.token?.trim();
   if (!token || token.length < 4) {
     return c.json(
@@ -2465,12 +2918,52 @@ adminRouter.get("/settings", async (c) => {
   });
 });
 
+const GATEWAY_STRATEGIES = new Set([
+  "priority",
+  "round-robin",
+  "p2c",
+  "lowest-cost",
+  "random",
+  "auto-combo",
+]);
+
 adminRouter.patch("/settings", async (c) => {
-  const body = (await readBody(c)) as Partial<GatewaySettings>;
+  const parsed = await readBodyStrict(c);
+  if (!parsed.ok) return parsed.response;
+  const body = parsed.body as Partial<GatewaySettings>;
+  if (body.defaultRoutingStrategy !== undefined) {
+    const strategy = String(body.defaultRoutingStrategy || "").trim();
+    if (!GATEWAY_STRATEGIES.has(strategy)) {
+      return c.json(
+        { error: { message: `defaultRoutingStrategy must be one of: ${[...GATEWAY_STRATEGIES].join(", ")}.`, type: "validation" } },
+        400,
+      );
+    }
+  }
+  if (body.proxyRelayUrl !== undefined && body.proxyRelayUrl !== null) {
+    if (typeof body.proxyRelayUrl !== "string") {
+      return c.json({ error: { message: "proxyRelayUrl must be a string.", type: "validation" } }, 400);
+    }
+    const relay = body.proxyRelayUrl.trim();
+    if (relay && !isValidProxyUrl(relay)) {
+      return c.json(
+        {
+          error: {
+            message: "Invalid relay URL. Use the Node relay endpoint, e.g. https://relay.example.com/?url={url}",
+            type: "validation",
+          },
+        },
+        400,
+      );
+    }
+  }
+  if (body.disabledCircuitProviders !== undefined && !Array.isArray(body.disabledCircuitProviders)) {
+    return c.json({ error: { message: "disabledCircuitProviders must be an array of provider ids.", type: "validation" } }, 400);
+  }
   const cfg = await mutateAdminConfig(c.env, (cfg) => {
     cfg.gatewaySettings = {
       ...(cfg.gatewaySettings || {}),
-      ...(body.defaultRoutingStrategy !== undefined ? { defaultRoutingStrategy: body.defaultRoutingStrategy } : {}),
+      ...(body.defaultRoutingStrategy !== undefined ? { defaultRoutingStrategy: String(body.defaultRoutingStrategy).trim() } : {}),
       ...(body.defaultOutputStyle !== undefined ? { defaultOutputStyle: body.defaultOutputStyle } : {}),
       ...(typeof body.enableModalityBridge === "boolean" ? { enableModalityBridge: body.enableModalityBridge } : {}),
       ...(typeof body.enableContextCompression === "boolean"
@@ -2500,13 +2993,26 @@ adminRouter.get("/usage", async (c) => {
     { id: "master", name: "Master Token" },
     ...Object.values(cfg.virtualKeys || {}).map((vk) => ({ id: vk.id, name: vk.name })),
   ];
-  const summaries = await Promise.all(
+  const summaries = await Promise.allSettled(
     principals.map(async (p) => ({
       id: p.id,
       name: p.name,
       keyPreview: p.id === "master" ? "master" : maskSecret(p.id),
       ...(await getUsageSummary(c.env, p.id)),
     }))
+  ).then((settled) =>
+    settled.map((entry, index) => {
+      if (entry.status === "fulfilled") return entry.value;
+      // One unreadable principal must not blank the whole usage page.
+      return {
+        id: principals[index].id,
+        name: principals[index].name,
+        keyPreview: principals[index].id === "master" ? "master" : maskSecret(principals[index].id),
+        daily: null,
+        monthly: null,
+        error: entry.reason instanceof Error ? entry.reason.message : String(entry.reason),
+      };
+    })
   );
   return c.json({ ok: true, summaries });
 });
@@ -2535,7 +3041,9 @@ adminRouter.get("/circuits", async (c) => {
 });
 
 adminRouter.post("/circuits/toggle", async (c) => {
-  const body = (await readBody(c)) as { enabled?: boolean };
+  const parsed = await readBodyStrict(c, { allowEmpty: true });
+  if (!parsed.ok) return parsed.response;
+  const body = parsed.body as { enabled?: boolean };
   const cfg = await mutateAdminConfig(c.env, (mut) => {
     const current = mut.gatewaySettings?.enableCircuitBreaker !== false;
     const next = typeof body.enabled === "boolean" ? body.enabled : !current;
@@ -2545,12 +3053,23 @@ adminRouter.post("/circuits/toggle", async (c) => {
     };
   });
   const globalEnabled = cfg.gatewaySettings?.enableCircuitBreaker !== false;
+  if (globalEnabled) {
+    // Re-enabling the breaker resets every stored circuit (like the per-provider
+    // toggle does on disable): trips recorded while it was off, or before it was
+    // switched off, must not mute a provider the admin just asked to re-check.
+    const providers = Array.from(
+      new Set([...Object.keys(PROVIDER_REGISTRY), ...Object.keys(cfg.customProviders || {})]),
+    );
+    await Promise.allSettled(providers.map((p) => resetCircuit(c.env, p)));
+  }
   return c.json({ ok: true, globalEnabled });
 });
 
 adminRouter.post("/circuits/:provider/toggle", async (c) => {
   const provider = normalizeProviderId(c.req.param("provider"));
-  const body = (await readBody(c)) as { enabled?: boolean };
+  const parsed = await readBodyStrict(c);
+  if (!parsed.ok) return parsed.response;
+  const body = parsed.body as { enabled?: boolean };
   const cfg = await mutateAdminConfig(c.env, (mut) => {
     const list = new Set(mut.gatewaySettings?.disabledCircuitProviders || []);
     const currentlyEnabled = !list.has(provider);
@@ -2580,50 +3099,39 @@ adminRouter.post("/circuits/:provider/reset", async (c) => {
 // Quota Tracker
 // ---------------------------------------------------------------------------
 adminRouter.get("/quotas", async (c) => {
-  const all = await listQuotaConnections(c.env);
-  // A static "this provider has a quota API" flag is not data: probe each
-  // supported connection (the dashboard refreshes quotas one by one anyway) so
-  // the main grid only lists connections that really returned buckets. Only
-  // statically supported providers are probed; others are never fetched.
-  const probed = await Promise.all(
-    all.map(async (conn) => {
-      if (!conn.quotaSupported) return conn;
-      try {
-        const result = await fetchConnectionQuota(c.env, conn.provider, {
-          index: conn.index,
-          id: conn.connectionId,
-        });
-        return {
-          ...conn,
-          quotas: result.quotas || [],
-          plan: result.plan,
-          quotaSupported: result.quotaSupported !== false,
-          error: result.error,
-          message: result.message,
-        };
-      } catch (err) {
-        return { ...conn, quotas: [], error: err instanceof Error ? err.message : String(err) };
-      }
-    })
-  );
-  const { supported: connections, unsupported } = partitionQuotaConnections(probed);
-  return c.json({ ok: true, connections, unsupported });
+  // P1-C6: list + live-probe behind one cache, a concurrency cap and a total
+  // deadline. Live-probing every key on every call (up to 3 chained upstream
+  // requests per Antigravity account) used to be unbounded work for a polled
+  // endpoint.
+  const result = await listAndProbeQuotas(c.env, { concurrency: 4, deadlineMs: 12_000 });
+  return c.json({
+    ok: true,
+    connections: result.connections,
+    unsupported: result.unsupported,
+    timedOut: result.timedOut,
+  });
 });
 
 adminRouter.post("/quotas/fetch", async (c) => {
-  const body = (await readBody(c)) as {
+  const parsed = await readBodyStrict(c);
+  if (!parsed.ok) return parsed.response;
+  const body = parsed.body as {
     provider?: string;
     index?: number;
     id?: string;
+    refresh?: boolean;
   };
   const provider = body.provider?.trim();
   if (!provider) {
     return c.json({ error: { message: "provider is required", type: "validation" } }, 400);
   }
-  const result = await fetchConnectionQuota(c.env, provider, {
-    index: body.index,
-    id: body.id,
-  });
+  // Manual card refresh: `force` bypasses the cache; the default reuses it.
+  const result = await fetchConnectionQuotaCached(
+    c.env,
+    provider,
+    { index: body.index, id: body.id },
+    { force: body.refresh === true },
+  );
   return c.json({ ok: true, ...result });
 });
 

@@ -23,6 +23,7 @@ import {
   compileTargets,
   deriveChatList,
   removeTargets,
+  pinnedTargetInput,
   upstreamModelId,
   type CompileResult,
   type ListEndpoint,
@@ -101,21 +102,58 @@ function kvFor(env: EnvBindings): DictKv | undefined {
 }
 
 /**
+ * Last compile error seen by `compileProviderModels` / `syncModelsBatch`.
+ *
+ * Both return `null` for "not configured" AND for "the compile threw"; the
+ * admin routes need to tell those apart (P1-S7), and callers run them in the
+ * same isolate that reports the failure. Holds the message only (never
+ * secrets — it is an exception message).
+ */
+let lastModelSyncError: string | null = null;
+
+export function takeLastModelSyncError(): string | null {
+  const message = lastModelSyncError;
+  lastModelSyncError = null;
+  return message;
+}
+
+export function clearLastModelSyncError(): void {
+  lastModelSyncError = null;
+}
+
+function recordModelSyncError(err: unknown): void {
+  lastModelSyncError = err instanceof Error ? err.message : String(err);
+}
+
+/**
  * Compiles a provider's models (Add Model, Sync, provider enable).
  *
- * Returns the compile summary, or null when the write path is not configured.
+ * Returns the compile summary, or null when the write path is not configured
+ * (or the compile threw — see `takeLastModelSyncError`).
  */
 export async function compileProviderModels(
   env: EnvBindings,
   cfg: AdminConfig,
   providerId: string,
-  options: { useDict?: boolean; forceDict?: boolean; reclassify?: boolean } = {},
+  options: {
+    useDict?: boolean;
+    forceDict?: boolean;
+    reclassify?: boolean;
+    /** Per-target overrides for this call (Add Model with an explicit kind). */
+    overrideFor?: (modelId: string) => { kind?: number; caps?: number; ctx?: number } | undefined;
+  } = {},
 ): Promise<CompileResult | null> {
   const kv = kvFor(env);
   if (!kv) return null;
   try {
-    const targets = enabledTargets(cfg, providerId);
-    if (targets.length === 0) return null;
+    const baseTargets = enabledTargets(cfg, providerId);
+    if (baseTargets.length === 0) return null;
+    const targets = options.overrideFor
+      ? baseTargets.map((target) => {
+          const override = options.overrideFor!(target.modelId);
+          return override ? pinnedTargetInput({ ...target, override }) : target;
+        })
+      : baseTargets;
     return await compileTargets(kv, withDiscoveredCtx(targets), {
       useDict: options.useDict ?? true,
       forceDict: options.forceDict,
@@ -123,6 +161,7 @@ export async function compileProviderModels(
     });
   } catch (err) {
     console.error("[models] compileProviderModels failed:", err);
+    recordModelSyncError(err);
     return null;
   }
 }
@@ -161,6 +200,7 @@ export async function syncModelsBatch(
     return { processed: batch.length, nextCursor, names: result.names, synced: await readSynced(kv) };
   } catch (err) {
     console.error("[models] syncModelsBatch failed:", err);
+    recordModelSyncError(err);
     return null;
   }
 }

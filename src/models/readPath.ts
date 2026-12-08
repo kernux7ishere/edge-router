@@ -41,7 +41,8 @@ import {
   retryAfterSeconds,
   routeSupportsEndpoint,
 } from "./routeCache";
-import type { CompiledRoute } from "./compile";
+import { routeTargetsForBit, type CompiledRoute } from "./compile";
+import { isModelAllowed, isPrincipalRestricted } from "@/admin/auth";
 
 /** Number of times the read path fell back to the legacy handlers. */
 let legacyFallbacks = 0;
@@ -131,10 +132,19 @@ async function planChatRoute(c: Context<{ Bindings: EnvBindings; Variables: Vari
     return errorBody(400, unsupportedMessage(model, route.k, path), "model_not_supported_on_endpoint");
   }
   const contentLength = Number(c.req.header("content-length") || 0);
-  const targets = pickTargets(route, { contentLength: Number.isFinite(contentLength) ? contentLength : 0 });
-  if (targets.length === 0) {
+  // R6: only targets whose own kind serves this endpoint (the route kind is
+  // the union of the group's kinds). R7: the ctx filter uses each target's own
+  // window, so a small member no longer costs the large ones their fallback.
+  const picked = pickTargets(route, {
+    contentLength: Number.isFinite(contentLength) ? contentLength : 0,
+    kind: endpointBit(path),
+  });
+  if (picked.length === 0) {
     return errorBody(429, "Every provider for this model is rate-limited. Retry later.", "all_targets_cooling_down");
   }
+  const allowed = principalAllowedTargets(c.get("principal"), picked);
+  if (allowed.length === 0) return forbiddenTargets(model);
+  const targets = planTargets(route, allowed);
   c.set("routePlan", { name: model, targets, kind: route.k, ctx: route.x, checkedEndpoint: true });
   return null;
 }
@@ -246,6 +256,43 @@ async function guardRoutedRequest(
   return authorizeApiRequest({ model }, c.env, adminCfg, principal, ctx);
 }
 
+/**
+ * Targets a restricted principal may call (P0-3/R8): the allowlist is checked
+ * per `provider/upstream`, so an allowed model never leaks to a provider the key
+ * is not allowed to use. A master/unrestricted key keeps every target.
+ */
+function principalAllowedTargets(
+  principal: AuthPrincipal | null | undefined,
+  targets: Array<[string, string]>,
+): Array<[string, string]> {
+  if (!principal || !isPrincipalRestricted(principal)) return targets;
+  return targets.filter(([provider, upstream]) =>
+    isModelAllowed(principal, `${normalizeProviderId(provider)}/${upstream}`, normalizeProviderId(provider)),
+  );
+}
+
+/** The route plan's targets keep their own kind (R6); 2-tuples stay compact. */
+function planTargets(route: CompiledRoute, targets: Array<[string, string]>): Array<[string, string, number?]> {
+  return targets.map(([provider, upstream]) => {
+    const entry = route.t.find((target) => target[0] === provider && target[1] === upstream);
+    const kind = entry?.[2];
+    return typeof kind === "number" ? ([provider, upstream, kind] as [string, string, number]) : ([provider, upstream] as [string, string]);
+  });
+}
+
+/** 401/403/404: the target is unusable, another target may still serve it. */
+function isTargetScopeStatus(status: number): boolean {
+  return status === 401 || status === 403 || status === 404;
+}
+
+function forbiddenTargets(model: string): Response {
+  return errorBody(
+    403,
+    `Model '${model}' has no provider allowed for this key.`,
+    "model_not_allowed",
+  );
+}
+
 /** Reads the model for the endpoint without parsing the body. */
 async function peekForEndpoint(
   request: Request,
@@ -268,11 +315,43 @@ async function peekForEndpoint(
 }
 
 /**
+ * Translates an OpenAI embeddings body to what `env.AI.run` expects (P1-A6):
+ * Workers AI takes `{text: string | string[]}` (and optional pooling), while
+ * OpenAI clients send `{input}`. The other native surfaces already share the
+ * Workers AI field names (`{documents}` for rerank, `{prompt}` / `{messages}`).
+ */
+export function workersAiEmbeddingInput(input: unknown): Record<string, unknown> {
+  const source = (input && typeof input === "object" ? input : {}) as Record<string, unknown>;
+  const raw = source.input ?? source.text;
+  let text: string | string[] | null = null;
+  if (typeof raw === "string") text = raw;
+  else if (Array.isArray(raw)) text = raw.map((item) => (typeof item === "string" ? item : JSON.stringify(item)));
+  else if (typeof raw === "number") text = String(raw);
+  if (text === null) throw new Error("'input' is required (an OpenAI embeddings body must carry input)");
+  const out: Record<string, unknown> = { text };
+  if (source.pooling !== undefined) out.pooling = source.pooling;
+  return out;
+}
+
+/** Native payload for one provider; URLs (e.g. `/v1/embeddings`) keep `/v1`. */
+const NATIVE_URL_PATHS: Record<string, string> = {
+  "/v1/embeddings": "/embeddings",
+  "/v1/audio/translations": "/audio/translations",
+  "/v1/audio/transcriptions": "/audio/transcriptions",
+  "/v1/audio/speech": "/audio/speech",
+  "/v1/images/generations": "/images/generations",
+  "/v1/images/edits": "/images/edits",
+  "/v1/decisions": "/decisions",
+  "/v1/rerank": "/rerank",
+};
+
+/**
  * Native pass-through for non-chat payloads.
  *
  * Cloudflare AI models take the client's shape directly (`{documents}` for
- * rerank, `{prompt}` / `{messages}` for others); everything else is forwarded
- * to the provider's base URL unchanged.
+ * rerank, `{prompt}` / `{messages}` for others) — except embeddings, whose
+ * Workers AI payload is translated (P1-A6); everything else is forwarded to the
+ * provider's base URL unchanged.
  */
 async function forwardNative(
   env: EnvBindings,
@@ -283,12 +362,35 @@ async function forwardNative(
   body: ReadableStream<Uint8Array> | null,
   headers: Headers,
   signal: AbortSignal,
-): Promise<Response> {
+): Promise<Response | null> {
   const config = getProviderConfig(providerId);
+  if (!config && !adminCfg.customProviders?.[providerId]) return null;
   if (providerId === "cloudflare-ai") {
     if (!env.AI) return errorBody(503, "Cloudflare Workers AI binding (env.AI) is missing.", "workers_ai_unavailable");
-    const input = body ? JSON.parse(await new Response(body).text()) : {};
-    const output = await env.AI.run(upstream, input);
+    const text = body ? await new Response(body).text() : "";
+    const parsed: unknown = text ? JSON.parse(text) : {};
+    let input: Record<string, unknown>;
+    try {
+      input = path === "/v1/embeddings" ? workersAiEmbeddingInput(parsed) : (parsed as Record<string, unknown>);
+    } catch (err: unknown) {
+      return errorBody(400, err instanceof Error ? err.message : String(err), "input_invalid");
+    }
+    // Workers AI errors are surfaced as 502 with the upstream message instead
+    // of being swallowed into "All targets failed" (P1-A6).
+    let output: unknown;
+    try {
+      output = await env.AI.run(upstream as never, input as never);
+    } catch (err: unknown) {
+      const detail = err instanceof Error ? err.message : String(err);
+      return errorBody(502, `Workers AI model '${upstream}' failed: ${detail}`, "workers_ai_error");
+    }
+    // Some models answer with a Response (binary/image output).
+    if (output instanceof Response) {
+      return new Response(output.body, {
+        status: output.status,
+        headers: { "Content-Type": output.headers.get("Content-Type") || "application/json" },
+      });
+    }
     return new Response(JSON.stringify(output), {
       status: 200,
       headers: { "Content-Type": "application/json" },
@@ -298,9 +400,17 @@ async function forwardNative(
   const credential = (await getProviderCredentials(env, providerId))[0];
   if (!credential) return errorBody(503, `No usable credential for ${providerId}.`, "no_credential");
   const token = credential.apiKey;
-  const base = (adminCfg.providerBaseUrls?.[providerId] || config?.baseUrl || "").replace(/\/+$/, "");
-  if (!base) return errorBody(400, `Provider ${providerId} has no base URL.`, "no_base_url");
-  const endpoint = path.replace(/^\/v1/, "");
+  const base = (
+    adminCfg.providerBaseUrls?.[providerId] ||
+    adminCfg.customProviders?.[providerId]?.baseUrl ||
+    config?.baseUrl ||
+    ""
+  ).replace(/\/+$/, "");
+  // No base URL: the target cannot serve the request (not a client error).
+  if (!base) return null;
+  // Base URLs usually already carry the API version (`https://api.x/v1`), so
+  // re-adding `/v1/...` produced `/v1/v1/embeddings` (P1-A6).
+  const endpoint = NATIVE_URL_PATHS[path] ?? path.replace(/^\/v1/, "");
   const target = `${base}${endpoint}`;
   const outHeaders = new Headers(headers);
   outHeaders.set("Content-Type", "application/json");
@@ -361,10 +471,26 @@ export async function handleRoutedRequest(c: Context<{ Bindings: EnvBindings; Va
   }
 
   const contentLength = Number(c.req.header("content-length") || 0);
-  const targets = pickTargets(route, { contentLength: Number.isFinite(contentLength) ? contentLength : 0 });
-  if (targets.length === 0) {
+  // R6/R7: endpoint-kind filter per target + each target's own ctx.
+  const picked = pickTargets(route, {
+    contentLength: Number.isFinite(contentLength) ? contentLength : 0,
+    kind: bit,
+  });
+  if (picked.length === 0) {
+    if (bit !== 0 && route.t.length > 0 && routeTargetsForBit(route, bit).length === 0) {
+      return errorBody(
+        400,
+        `Model '${peeked.model}' has no target that serves ${path}.`,
+        "model_not_supported_on_endpoint",
+      );
+    }
     return errorBody(429, "Every provider for this model is rate-limited. Retry later.", "all_targets_cooling_down");
   }
+  // Provider scope of a restricted key, per target (P0-3): a target the key may
+  // not call is dropped before dispatch, never tried and failed over to.
+  const allowedTargets = principalAllowedTargets(c.get("principal"), picked);
+  if (allowedTargets.length === 0) return forbiddenTargets(peeked.model);
+  const targets: Array<[string, string]> = allowedTargets.map(([provider, upstream]) => [provider, upstream]);
 
   const adminCfg = (c.get("adminConfig") as AdminConfig | undefined) ?? (await getAdminConfigShared(c.env));
 
@@ -374,14 +500,28 @@ export async function handleRoutedRequest(c: Context<{ Bindings: EnvBindings; Va
   const timeoutMs = 30_000;
   let lastResponse: Response | null = null;
 
-  for (const [providerIdRaw, upstream] of targets) {
+  // One replayable copy per target; the request body is teed before the loop so
+  // a failover does not read a locked branch (P1-R8).
+  const targetBodies: Array<ReadableStream<Uint8Array> | null> = [];
+  if (body) {
+    try {
+      const [first, rest] = body.tee();
+      for (let i = 0; i < targets.length; i++) targetBodies.push(i === 0 ? first : rest);
+    } catch {
+      for (let i = 0; i < targets.length; i++) targetBodies.push(body);
+    }
+  }
+  for (const [index, [providerIdRaw, upstream]] of targets.entries()) {
     const providerId = normalizeProviderId(providerIdRaw);
-    const requestBody = body ? body.tee()[0] : null;
+    const requestBody = targetBodies[index] ?? null;
     const signal = AbortSignal.timeout(timeoutMs);
     try {
       let response: Response;
       if (isNative) {
-        response = await forwardNative(c.env, adminCfg, providerId, upstream, path, requestBody, headers, signal);
+        const native = await forwardNative(c.env, adminCfg, providerId, upstream, path, requestBody, headers, signal);
+        // An unusable target (unknown provider, no base URL) is skipped.
+        if (!native) continue;
+        response = native;
       } else {
         const credential = (await getProviderCredentials(c.env, providerId))[0];
         if (!credential) continue;
@@ -410,6 +550,14 @@ export async function handleRoutedRequest(c: Context<{ Bindings: EnvBindings; Va
         continue;
       }
       if (response.status >= 500 && !response.bodyUsed) {
+        lastResponse = response;
+        continue;
+      }
+      // R8: 401/403/404 mean the TARGET is unusable (dead key, model not in the
+      // key's scope, model moved) — the next target can still serve the
+      // request, exactly like the chat cascade. A 400 is request-scoped and is
+      // returned immediately (every target would reject it the same way).
+      if (isTargetScopeStatus(response.status)) {
         lastResponse = response;
         continue;
       }
