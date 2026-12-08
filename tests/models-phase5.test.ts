@@ -175,8 +175,9 @@ describe("modelSynced gate", () => {
     ]);
     const res = await app.request("/v1/models", { headers: auth }, env);
     expect(res.status).toBe(200);
-    // No compiled-list marker: the legacy (body pipeline) path answered.
-    expect(res.headers.get("X-EdgeRouter-Models")).toBeNull();
+    // The legacy (body pipeline) path answered, and says so.
+    expect(res.headers.get("X-EdgeRouter-Models")).toBe("catalog");
+    expect(res.headers.get("X-EdgeRouter-Models-Fallback")).toBe("not-synced");
   });
 
   it("/v1/models serves the compiled list once synced", async () => {
@@ -296,5 +297,27 @@ describe("banner sync (built-in, cursor loop)", () => {
     );
     expect(sync.status).toBe(200);
     expect(data.get(SYNCED_KEY)).toBeUndefined();
+  });
+});
+
+describe("legacy catalog honours ?kind=", () => {
+  it("?kind=chat excludes image/embedding models and ?kind=images returns only images", async () => {
+    const { env } = createMockEnv();
+    // No compiled store: the catalog answers (and says so).
+    const chat = await app.request("/v1/models?kind=chat", { headers: auth }, env);
+    expect(chat.headers.get("x-edgerouter-models")).toBe("catalog");
+    const chatBody = (await chat.json()) as { data: Array<{ id: string; kinds?: string[] }> };
+    const chatIds = chatBody.data.map((entry) => entry.id);
+    expect(chatIds.some((id) => /flux|bge-|whisper/i.test(id))).toBe(false);
+
+    const images = await app.request("/v1/models?kind=images", { headers: auth }, env);
+    const imageBody = (await images.json()) as { data: Array<{ id: string; kinds: string[] }> };
+    expect(imageBody.data.length).toBeGreaterThan(0);
+    expect(imageBody.data.every((entry) => entry.kinds.includes("images"))).toBe(true);
+
+    // Every entry carries `kinds`, so multi-capability is visible per model.
+    const all = await app.request("/v1/models", { headers: auth }, env);
+    const allBody = (await all.json()) as { data: Array<{ kinds?: string[] }> };
+    expect(allBody.data.every((entry) => Array.isArray(entry.kinds))).toBe(true);
   });
 });

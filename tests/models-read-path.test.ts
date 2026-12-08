@@ -101,7 +101,7 @@ describe("Add Model → compiled routes", () => {
 
     // Before a built-in Sync the legacy catalog still answers.
     const legacy = await app.request("/v1/models", { headers: auth }, env);
-    expect(legacy.headers.get("x-edgerouter-models")).toBeNull();
+    expect(legacy.headers.get("x-edgerouter-models")).toBe("catalog");
 
     // After `model:synced` /v1/models comes from the compiled list.
     data.set("model:synced", "1");

@@ -48,9 +48,12 @@ import {
   buildModelsBody,
   buildModelsBodyForKinds,
   filterCompiledModelsForPrincipal,
+  kindsOf,
   parseListKinds,
 } from "./models/routeCache";
-import { readSynced } from "./models/compile";
+import { LIST_BITS, readSynced } from "./models/compile";
+import { classifyModel } from "./models/classify";
+import { KIND } from "./models/types";
 import { getMany } from "./models/kvBatch";
 import { fromBase64, getStoredProviderIcon } from "./admin/providerIcons";
 import { APP_VERSION, APP_COMMIT_SHA, APP_BUILD_TIME } from "./config/version";
@@ -341,6 +344,8 @@ app.get("/v1/models", async (c) => {
   // 60 s per isolate); otherwise the legacy catalog below is used.
   const kv = c.env.OMNI_KEYS as unknown as import("./models/dict").DictKv | undefined;
   const kinds = parseListKinds(c.req.query("kind"));
+  // Why the compiled store did not answer (diagnostic header on the reply).
+  let fallbackReason: string | null = kv && kinds ? "no-store" : "no-kv";
   if (kv && kinds) {
     let ctxWaiter: { waitUntil(p: Promise<unknown>): void } | undefined;
     try {
@@ -406,6 +411,9 @@ app.get("/v1/models", async (c) => {
     }
     // A missing compiled list (even when `synced`) must not hide legacy models:
     // fall through to the catalog below, which filters by kind and principal.
+    // Say why in a header: otherwise an empty store silently answers with the
+    // (kind-agnostic) legacy catalog and nothing points at the store.
+    fallbackReason = !synced ? "not-synced" : "list-missing";
   }
 
   const adminCfg = c.get("adminConfig") ?? (await getAdminConfigShared(c.env));
@@ -452,7 +460,19 @@ app.get("/v1/models", async (c) => {
     idCounts.set(key, (idCounts.get(key) || 0) + 1);
   }
 
-  const modelData = visibleModels.map((m) => {
+  // `?kind=` must filter here too. The compiled store is the normal answer,
+  // but when it is unavailable this branch stands in for it: answering every
+  // model for every kind (the old behaviour) made `?kind=chat` and
+  // `?kind=images` look identical and reported no model as multi-kind.
+  const kindBits = kinds ? kinds.reduce((acc, kind) => acc | LIST_BITS[kind], 0) : 0;
+  const wantsAll = !kinds || kinds[0] === "all";
+  const withKinds = visibleModels.map((m) => {
+    const meta = classifyModel({ name: m.modelId, providerIds: [m.providerId] });
+    return { entry: m, kind: meta.kind || KIND.CHAT };
+  });
+  const shown = wantsAll ? withKinds : withKinds.filter(({ kind }) => (kind & kindBits) !== 0);
+
+  const modelData = shown.map(({ entry: m, kind }) => {
     const bare = modelIdWithoutProvider(m.providerId, m.modelId);
     const ambiguous = (idCounts.get(bare.toLowerCase()) || 0) > 1;
     const publicId =
@@ -465,13 +485,24 @@ app.get("/v1/models", async (c) => {
       permission: [],
       root: publicId,
       parent: null,
+      kind,
+      kinds: kindsOf(kind),
       pricing: m.pricing,
       context_length: m.context_length,
       capabilities: m.capabilities,
     };
   });
-
-  return c.json({ object: "list", data: [...comboModels, ...modelData] }, 200, {
+  const comboData = wantsAll
+    ? comboModels
+    : (kindBits & KIND.CHAT) !== 0
+      ? comboModels
+      : [];
+  // Entries keep the catalog's object shape here (its established contract).
+  // Clients should read both shapes; a verify script that assumed strings
+  // crashed on this branch, which the fallback header now identifies.
+  return c.json({ object: "list", data: [...comboData, ...modelData] }, 200, {
+    "X-EdgeRouter-Models": "catalog",
+    "X-EdgeRouter-Models-Fallback": fallbackReason || "unknown",
     "Access-Control-Allow-Origin": "*",
   });
 });
