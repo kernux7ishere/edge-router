@@ -13,8 +13,9 @@
     "isolatedModules": true,
     "resolveJsonModule": true,
     "paths": {
-      "@web/*": ["./web/src/*"]
+      "@web/*": ["./web/src/*"],
+      "@/*": ["./src/*"]
     }
   },
-  "include": ["web/src/**/*"]
+  "include": ["web/src/**/*", "tests/browser-provider-detail.test.ts"]
 }

@@ -193,6 +193,18 @@ export default function ProviderDetailPage({
 
   const modelStates = config?.modelStates || {};
 
+  // Declared before every handler/memo that reads them (`handleTestModels`,
+  // `failedModelsForDisable`): a `useMemo` factory runs during render, so a
+  // later `const` here is a TDZ crash that unmounts the whole dashboard.
+  const modelMeta = config?.modelMeta || {};
+  /**
+   * Test Models sends a chat completion; a provider entry whose kind cannot be
+   * exercised by it is shown as "not tested" instead of a fake failure.
+   */
+  const supportsKind = (p: ProviderItem, kind: number) => kind === KIND_BITS.chat;
+  const metaFor = (providerIdForKey: string, modelId: string) =>
+    decodeMeta(modelMeta[canonLookupKey(providerIdForKey, modelId)]);
+
   const sortedCredentials: ProviderCredentialItem[] = useMemo(() => {
     if (!provider) return [];
     const list: ProviderCredentialItem[] =
@@ -750,15 +762,6 @@ export default function ProviderDetailPage({
     setSearchQuery("");
     setSearchResult(null);
   };
-
-  const modelMeta = config?.modelMeta || {};
-  /**
-   * Test Models sends a chat completion; a provider entry whose kind cannot be
-   * exercised by it is shown as "not tested" instead of a fake failure.
-   */
-  const supportsKind = (p: ProviderItem, kind: number) => kind === KIND_BITS.chat;
-  const metaFor = (providerIdForKey: string, modelId: string) =>
-    decodeMeta(modelMeta[canonLookupKey(providerIdForKey, modelId)]);
 
   const handleSyncRoutes = async () => {
     if (!provider) return;
@@ -1708,7 +1711,7 @@ export default function ProviderDetailPage({
                 </p>
                 <p className="mt-1 flex flex-wrap items-center gap-1.5 text-xs text-text-main">
                   <span className="font-medium">
-                    {searchConfig?.engines.find((e) => e.id === activeSearchEngine)?.name || "Auto (cascade)"}
+                    {searchConfig?.engines?.find((e) => e.id === activeSearchEngine)?.name || "Auto (cascade)"}
                   </span>
                   {isThisSearchActive && (
                     <Badge variant="success" size="sm">
@@ -1722,7 +1725,7 @@ export default function ProviderDetailPage({
                   {t("providers.searchCascade")}
                 </p>
                 <p className="mt-1 text-xs text-text-main">
-                  {searchConfig?.order.join(" → ") || "tavily → exa → firecrawl → serper"}
+                  {(searchConfig?.order ?? []).join(" → ") || "tavily → exa → firecrawl → serper"}
                 </p>
               </div>
             </div>
@@ -1755,7 +1758,7 @@ export default function ProviderDetailPage({
                   <button
                     type="button"
                     onClick={() => {
-                      void navigator.clipboard.writeText(searchConfig.example.curl);
+                      void navigator.clipboard.writeText(searchConfig?.example?.curl ?? "");
                       notify("success", t("common.copied"));
                     }}
                     className="inline-flex items-center gap-1 text-[11px] text-text-muted hover:text-text-main cursor-pointer"
@@ -1765,7 +1768,7 @@ export default function ProviderDetailPage({
                   </button>
                 </div>
                 <pre className="overflow-auto rounded-xl border border-border-subtle bg-bg p-3 text-[11px] leading-relaxed font-mono text-text-main whitespace-pre-wrap break-all">
-                  {searchConfig.example.curl}
+                  {searchConfig?.example?.curl ?? ""}
                 </pre>
               </div>
             )}

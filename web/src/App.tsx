@@ -9,6 +9,7 @@ import {
 import { ThemeProvider } from "@web/lib/theme";
 import { I18nProvider } from "@web/i18n";
 import { ToastProvider } from "@web/lib/toast";
+import { ErrorBoundary } from "@web/components/ErrorBoundary";
 import DashboardLayout from "@web/components/layout/DashboardLayout";
 import AuthGate from "@web/components/layout/AuthGate";
 import type { PageId } from "@web/components/layout/Sidebar";
@@ -170,12 +171,14 @@ function AppShell() {
 
 export default function App() {
   return (
-    <ThemeProvider>
-      <I18nProvider>
-        <ToastProvider>
-          <AppShell />
-        </ToastProvider>
-      </I18nProvider>
-    </ThemeProvider>
+    <ErrorBoundary>
+      <ThemeProvider>
+        <I18nProvider>
+          <ToastProvider>
+            <AppShell />
+          </ToastProvider>
+        </I18nProvider>
+      </ThemeProvider>
+    </ErrorBoundary>
   );
 }
