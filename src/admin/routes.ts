@@ -696,6 +696,8 @@ interface ProxyPoolBody {
   name?: string;
   enabled?: boolean;
   entries?: Array<{ id?: string; url?: string; label?: string; enabled?: boolean }>;
+  /** Relay for this pool only; `""` clears it (falls back to the global one). */
+  relayUrl?: string;
 }
 
 function parseProxyPoolBody(body: ProxyPoolBody): { error?: string; pool?: Parameters<typeof upsertProxyPool>[1] } {
@@ -711,10 +713,17 @@ function parseProxyPoolBody(body: ProxyPoolBody): { error?: string; pool?: Param
       };
     }
   }
+  const relayUrl = typeof body.relayUrl === "string" ? body.relayUrl.trim() : undefined;
+  if (relayUrl && !isValidProxyUrl(relayUrl)) {
+    return {
+      error: `Invalid relay URL "${relayUrl}". Use http(s)://… or a template with {url}, e.g. https://relay.example.com/?url={url}.`,
+    };
+  }
   return {
     pool: {
       name,
       enabled: body.enabled,
+      relayUrl,
       entries: entries
         .map((entry) => ({
           id: entry.id,
@@ -780,6 +789,8 @@ adminRouter.post("/proxy-pools/:id/toggle", async (c) => {
     name: existing.name,
     enabled: typeof body.enabled === "boolean" ? body.enabled : existing.enabled === false,
     entries: existing.entries,
+    // Rebuilt pools must keep every field (a toggle once dropped data).
+    relayUrl: existing.relayUrl,
   });
   return c.json({ ok: true, pool });
 });

@@ -38,6 +38,12 @@ export interface ProxyPool {
   name: string;
   entries: ProxyEntry[];
   enabled: boolean;
+  /**
+   * Relay URL for this pool only (a template with `{url}` or a prefix). A
+   * relay close to the pool's region keeps latency down; empty falls back to
+   * the provider relay, then the global `gatewaySettings.proxyRelayUrl`.
+   */
+  relayUrl?: string;
   createdAt?: string;
   updatedAt?: string;
 }
@@ -1354,6 +1360,8 @@ export async function upsertProxyPool(
     name: string;
     enabled?: boolean;
     entries?: Array<Partial<ProxyEntry>>;
+    /** Omit to keep the stored value; `""` clears it. */
+    relayUrl?: string;
   }
 ): Promise<ProxyPool> {
   const now = new Date().toISOString();
@@ -1378,11 +1386,16 @@ export async function upsertProxyPool(
         return normalized;
       })
       .filter((entry): entry is ProxyEntry => Boolean(entry));
+    // Every caller that rebuilds a pool (create, update, toggle) must carry
+    // `relayUrl` through, or toggling a pool would silently drop it.
+    const relayUrl =
+      input.relayUrl === undefined ? prev?.relayUrl : input.relayUrl.trim() || undefined;
     const pool: ProxyPool = {
       id,
       name: input.name.trim() || prev?.name || "Proxy Pool",
       entries,
       enabled: typeof input.enabled === "boolean" ? input.enabled : prev?.enabled !== false,
+      ...(relayUrl ? { relayUrl } : {}),
       createdAt: prev?.createdAt || now,
       updatedAt: now,
     };

@@ -98,8 +98,13 @@ export function resolveRequestProxy(
   const strategy: ProxyStrategy = assignment?.strategy || "round-robin";
 
   const providerRelay = (cfg.providerProxyUrls?.[pid] || "").trim();
+  const globalRelay = (cfg.gatewaySettings?.proxyRelayUrl || "").trim();
+  const pool = poolId ? cfg.proxyPools?.[poolId] : undefined;
+  // A pool's own relay comes first: the relay should sit near the pool's
+  // region (that is the point of the setting), then the provider relay, then
+  // the global default.
   const relayUrl =
-    (providerRelay || cfg.gatewaySettings?.proxyRelayUrl || "").trim() || undefined;
+    ((pool?.relayUrl || "").trim() || providerRelay || globalRelay).trim() || undefined;
 
   // No pool → retain only the previous explicit per-provider relay behaviour.
   // Merely configuring a global relay must not enable proxying for everyone.
@@ -108,8 +113,6 @@ export function resolveRequestProxy(
   // Cloudflare Workers cannot dial a proxy directly; providers that egress via
   // a service binding (Antigravity) may opt out of the relay requirement.
   if (!relayUrl && !options.allowNoRelay) return {};
-
-  const pool = cfg.proxyPools?.[poolId];
   const upstreamProxyUrl = selectProxyEntry(
     pool,
     strategy,
