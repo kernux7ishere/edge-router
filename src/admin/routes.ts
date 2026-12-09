@@ -4,6 +4,7 @@ import {
   getAdminConfig,
   mutateAdminConfig,
   deleteCombo,
+  markVirtualKeyRevoked,
   slugifyProviderId,
   appendProviderKeys,
   appendProviderCredentials,
@@ -2884,7 +2885,17 @@ adminRouter.delete("/virtual-keys/:id", async (c) => {
   const cfg = await mutateAdminConfig(c.env, (cfg) => {
     delete cfg.virtualKeys[id];
   });
-  return c.json({ ok: true, id, count: Object.keys(cfg.virtualKeys).length });
+  // The config document can take a while to reach every colo; the revocation
+  // record is checked on every request, so the key stops working now. The
+  // answer carries the effective state so the caller can confirm it.
+  await markVirtualKeyRevoked(c.env, id);
+  return c.json({
+    ok: true,
+    id,
+    count: Object.keys(cfg.virtualKeys).length,
+    revoked: true,
+    listed: Object.prototype.hasOwnProperty.call(cfg.virtualKeys, id),
+  });
 });
 
 // ---------------------------------------------------------------------------

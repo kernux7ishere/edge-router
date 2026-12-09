@@ -158,10 +158,13 @@ export async function resolvePrincipal(
     if (found) return found;
     // A key created a moment ago can be missing from this isolate's cached
     // copy (another POP wrote it, or the cache predates the write). Re-read
-    // once before answering 401 — a freshly issued key used immediately must
-    // work, and a bad key still ends as 401.
-    const fresh = await reloadAdminConfigKeys(c.env);
-    if (fresh) {
+    // before answering 401 — a freshly issued key used immediately must work,
+    // and a bad key still ends as 401. `reloadAdminConfigKeys` is throttled and
+    // only returns a genuinely newer stored copy.
+    for (let attempt = 0; attempt < 2; attempt++) {
+      if (attempt > 0) await new Promise<void>((resolve) => setTimeout(resolve, 150));
+      const fresh = await reloadAdminConfigKeys(c.env, { force: attempt > 0 });
+      if (!fresh) break;
       cfg = fresh;
       const retried = principalForVirtualKey(cfg, token);
       if (retried) return retried;

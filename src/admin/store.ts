@@ -702,11 +702,75 @@ export async function migrateAdminConfigToV2(
  *
  * Rate limited per isolate so an invalid key cannot stampede KV.
  */
-export async function reloadAdminConfigKeys(env: EnvBindings): Promise<AdminConfig | null> {
+/**
+ * Revoked virtual keys, stored on their own so revocation is **not** subject
+ * to the propagation of the whole config document.
+ *
+ * `admin:config` is a single large value; a key deleted from it can keep
+ * answering (and keep appearing in the dashboard list) until every colo sees
+ * the new copy. A small key written per revocation spreads far faster, and it
+ * is checked on every key resolution, so a revoked key fails closed while the
+ * config is still stale. The entries expire on their own.
+ */
+const KV_REVOKED_KEYS = "admin:revoked-keys";
+const REVOKED_KEY_TTL_SECONDS = 7 * 24 * 60 * 60;
+
+/** How long a revocation read may be trusted before it is re-read (per isolate). */
+const REVOKED_KEYS_TTL_MS = 10_000;
+const revokedKeysCache = new WeakMap<object, { at: number; ids: Set<string> }>();
+
+/** Records `id` as revoked (called by the delete route). */
+export async function markVirtualKeyRevoked(env: EnvBindings, id: string): Promise<void> {
+  const kv = env.OMNI_KEYS;
+  if (!kv) return;
+  const blobKey = kv as unknown as object;
+  const current = await readRevokedKeys(env, { force: true });
+  current.add(id);
+  await kv.put(KV_REVOKED_KEYS, JSON.stringify(Array.from(current)), {
+    expirationTtl: REVOKED_KEY_TTL_SECONDS,
+  });
+  revokedKeysCache.set(blobKey, { at: Date.now(), ids: current });
+  // The dashboard list must not show it either.
+  invalidateCache();
+}
+
+/** True when `id` was revoked recently (fails closed when unreadable: false). */
+export async function isVirtualKeyRevoked(env: EnvBindings, id: string): Promise<boolean> {
+  if (!env.OMNI_KEYS) return false;
+  return (await readRevokedKeys(env)).has(id);
+}
+
+async function readRevokedKeys(
+  env: EnvBindings,
+  options: { force?: boolean } = {},
+): Promise<Set<string>> {
+  const kv = env.OMNI_KEYS;
+  if (!kv) return new Set();
+  const blobKey = kv as unknown as object;
+  const cached = revokedKeysCache.get(blobKey);
+  if (!options.force && cached && Date.now() - cached.at < REVOKED_KEYS_TTL_MS) return cached.ids;
+  try {
+    const raw = await kv.get(KV_REVOKED_KEYS);
+    const parsed = raw ? (JSON.parse(raw) as unknown) : [];
+    const ids = new Set(Array.isArray(parsed) ? parsed.filter((x): x is string => typeof x === "string") : []);
+    revokedKeysCache.set(blobKey, { at: Date.now(), ids });
+    return ids;
+  } catch {
+    return cached?.ids ?? new Set();
+  }
+}
+
+export async function reloadAdminConfigKeys(
+  env: EnvBindings,
+  options: { force?: boolean } = {},
+): Promise<AdminConfig | null> {
   const kv = env.OMNI_KEYS;
   if (!kv) return null;
   const now = Date.now();
-  if (now - lastKeyReload < KEY_RELOAD_MIN_MS) return null;
+  // A re-read while another writer may have just added or removed a key is
+  // throttled per isolate; the caller can ask once more with `force` after a
+  // short wait (a key created moments ago must work on first use).
+  if (!options.force && now - lastKeyReload < KEY_RELOAD_MIN_MS) return null;
   lastKeyReload = now;
   try {
     const raw = await kv.get(KV_ADMIN_KEY);

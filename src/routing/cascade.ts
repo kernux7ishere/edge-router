@@ -6,7 +6,7 @@ import { executeProviderRequest } from "@/adapters/dispatch";
 import { markKeyModelUnavailable, markKeyRateLimited, selectCredentialForAttempt } from "./keyPool";
 import { resolveRequestProxy } from "./proxyResolver";
 import { classifyUpstreamFailure } from "./errorScope";
-import { egressSettingFor, getAdminConfigShared } from "@/admin/store";
+import { egressSettingFor, getAdminConfigShared, isVirtualKeyRevoked } from "@/admin/store";
 import { getProviderConfig, isBuiltInProvider, registerCustomProvider, PROVIDER_REGISTRY } from "@/config/providers";
 import { normalizeProviderId } from "@/config/providerAliases";
 import { applyRoutingStrategy, recordCandidateSuccess, type TargetCandidate } from "./strategies";
@@ -297,6 +297,21 @@ export async function authorizeApiRequest(
   skipModelCheck = false,
 ): Promise<Response | null> {
   if (!principal) return null;
+  // A deleted virtual key must stop working at once. The revocation is read
+  // from its own small KV entry (see `markVirtualKeyRevoked`), because the key
+  // can still be present in a stale copy of `admin:config` for a while.
+  if (principal.kind === "virtual" && (await isVirtualKeyRevoked(env, principal.id))) {
+    return Response.json(
+      {
+        error: {
+          message: "This API key has been revoked.",
+          type: "unauthorized",
+          code: "key_revoked",
+        },
+      },
+      { status: 401 },
+    );
+  }
   // Surfaces with no model to resolve (`/v1/search`, `/v1/web/fetch`, MCP): a
   // restricted key may still use them only when its allowlist covers the
   // surface explicitly, or when the key is not model-restricted at all.
