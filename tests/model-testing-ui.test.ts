@@ -19,6 +19,7 @@ const metaOf: Record<string, number> = {
   "text-embedding-3-small": KIND_BITS.embedding,
   "router-model": KIND_BITS.decision,
   "dall-e-3": KIND_BITS.image,
+  "llama-guard-3-8b": KIND_BITS.moderation,
   "gpt-4o-all": KIND_BITS.chat | KIND_BITS.embedding,
 };
 
@@ -28,9 +29,10 @@ const metaFor: MetaLookup = (providerId, modelId) => {
 };
 
 describe("isTestableMeta", () => {
-  it("allows chat and unclassified rows", () => {
+  it("allows chat, moderation, and unclassified rows", () => {
     expect(isTestableMeta(null)).toBe(true);
     expect(isTestableMeta({ kind: KIND_BITS.chat })).toBe(true);
+    expect(isTestableMeta({ kind: KIND_BITS.moderation })).toBe(true);
   });
 
   it("rejects non-chat kinds and combined kinds", () => {
@@ -42,13 +44,13 @@ describe("isTestableMeta", () => {
 });
 
 describe("testableModels", () => {
-  it("filters embedding/decision/image rows and keeps unclassified ones", () => {
+  it("filters embedding/decision/image rows and keeps chat, moderation, and unclassified ones", () => {
     const picked = testableModels(
-      ["gpt-4o", "text-embedding-3-small", "router-model", "dall-e-3", "unknown-model"],
+      ["gpt-4o", "text-embedding-3-small", "router-model", "dall-e-3", "llama-guard-3-8b", "unknown-model"],
       "openai",
       metaFor,
     );
-    expect(picked).toEqual(["gpt-4o", "unknown-model"]);
+    expect(picked).toEqual(["gpt-4o", "llama-guard-3-8b", "unknown-model"]);
   });
 
   it("returns an empty list when undefined (Test all)", () => {

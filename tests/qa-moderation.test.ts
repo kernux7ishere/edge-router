@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { classifyModel, kindFromRegex } from "@/models/classify";
 import { KIND } from "@/models/types";
-import { verdictFromUpstream, GUARD_MODELS, resolveGuardModel } from "@/adapters/moderation";
+import { verdictFromUpstream, GUARD_MODELS, resolveGuardModel, SAFEGUARD_POLICY } from "@/adapters/moderation";
 
 describe("guard models are moderation, not unclassified", () => {
   it.each(["llama-guard-3-8b", "@cf/meta/llama-prompt-guard-2-22m", "gpt-oss-safeguard-20b", "meta/llama-guard-3-8b"])(
@@ -78,16 +78,22 @@ describe("upstream answer mapping", () => {
     expect(GUARD_MODELS["openai/gpt-oss-safeguard-20b"]).toMatchObject({ provider: "groq", upstream: "openai/gpt-oss-safeguard-20b" });
   });
 
-  it("accepts every catalogue spelling of a guard id", () => {
+  it("accepts every catalogue spelling of a guard id including groq/ prefix", () => {
     for (const id of [
       "@cf/meta/llama-guard-3-8b",
       "meta/llama-guard-3-8b",
       "meta-llama/llama-prompt-guard-2-22m",
+      "groq/meta-llama/llama-prompt-guard-2-22m",
       "openai/gpt-oss-safeguard-20b",
+      "groq/openai/gpt-oss-safeguard-20b",
       "cloudflare-ai/@cf/meta/llama-guard-3-8b",
     ]) {
       expect(resolveGuardModel(id), id).not.toBeNull();
     }
     expect(resolveGuardModel("llama-3.3-70b-versatile")).toBeNull();
+  });
+
+  it("SAFEGUARD_POLICY does not leave literal template placeholders in system prompt", () => {
+    expect(SAFEGUARD_POLICY).not.toContain("{{USER_INPUT}}");
   });
 });

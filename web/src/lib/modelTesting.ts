@@ -8,9 +8,9 @@ import { KIND_BITS } from "./modelMeta";
 
 export type MetaLookup = (providerId: string, modelId: string) => { kind: number } | null;
 
-/** Test Models sends a chat completion, so only chat-kind rows can be tested. */
+/** Test Models exercises chat completions and moderation guards (plus unclassified rows). */
 export function isTestableMeta(meta: { kind: number } | null): boolean {
-  return meta === null || meta.kind === KIND_BITS.chat;
+  return meta === null || meta.kind === KIND_BITS.chat || meta.kind === KIND_BITS.moderation;
 }
 
 /**

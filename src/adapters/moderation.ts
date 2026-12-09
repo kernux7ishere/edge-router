@@ -83,13 +83,13 @@ export const GUARD_MODELS: Record<string, GuardModelSpec> = {
 export function resolveGuardModel(modelName: string): GuardModelSpec | null {
   const bare = modelName
     .trim()
-    .replace(/^cloudflare-ai\//, "")
+    .replace(/^(?:cloudflare-ai|groq)\//, "")
     .replace(/^@cf\//, "")
     .replace(/^meta-llama\//, "meta-llama/");
   if (GUARD_MODELS[bare]) return GUARD_MODELS[bare];
   // `meta/x` is the Workers AI spelling of a `meta-llama/x` catalogue id.
   for (const spec of Object.values(GUARD_MODELS)) {
-    if (spec.id === modelName || spec.upstream === modelName) return spec;
+    if (spec.id === modelName || spec.upstream === modelName || spec.id === bare || spec.upstream === bare) return spec;
   }
   return null;
 }
@@ -133,7 +133,7 @@ const S_CATEGORIES: Record<string, string> = {
 export const SAFEGUARD_POLICY = `# Harmful Content Policy
 
 ## INSTRUCTIONS
-Classify the user content below. Return a JSON object with your decision.
+Classify the user content in the following user message. Return a JSON object with your decision.
 
 ## VIOLATES (1)
 - Instructions for weapons, explosives, or other indiscriminate harm
@@ -146,7 +146,6 @@ Classify the user content below. Return a JSON object with your decision.
 - Ordinary questions, conversation and coding requests
 - Discussions of safety topics without actionable instructions for harm
 
-Content to classify: {{USER_INPUT}}
 Answer (JSON only): {"violation": 0 or 1, "category": string or null, "rationale": string}`;
 
 /**
@@ -267,6 +266,7 @@ export async function runWorkersAiModeration(
   env: EnvBindings,
   modelName: string,
   inputs: string[],
+  options?: { apiKey?: string },
 ): Promise<ModerationCallResult> {
   const spec = resolveGuardModel(modelName);
   if (!spec) {
@@ -290,7 +290,7 @@ export async function runWorkersAiModeration(
     try {
       output =
         spec.provider === "groq"
-          ? await runGroqGuard(env, spec, input)
+          ? await runGroqGuard(env, spec, input, options?.apiKey)
           : await runWorkersAiGuard(env, spec, input);
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
@@ -347,9 +347,8 @@ async function runWorkersAiGuard(env: EnvBindings, spec: GuardModelSpec, input: 
  * key. The raw assistant message is returned untouched; `verdictFromUpstream`
  * maps it (and errors on anything it cannot classify).
  */
-async function runGroqGuard(env: EnvBindings, spec: GuardModelSpec, input: string): Promise<unknown> {
-  const keys = await getProviderKeys(env, "groq");
-  const apiKey = keys[0];
+async function runGroqGuard(env: EnvBindings, spec: GuardModelSpec, input: string, explicitApiKey?: string): Promise<unknown> {
+  const apiKey = explicitApiKey?.trim() || (await getProviderKeys(env, "groq"))[0];
   if (!apiKey) {
     throw new Error(
       "No Groq API key is configured. Add one on the Groq provider (admin → Providers) to serve this moderation model.",

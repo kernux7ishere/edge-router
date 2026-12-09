@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import app from "@/index";
 import { invalidateCache } from "@/admin/store";
+import { executeDirectProviderTest } from "@/admin/providerTest";
 import type { EnvBindings } from "@/types/provider";
 
 const MASTER = "master-moderation";
@@ -90,5 +91,40 @@ describe("a chat call to a guard model points at the moderation endpoint", () =>
     );
     const text = await res.text();
     expect(text).toContain("/v1/moderations");
+  });
+});
+
+describe("dashboard model test routes guard models through moderation (not chat)", () => {
+  it("tests Workers AI llama-guard-3-8b via moderation and returns ok + safe output", async () => {
+    const run = vi.fn(async () => ({ response: "safe" }));
+    const { env } = mockEnv(run);
+    const result = await executeDirectProviderTest(env, "cloudflare-ai", "", "@cf/meta/llama-guard-3-8b");
+    expect(result.success).toBe(true);
+    expect(result.status).toBe(200);
+    expect(result.output).toBe("moderation: safe");
+    expect(run).toHaveBeenCalledTimes(1);
+  });
+
+  it("tests Groq prompt-guard via moderation and surfaces unmapped upstream error", async () => {
+    const fetchMock = vi.fn(async () =>
+      new Response(JSON.stringify({ choices: [{ message: { content: "0.0012" } }] }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      }),
+    );
+    vi.stubGlobal("fetch", fetchMock);
+    const { env } = mockEnv(async () => ({}));
+    const okRes = await executeDirectProviderTest(env, "groq", "gsk-test-key", "meta-llama/llama-prompt-guard-2-22m");
+    expect(okRes.success).toBe(true);
+    expect(okRes.output).toBe("moderation: safe");
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+
+    // Unmapped answer surfaces as 502 with raw upstream body.
+    const runBad = vi.fn(async () => ({ response: "unintelligible" }));
+    const { env: badEnv } = mockEnv(runBad);
+    const badRes = await executeDirectProviderTest(badEnv, "cloudflare-ai", "", "@cf/meta/llama-guard-3-8b");
+    expect(badRes.success).toBe(false);
+    expect(badRes.status).toBe(502);
+    expect(badRes.upstream).toContain("unintelligible");
   });
 });

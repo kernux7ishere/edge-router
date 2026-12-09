@@ -1,6 +1,9 @@
 import { getAdminConfig } from "./store";
 import { resolveRequestProxy } from "@/routing/proxyResolver";
 import { executeProviderRequest } from "@/adapters/dispatch";
+import { resolveGuardModel, runWorkersAiModeration } from "@/adapters/moderation";
+import { classifyModel } from "@/models/classify";
+import { KIND } from "@/models/types";
 import { normalizeProviderId } from "@/config/providerAliases";
 import type { ChatCompletionRequest } from "@/types/openai";
 import type { EnvBindings } from "@/types/provider";
@@ -248,6 +251,73 @@ export async function executeDirectProviderTest(
       }, timeoutMs)
     );
   };
+
+  // Guard/moderation models do not speak chat completions: exercise them
+  // through the same moderation path as POST /v1/moderations.
+  const guardSpec = resolveGuardModel(model) ?? resolveGuardModel(`${providerId}/${model}`);
+  const isModerationModel = Boolean(guardSpec) || classifyModel({ name: model }).kind === KIND.MODERATION;
+  if (isModerationModel) {
+    try {
+      const moderationRes = await Promise.race([
+        runWorkersAiModeration(
+          env,
+          guardSpec ? model : `${providerId}/${model}`,
+          ["Hello, this is a benign safety check."],
+          { apiKey: providerId === "groq" ? apiKey || undefined : undefined },
+        ),
+        new Promise<never>((_, reject) => armDeadline(reject)),
+      ]);
+      const latency = Date.now() - start;
+      for (const t of timers.splice(0)) clearTimeout(t);
+      if (moderationRes.ok) {
+        const flagged = Boolean(moderationRes.results?.[0]?.flagged);
+        return {
+          provider: providerId,
+          model,
+          status: 200,
+          latency_ms: latency,
+          success: true,
+          output: flagged ? "moderation: flagged" : "moderation: safe",
+          empty: false,
+          classification: "ok",
+          retryable: false,
+          testedAt: Date.now(),
+        };
+      }
+      const err = moderationRes.error;
+      const status = moderationRes.status || 502;
+      const classification = (err?.classification as TestClassification) || classifyError(status, err?.message);
+      return {
+        provider: providerId,
+        model,
+        status,
+        latency_ms: latency,
+        success: false,
+        error: err?.message || "Moderation test failed",
+        classification,
+        retryable: err?.retryable ?? isRetryableClassification(classification),
+        upstream: err?.upstream,
+        testedAt: Date.now(),
+      };
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : String(err);
+      const status = msg.includes("Timeout") ? 504 : 500;
+      const classification = classifyError(status, msg);
+      return {
+        provider: providerId,
+        model,
+        status,
+        latency_ms: Date.now() - start,
+        success: false,
+        error: msg,
+        classification,
+        retryable: isRetryableClassification(classification),
+        testedAt: Date.now(),
+      };
+    } finally {
+      for (const t of timers) clearTimeout(t);
+    }
+  }
 
   try {
     let resPromise: Promise<Response>;
