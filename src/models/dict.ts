@@ -32,6 +32,8 @@ export const DICT_META_KEY = "model:meta";
 export const DICT_STATE_KEY = "dict:state";
 /** Re-attempt a failed or stale dictionary fetch after this long. */
 export const DICT_COOLDOWN_MS = 24 * 60 * 60 * 1000;
+/** TTL for caching the fetched models.dev payload in Cloudflare Cache API (24 h). */
+export const DICT_CACHE_TTL_SECONDS = 24 * 60 * 60;
 /** Maximum models resolved per dictionary attempt (approved; 5 keeps even an
  * all-miss attempt under ~2.5 ms of CPU). */
 export const DICT_MAX_TARGETS = 5;
@@ -55,6 +57,8 @@ export interface DictKv {
   get(keys: string[]): Promise<Map<string, string | null>>;
   get(keys: string[], type: "text"): Promise<Map<string, string | null>>;
   put(key: string, value: string): Promise<void>;
+  /** Optional batched write (e.g. D1 `db.batch()`), falling back to `put()`. */
+  putMany?(entries: Array<[string, string]>): Promise<void>;
 }
 
 export type MetaMap = Record<string, MetaTuple>;
@@ -330,12 +334,81 @@ export interface ResolveDictOptions {
   strict?: boolean;
 }
 
+function getDefaultEdgeCache(): Cache | null {
+  try {
+    if (typeof caches !== "undefined" && caches && "default" in caches && caches.default) {
+      return caches.default;
+    }
+  } catch {
+    // Cache API unavailable (e.g. Node/Vitest environment)
+  }
+  return null;
+}
+
+async function readCachedDictBody(): Promise<string | null> {
+  const edgeCache = getDefaultEdgeCache();
+  if (!edgeCache) return null;
+  try {
+    const hit = await edgeCache.match(new Request(DICT_URL));
+    if (!hit) return null;
+    const text = await hit.text();
+    return text.includes("{") ? text : null;
+  } catch {
+    return null;
+  }
+}
+
+async function writeCachedDictBody(text: string): Promise<void> {
+  const edgeCache = getDefaultEdgeCache();
+  if (!edgeCache) return;
+  try {
+    await edgeCache.put(
+      new Request(DICT_URL),
+      new Response(text, {
+        headers: {
+          "Content-Type": "application/json",
+          "Cache-Control": `public, max-age=${DICT_CACHE_TTL_SECONDS}`,
+        },
+      }),
+    );
+  } catch {
+    // Ignore Cache API write errors
+  }
+}
+
+function extractEntriesFromBody(
+  text: string,
+  unknown: string[],
+  providerIds?: string[],
+): { entries: Record<string, DictEntry>; validated: string[]; pending: string[] } {
+  const entries: Record<string, DictEntry> = {};
+  // Validation is separate from the stored entry: the write path may retry the
+  // same canonical id for several providers, and a canon that has no context
+  // window here is worth one more lookup when a provider reports it itself.
+  const validated = new Set<string>();
+  const pending = new Set<string>();
+  for (const model of unknown) {
+    const entry = dictEntryFromText(text, model, providerIds);
+    const canon = canonicalId(model, providerIds);
+    if (entry) {
+      if (canon) entries[canon] = entry;
+      if (canon) validated.add(canon);
+    } else if (canon) {
+      pending.add(canon);
+    }
+  }
+  return { entries, validated: Array.from(validated), pending: Array.from(pending) };
+}
+
 /**
  * Lazily resolves unknown models from models.dev.
  *
  * Only the write path calls this. Behaviour:
- *  - cooldown is checked against `lastDictAttempt`, which is written **before**
- *    the network call, so a crash or a failing endpoint cannot loop;
+ *  - checks the colo Cache API (`caches.default`, 24 h TTL) first so repeated
+ *    sync batches resolve in <1 ms with 0 external fetches and 0 KV writes;
+ *  - on a Cache API miss, cooldown is checked against `lastDictAttempt`, which
+ *    is written **before** the network call, so a crash or a failing endpoint
+ *    cannot loop;
  *  - at most `DICT_MAX_TARGETS` models per attempt;
  *  - the body is read as `text()` and only the matched objects are parsed.
  *
@@ -361,6 +434,24 @@ export async function resolveFromDict(
     return {
       result: { attempted: false, skippedReason: "no-targets", status: "ok", resolved: 0, unknown },
       entries: empty,
+    };
+  }
+
+  // Fast path: serve from Cloudflare Cache API (24 h TTL) with 0 external
+  // fetches and 0 KV writes across repeated sync batches.
+  const cachedText = await readCachedDictBody();
+  if (cachedText) {
+    const { entries, validated, pending } = extractEntriesFromBody(cachedText, unknown, options.providerIds);
+    return {
+      result: {
+        attempted: true,
+        status: "ok",
+        resolved: Object.keys(entries).length,
+        unknown,
+        validated,
+        pending,
+      },
+      entries,
     };
   }
 
@@ -402,22 +493,9 @@ export async function resolveFromDict(
     };
   }
 
-  const entries: Record<string, DictEntry> = {};
-  // Validation is separate from the stored entry: the write path may retry the
-  // same canonical id for several providers, and a canon that has no context
-  // window here is worth one more lookup when a provider reports it itself.
-  const validated = new Set<string>();
-  const pending = new Set<string>();
-  for (const model of unknown) {
-    const entry = dictEntryFromText(text, model, options.providerIds);
-    const canon = canonicalId(model, options.providerIds);
-    if (entry) {
-      if (canon) entries[canon] = entry;
-      if (canon) validated.add(canon);
-    } else if (canon) {
-      pending.add(canon);
-    }
-  }
+  await writeCachedDictBody(text);
+
+  const { entries, validated, pending } = extractEntriesFromBody(text, unknown, options.providerIds);
 
   await writeDictState(kv, {
     ...state,
@@ -432,8 +510,8 @@ export async function resolveFromDict(
       status: "ok",
       resolved: Object.keys(entries).length,
       unknown,
-      validated: Array.from(validated),
-      pending: Array.from(pending),
+      validated,
+      pending,
     },
     entries,
   };

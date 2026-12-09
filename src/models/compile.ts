@@ -76,8 +76,13 @@ export async function markSynced(kv: DictKv): Promise<void> {
   syncedCacheByKv.set(kv as unknown as object, { synced: true, expires: Date.now() + SYNCED_CACHE_TTL_MS });
 }
 
-/** Runs KV put batches with bounded concurrency to cut wall-clock time without spiking memory. */
+/** Runs KV put batches with bounded concurrency (or atomic batch via `putMany` when supported, e.g. D1). */
 async function putManyBounded(kv: DictKv, entries: Array<[string, string]>, concurrency = 8): Promise<void> {
+  if (entries.length === 0) return;
+  if (kv.putMany) {
+    await kv.putMany(entries);
+    return;
+  }
   for (let i = 0; i < entries.length; i += concurrency) {
     await Promise.all(entries.slice(i, i + concurrency).map(([key, value]) => kv.put(key, value)));
   }
@@ -590,6 +595,7 @@ export async function patchLists(
   };
 
   const changed: ListEndpoint[] = [];
+  const listWrites: Array<[string, string]> = [];
   // Precompute serialized route fragments once instead of re-stringifying per endpoint.
   const fresh = new Map(routes.map(([name, route]) => [name, fragForRoute(name, route)]));
   for (const endpoint of LIST_ENDPOINTS) {
@@ -621,10 +627,11 @@ export async function patchLists(
     live.set(endpoint, next);
     const nextJson = JSON.stringify(next);
     if (nextJson === normalizeStoredList(stored)) continue;
-    if (kv) await kv.put(`${LIST_PREFIX}${endpoint}`, nextJson);
+    if (kv) listWrites.push([`${LIST_PREFIX}${endpoint}`, nextJson]);
     writes.push(endpoint);
     changed.push(endpoint);
   }
+  if (kv && listWrites.length > 0) await putManyBounded(kv, listWrites);
 
   return writes;
 }

@@ -35,10 +35,16 @@ export const ROUTE_TTL_MS = 60_000;
 export const ROUTE_NEGATIVE_TTL_MS = 15_000;
 export const LIST_TTL_MS = 60_000;
 
+const ASSEMBLED_CACHE_ORIGIN = "https://cache.edgerouter.internal/v1/models/";
+
 const routeCache = new Map<string, CachedRoute>();
 const pending = new Map<string, Promise<CompiledRoute | null>>();
 const listCache = new Map<ListEndpoint, { body: string; expires: number }>();
 const listPending = new Map<ListEndpoint, Promise<string>>();
+const assembledBodyCache = new Map<string, { body: string; expires: number }>();
+const assembledBodyPending = new Map<string, Promise<string>>();
+let membershipsCache: { value: Map<string, string[]>; expires: number } | null = null;
+let membershipsPending: Promise<Map<string, string[]>> | null = null;
 
 /** 429 cooldowns per target (`provider\u0000upstream`). */
 const cooldowns = new Map<string, number>();
@@ -49,7 +55,22 @@ export function resetRouteCaches(): void {
   negativeMisses.clear();
   listCache.clear();
   listPending.clear();
+  assembledBodyCache.clear();
+  assembledBodyPending.clear();
+  membershipsCache = null;
+  membershipsPending = null;
   cooldowns.clear();
+}
+
+function getDefaultEdgeCache(): Cache | null {
+  try {
+    if (typeof caches !== "undefined" && caches && "default" in caches && caches.default) {
+      return caches.default;
+    }
+  } catch {
+    // Cache API unavailable (e.g. Node/Vitest)
+  }
+  return null;
 }
 
 function parseRoute(raw: string | null | undefined): CompiledRoute | null {
@@ -197,8 +218,8 @@ export function parseListKind(raw: string | null | undefined): ListEndpoint | nu
 /**
  * The `/v1/models` body: `{"object":"list","data":[<fragments>]}`.
  *
- * The stored list is a JSON array of ready-made fragments, so building the body
- * is a string concatenation — no parse, no re-serialize of the fragments.
+ * Cached for 60 s in the isolate (`assembledBodyCache`) and in Cloudflare Cache
+ * API (`caches.default`) so repeated requests do 0 KV reads and 0 JSON work.
  */
 export async function buildModelsBody(
   kv: DictKv | undefined,
@@ -206,11 +227,67 @@ export async function buildModelsBody(
   ctx?: { waitUntil(p: Promise<unknown>): void },
   now: number = Date.now(),
 ): Promise<string> {
-  const entries = await kindEntries(kv, endpoint, ctx, now);
-  if (entries.length === 0) return `{"object":"list","data":[]}`;
-  // Entries are model *objects* on the wire (the OpenAI contract); `kinds`
-  // carries endpoint names, including every kind list the model appears in.
-  return buildListBody(entries, await membershipsFor(kv, ctx, now));
+  if (!kv) return `{"object":"list","data":[]}`;
+  const cacheKey = `${endpoint}`;
+  const cached = assembledBodyCache.get(cacheKey);
+  if (cached && cached.expires > now) return cached.body;
+
+  const inFlight = assembledBodyPending.get(cacheKey);
+  if (inFlight) return inFlight;
+
+  const task = (async () => {
+    try {
+      const cacheUrl = `${ASSEMBLED_CACHE_ORIGIN}${endpoint}`;
+      const edgeCache = getDefaultEdgeCache();
+      if (edgeCache) {
+        try {
+          const hit = await edgeCache.match(new Request(cacheUrl));
+          if (hit) {
+            const text = await hit.text();
+            if (text) {
+              assembledBodyCache.set(cacheKey, { body: text, expires: Date.now() + LIST_TTL_MS });
+              return text;
+            }
+          }
+        } catch {
+          // Cache API unavailable or errored; fall through to KV assembly
+        }
+      }
+
+      const entries = await kindEntries(kv, endpoint, ctx, now);
+      // Entries are model *objects* on the wire (the OpenAI contract); `kinds`
+      // carries endpoint names, including every kind list the model appears in.
+      const body =
+        entries.length === 0
+          ? `{"object":"list","data":[]}`
+          : buildListBody(entries, await membershipsFor(kv, ctx, now));
+
+      assembledBodyCache.set(cacheKey, { body, expires: Date.now() + LIST_TTL_MS });
+
+      if (edgeCache) {
+        try {
+          const resp = new Response(body, {
+            headers: {
+              "Content-Type": "application/json",
+              "Cache-Control": `public, max-age=${Math.floor(LIST_TTL_MS / 1000)}`,
+            },
+          });
+          const putPromise = edgeCache.put(new Request(cacheUrl), resp).catch(() => {});
+          if (ctx) ctx.waitUntil(putPromise);
+          else await putPromise;
+        } catch {
+          // Ignore Cache API write errors
+        }
+      }
+
+      return body;
+    } finally {
+      assembledBodyPending.delete(cacheKey);
+    }
+  })();
+
+  assembledBodyPending.set(cacheKey, task);
+  return task;
 }
 
 /**
@@ -294,30 +371,47 @@ const LIST_KIND_NAME: Record<string, string> = {
 
 /**
  * Which kind lists each model appears in, read from the compiled store itself
- * (`all` plus every per-kind list). A model whose own `kind` bitmask names one
- * kind can still serve several endpoints, and this is what shows it.
+ * (`all` plus every per-kind list). Cached for 60 s per isolate so `/v1/models`
+ * does not re-parse all 9 lists on every call.
  */
 async function membershipsFor(
   kv: DictKv | undefined,
   ctx?: { waitUntil(p: Promise<unknown>): void },
   now: number = Date.now(),
 ): Promise<Map<string, string[]>> {
-  const out = new Map<string, string[]>();
-  for (const kind of LIST_KINDS_WITH_LISTS) {
-    for (const { id } of await kindEntries(kv, kind, ctx, now)) {
-      const list = out.get(id);
-      if (!list) out.set(id, [kind]);
-      else if (!list.includes(kind)) list.push(kind);
-      // `all` is a container, not a capability: membership in it says nothing
-      // about which endpoints a model serves.`
+  if (!kv) return new Map();
+  if (membershipsCache && membershipsCache.expires > now) return membershipsCache.value;
+  if (membershipsPending) return membershipsPending;
+
+  const task = (async () => {
+    try {
+      const perKind = await Promise.all(
+        LIST_KINDS_WITH_LISTS.map(async (kind) => [kind, await kindEntries(kv, kind, ctx, now)] as const),
+      );
+      const out = new Map<string, string[]>();
+      for (const [kind, entries] of perKind) {
+        for (const { id } of entries) {
+          const list = out.get(id);
+          if (!list) out.set(id, [kind]);
+          else if (!list.includes(kind)) list.push(kind);
+          // `all` is a container, not a capability: membership in it says nothing
+          // about which endpoints a model serves.
+        }
+      }
+      membershipsCache = { value: out, expires: Date.now() + LIST_TTL_MS };
+      return out;
+    } finally {
+      membershipsPending = null;
     }
-  }
-  return out;
+  })();
+
+  membershipsPending = task;
+  return task;
 }
 
 /**
- * A stored fragment with `kinds` (and, when the store carries it, `kind_bits`)
- * added.
+ * Single-pass fragment annotation: parses the stored JSON fragment ONCE, adds
+ * `kinds`, `kind_bits`, and `capabilities`, and serializes ONCE.
  *
  * `kinds` is derived faithfully: from the model's OWN `kind` bitmask when the
  * fragment has one (a decision model is a decision model, not a chat model —
@@ -325,14 +419,14 @@ async function membershipsFor(
  * and otherwise from the kind lists the store actually files it under. `all` and
  * `chat` are containers and never contribute — except for a fragment with NO
  * `kind` at all, whose only evidence is where the store filed it: a
- * label-less entry the store keeps in `chat` says `["chat"]`, never `[]`. Only
- * `?kind=` requests are served from a single list, so membership is what a
- * client can verify.
+ * label-less entry the store keeps in `chat` says `["chat"]`, never `[]`.
  */
 function annotateFragment(fragment: string, memberOf: string[] | undefined): string {
   let value: Record<string, unknown>;
   try {
-    value = JSON.parse(fragment) as Record<string, unknown>;
+    const parsed: unknown = JSON.parse(fragment);
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return fragment;
+    value = parsed as Record<string, unknown>;
   } catch {
     return fragment;
   }
@@ -349,38 +443,25 @@ function annotateFragment(fragment: string, memberOf: string[] | undefined): str
     const name = LIST_KIND_NAME[kind] ?? (kind === "chat" ? "chat" : undefined);
     if (name) named.add(name);
   }
-  const out: Record<string, unknown> = { ...value };
-  if (named.size > 0) out.kinds = Array.from(named);
-  if (typeof value.kind === "number") out.kind_bits = value.kind;
-  return JSON.stringify(out);
+  if (named.size > 0) value.kinds = Array.from(named);
+  // The raw bitmask: `kind` is what routes by (decision = 32, embedding = 2),
+  // `kinds` names it, and `kind_bits & 1` is what "chat-capable" means.
+  if (typeof value.kind === "number") value.kind_bits = value.kind;
+  const id = typeof value.id === "string" ? value.id : "";
+  const derived = capabilitiesFor(id);
+  const own = (value.capabilities ?? {}) as Record<string, unknown>;
+  value.capabilities = { ...derived, ...own };
+  return JSON.stringify(value);
 }
 
 /**
  * `{"object":"list","data":[…]}` with **object** entries (the OpenAI models
  * contract) and each entry's `kinds` + `capabilities`.
  *
- * The store's fragments predate the `kind`/`caps` fields, so an entry's
- * capabilities are derived from the classifier when the fragment does not
- * carry them: that is what shows a chat model that also streams, calls tools
- * and reads images. The compiled flags win when present.
+ * Each fragment is parsed and serialized once (single pass).
  */
 function buildListBody(entries: CompiledEntry[], memberships: Map<string, string[]>): string {
-  const data = entries.map(({ id, fragment }) => {
-    const text = annotateFragment(fragment, memberships.get(id));
-    let value: Record<string, unknown>;
-    try {
-      value = JSON.parse(text) as Record<string, unknown>;
-    } catch {
-      return text;
-    }
-    const derived = capabilitiesFor(value.id as string);
-    const own = (value.capabilities ?? {}) as Record<string, unknown>;
-    value.capabilities = { ...derived, ...own };
-    // The raw bitmask: `kind` is what routes by (decision = 32, embedding = 2),
-    // `kinds` names it, and `kind_bits & 1` is what "chat-capable" means.
-    if (typeof value.kind === "number") value.kind_bits = value.kind;
-    return JSON.stringify(value);
-  });
+  const data = entries.map(({ id, fragment }) => annotateFragment(fragment, memberships.get(id)));
   return `{"object":"list","data":[${data.join(",")}]}`;
 }
 
@@ -408,6 +489,11 @@ export async function buildModelsBodyForKinds(
   now: number = Date.now(),
 ): Promise<string> {
   if (kinds.length === 1) return buildModelsBody(kv, kinds[0], ctx, now);
+  if (!kv) return `{"object":"list","data":[]}`;
+  const cacheKey = kinds.slice().sort().join(",");
+  const cached = assembledBodyCache.get(cacheKey);
+  if (cached && cached.expires > now) return cached.body;
+
   const seen = new Map<string, string>();
   const freq = new Map<string, number>();
   // Frequency-ordered merge: a model present in every requested list comes
@@ -422,7 +508,9 @@ export async function buildModelsBodyForKinds(
     (a, b) => (freq.get(b) ?? 0) - (freq.get(a) ?? 0) || a.localeCompare(b),
   );
   const memberships = await membershipsFor(kv, ctx, now);
-  return buildListBody(order.map((id) => ({ id, fragment: seen.get(id)! })), memberships);
+  const body = buildListBody(order.map((id) => ({ id, fragment: seen.get(id)! })), memberships);
+  assembledBodyCache.set(cacheKey, { body, expires: Date.now() + LIST_TTL_MS });
+  return body;
 }
 
 // --- per-principal model lists (P1-R1) ---------------------------------------
@@ -815,6 +903,58 @@ function targetCtx(route: CompiledRoute, provider: string, upstream: string): nu
 // --- model name without parsing the body ---------------------------------------
 
 const KEY_MODEL = '"model"';
+const MODEL_KEY_BYTES = new Uint8Array([0x22, 0x6d, 0x6f, 0x64, 0x65, 0x6c, 0x22]); // '"model"'
+
+function indexOfBytes(haystack: Uint8Array, needle: Uint8Array): number {
+  const limit = haystack.byteLength - needle.byteLength;
+  outer: for (let i = 0; i <= limit; i++) {
+    if (haystack[i] !== needle[0]) continue;
+    for (let j = 1; j < needle.byteLength; j++) {
+      if (haystack[i + j] !== needle[j]) continue outer;
+    }
+    return i;
+  }
+  return -1;
+}
+
+/** True when `chunk` or the boundary across `prevTail + chunk` contains `"model"` bytes. */
+function chunkHasModelKey(prevTail: Uint8Array | null, chunk: Uint8Array): boolean {
+  if (indexOfBytes(chunk, MODEL_KEY_BYTES) >= 0) return true;
+  if (!prevTail || prevTail.byteLength === 0) return false;
+  const take = Math.min(MODEL_KEY_BYTES.byteLength - 1, chunk.byteLength);
+  const bridge = new Uint8Array(prevTail.byteLength + take);
+  bridge.set(prevTail, 0);
+  bridge.set(chunk.subarray(0, take), prevTail.byteLength);
+  return indexOfBytes(bridge, MODEL_KEY_BYTES) >= 0;
+}
+
+function updateBoundaryTail(prevTail: Uint8Array | null, chunk: Uint8Array): Uint8Array {
+  const keep = MODEL_KEY_BYTES.byteLength - 1;
+  if (chunk.byteLength >= keep) return chunk.subarray(chunk.byteLength - keep);
+  if (!prevTail || prevTail.byteLength === 0) return chunk;
+  const combined = new Uint8Array(prevTail.byteLength + chunk.byteLength);
+  combined.set(prevTail, 0);
+  combined.set(chunk, prevTail.byteLength);
+  return combined.byteLength > keep ? combined.subarray(combined.byteLength - keep) : combined;
+}
+
+/** Extracts at most the last `limit` bytes from `chunks` as a seed for tail scanning. */
+function tailSeedFromChunks(chunks: Uint8Array[], limit: number): { seed: Uint8Array[]; bytes: number } {
+  const seed: Uint8Array[] = [];
+  let bytes = 0;
+  for (let i = chunks.length - 1; i >= 0 && bytes < limit; i--) {
+    const chunk = chunks[i];
+    const remaining = limit - bytes;
+    if (chunk.byteLength <= remaining) {
+      seed.unshift(chunk);
+      bytes += chunk.byteLength;
+    } else {
+      seed.unshift(chunk.subarray(chunk.byteLength - remaining));
+      bytes += remaining;
+    }
+  }
+  return { seed, bytes };
+}
 
 /**
  * Extracts the top-level `"model"` value from a bounded head window and, when
@@ -826,8 +966,10 @@ const KEY_MODEL = '"model"';
  *
  * `cancelAfterPeek` is opt-in: set it only when the caller never forwards the
  * body (chat planning peeks a `clone()` and keeps the original), so the peek
- * can cancel the rest instead of reading it to EOF. With it unset the body is
- * read whole — the non-chat endpoints forward it upstream.
+ * can cancel the rest instead of reading it to EOF. When `"model"` is found in
+ * the head and `cancelAfterPeek` is not set, `body` lazily streams the buffered
+ * head chunks followed directly by the remaining bytes from `reader` (zero
+ * full-body buffering in RAM).
  */
 export async function peekModelName(
   request: Request,
@@ -842,52 +984,75 @@ export async function peekModelName(
 
   const chunks: Uint8Array[] = [];
   let buffered = 0;
-  let head = "";
   let found: string | null = null;
-  const decoder = new TextDecoder();
+  let eof = false;
+  let prevTail: Uint8Array | null = null;
+  let awaitingValue = false;
+  let scannedCurrent = false;
 
-  // Drain the head window (≤ 64 KB) looking for the key.
+  // Drain the head window (≤ 64 KB) looking for `"model"`. Only decode & scan
+  // when a chunk (or chunk boundary) contains `"model"` bytes, when completing
+  // an incomplete top-level `"model"` value, or once `buffered >= headLimit`.
   while (buffered < headLimit && !found) {
     const { done, value } = await reader.read();
-    if (done) break;
-    if (value?.byteLength) {
-      chunks.push(value);
-      buffered += value.byteLength;
+    if (done) {
+      eof = true;
+      break;
     }
-    head = decoder.decode(concat(chunks), { stream: true });
-    found = readModelValue(head);
+    if (!value?.byteLength) continue;
+    const hitBytes = awaitingValue || chunkHasModelKey(prevTail, value);
+    prevTail = updateBoundaryTail(prevTail, value);
+    chunks.push(value);
+    buffered += value.byteLength;
+    scannedCurrent = false;
+
+    if (hitBytes || buffered >= headLimit) {
+      const scan = scanModel(new TextDecoder().decode(concat(chunks)));
+      scannedCurrent = true;
+      if (scan.kind === "found") {
+        found = scan.value;
+      } else {
+        awaitingValue = scan.kind === "incomplete" && scan.awaitingValue === true;
+      }
+    }
   }
 
-  if (!found) {
-    // The key can straddle the head window: scan the whole text held so far.
-    found = readModelValue(decoder.decode(concat(chunks)));
+  if (!found && !scannedCurrent && chunks.length > 0) {
+    // Final head scan when EOF arrived below `headLimit` without triggering above.
+    const scan = scanModel(new TextDecoder().decode(concat(chunks)));
+    if (scan.kind === "found") found = scan.value;
   }
+
   if (found) {
     // Only the chat plan opts in: it never forwards this body, so the `tee()`
-    // side of `request.clone()` must stop buffering the payload. Otherwise the
-    // remaining chunks are kept for `replay()` (non-chat endpoints send them).
+    // side of `request.clone()` must stop buffering the payload.
     const stop = options.cancelAfterPeek === true;
     if (stop) {
       cancelReader(reader);
-    } else {
-      // Read the rest here: `replay()` only serves bytes the peek already holds.
-      for (;;) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        if (value?.byteLength) chunks.push(value);
-      }
-      stopReader(reader);
+      return { model: found, body: replay(chunks, true) };
     }
-    return { model: found, body: replay(chunks, stop) };
+    if (eof) {
+      stopReader(reader);
+      return { model: found, body: replay(chunks, false) };
+    }
+    // Lazy streaming replay: yield buffered head chunks first, then pull
+    // remaining chunks directly from `reader` without buffering the whole body.
+    return { model: found, body: replayWithReader(chunks, reader) };
+  }
+
+  if (eof) {
+    cancelReader(reader);
+    return { model: null, body: null };
   }
 
   // The name sits after the head window. `chunks` already holds the head; the
-  // rest is streamed into `rest` while only the tail window stays decoded.
-  // `cut` (cancelAfterPeek) keeps just the head — the caller never forwards it.
+  // rest is streamed into `rest` while only the bounded tail window is kept for
+  // scanning. Seed `tail` with the trailing bytes of `chunks` so a `"model"`
+  // key straddling the head boundary is never lost.
   const cut = options.cancelAfterPeek === true;
   const rest: Uint8Array[] = [];
-  const tail: Uint8Array[] = [];
-  let tailBytes = 0;
+  const { seed: tail, bytes: seedBytes } = tailSeedFromChunks(chunks, tailLimit);
+  let tailBytes = seedBytes;
   for (;;) {
     const { done, value } = await reader.read();
     if (done) break;
@@ -895,15 +1060,15 @@ export async function peekModelName(
     if (!cut) rest.push(value);
     tail.push(value);
     tailBytes += value.byteLength;
-    // The head's last chunk can be part of the window too: keep it once.
-    while (tailBytes > tailLimit && tail.length > 1) {
+    while (tail.length > 1 && tailBytes - tail[0].byteLength >= tailLimit) {
       tailBytes -= tail.shift()!.byteLength;
     }
   }
   stopReader(reader);
-  // The scanner needs the payload from the root `{`: the name can follow a
-  // large array, so decoding only the window would start mid-structure.
-  const model = readModelValue(decoder.decode(concat([...chunks, ...tail])));
+  // Scan ONLY the bounded tail window (which may start mid-string/mid-structure);
+  // never splice the 64 KB head onto `tail` because dropped middle bytes break depth.
+  const tailScan = scanModelWindow(new TextDecoder().decode(concat(tail)));
+  const model = tailScan.kind === "found" ? tailScan.value : null;
   if (!model) {
     try {
       await reader.cancel();
@@ -940,7 +1105,7 @@ const COLON = 0x3a;
 
 export type ModelScan =
   | { kind: "found"; value: string; span: { valueStart: number; valueEnd: number } }
-  | { kind: "incomplete" }
+  | { kind: "incomplete"; awaitingValue?: boolean }
   | { kind: "none" };
 
 /** Depth-aware scan for a top-level `"model"` string value. */
@@ -964,7 +1129,7 @@ export function scanModel(text: string): ModelScan {
           // After the key: `:` then a string value.
           let cursor = i + 1;
           while (cursor < text.length && /\s/.test(text[cursor])) cursor++;
-          if (cursor >= text.length) return { kind: "incomplete" };
+          if (cursor >= text.length) return { kind: "incomplete", awaitingValue: true };
           if (text[cursor] !== ":") {
             keyStart = -1;
             i++;
@@ -972,7 +1137,7 @@ export function scanModel(text: string): ModelScan {
           }
           cursor++;
           while (cursor < text.length && /\s/.test(text[cursor])) cursor++;
-          if (cursor >= text.length) return { kind: "incomplete" };
+          if (cursor >= text.length) return { kind: "incomplete", awaitingValue: true };
           if (text[cursor] !== "\"") {
             keyStart = -1;
             i++;
@@ -1000,7 +1165,7 @@ export function scanModel(text: string): ModelScan {
             out += valueCh;
             j++;
           }
-          return { kind: "incomplete" };
+          return { kind: "incomplete", awaitingValue: true };
         }
         keyStart = -1;
       }
@@ -1023,33 +1188,32 @@ export function scanModel(text: string): ModelScan {
 }
 
 /**
- * Scans a text WINDOW that starts in the middle of a payload (e.g. the tail of
- * a large request body). The shared scanner reports an unterminated string as
- * "the string is cut", which is only right when the window IS the payload: a
- * window start can coincidentally fall on the opening quote of `"model"` and
- * would read the rest of the well-formed payload as one long string.
- *
- * The retry starts from the `"model"` key itself (the only key this scanner
- * looks for): scanning from a key finds the member it belongs to without
- * depending on the depth tracked before the window.
+ * Scans a text WINDOW that may start in the middle of a payload (e.g. the tail
+ * of a large request body). When `text` is a complete root JSON object, depth
+ * tracking from offset 0 (`scanModel`) is exact. Otherwise the window started
+ * mid-string or mid-structure, so each `"model"` key candidate is checked
+ * directly and its nesting depth is verified from the closing braces/brackets
+ * remaining to the end of the body (`tailDepthFromEnd === 1` for a top-level
+ * member).
  */
 export function scanModelWindow(text: string): ModelScan {
-  // One interpretation for a complete window.
-  if (isBalancedWindow(text, text.length)) return scanModel(text);
+  // Complete balanced root object: depth from offset 0 is authoritative.
+  if (isBalancedRoot(text)) return scanModel(text);
 
-  // The window may start inside a string (the tail of a large body starts in
-  // the middle of message content). An unterminated string at the end is then
-  // expected; every `"model"` key candidate is checked on its own instead of
-  // relying on the depth tracked before the window. The last candidate wins
-  // (the nested `"model"` of a later member never shadows the top-level one
-  // found earlier in a real body).
-  let found: Extract<ModelScan, { kind: "found" }> | null = null;
+  let topLevel: Extract<ModelScan, { kind: "found" }> | null = null;
+  let fallback: Extract<ModelScan, { kind: "found" }> | null = null;
   let from = 0;
   while (true) {
     const key = text.indexOf(KEY_MODEL, from);
     if (key < 0) break;
     from = key + KEY_MODEL.length;
     if (key > 0 && text[key - 1] === "\\") continue;
+    // Must be an object member key (`{ "model": ...` or `, "model": ...`),
+    // or sit at the very start of the window.
+    let before = key - 1;
+    while (before >= 0 && /\s/.test(text[before])) before--;
+    if (before >= 0 && text[before] !== "," && text[before] !== "{") continue;
+
     let cursor = key + KEY_MODEL.length;
     while (cursor < text.length && /\s/.test(text[cursor])) cursor++;
     if (text[cursor] !== ":") continue;
@@ -1064,12 +1228,68 @@ export function scanModelWindow(text: string): ModelScan {
     } catch {
       value = text.slice(cursor + 1, end);
     }
-    found = { kind: "found", value, span: { valueStart: cursor + 1, valueEnd: end } };
-    // The first candidate wins: later nested `"model"` keys of a body sit
-    // after the real top-level one.
-    break;
+    const candidate: Extract<ModelScan, { kind: "found" }> = {
+      kind: "found",
+      value,
+      span: { valueStart: cursor + 1, valueEnd: end },
+    };
+    // At EOF of a JSON root object, a top-level member has net (closes - opens) === 1
+    // remaining after its value; nested members have > 1.
+    const remainingDepth = tailDepthFromEnd(text, end + 1);
+    if (remainingDepth === 1) {
+      topLevel = candidate;
+      break;
+    }
+    if (remainingDepth <= 0 && !fallback) {
+      fallback = candidate;
+    }
   }
-  return found ?? (isBalancedWindow(text, text.length) ? scanModel(text) : { kind: "none" });
+  return topLevel ?? fallback ?? { kind: "none" };
+}
+
+/** True when `text` is a complete, balanced root JSON object starting with `{`. */
+function isBalancedRoot(text: string): boolean {
+  const trimmed = text.trimStart();
+  if (!trimmed.startsWith("{")) return false;
+  let depth = 0;
+  let inString = false;
+  let escape = false;
+  for (let i = 0; i < trimmed.length; i++) {
+    const ch = trimmed[i];
+    if (inString) {
+      if (escape) escape = false;
+      else if (ch === "\\") escape = true;
+      else if (ch === "\"") inString = false;
+      continue;
+    }
+    if (ch === "\"") inString = true;
+    else if (ch === "{" || ch === "[") depth++;
+    else if (ch === "}" || ch === "]") {
+      depth--;
+      if (depth < 0) return false;
+    }
+  }
+  return !inString && depth === 0;
+}
+
+/** Net `(closes - opens)` of braces/brackets outside strings from `from` to end of `text`. */
+function tailDepthFromEnd(text: string, from: number): number {
+  let netCloses = 0;
+  let inString = false;
+  let escape = false;
+  for (let i = from; i < text.length; i++) {
+    const ch = text[i];
+    if (inString) {
+      if (escape) escape = false;
+      else if (ch === "\\") escape = true;
+      else if (ch === "\"") inString = false;
+      continue;
+    }
+    if (ch === "\"") inString = true;
+    else if (ch === "}" || ch === "]") netCloses++;
+    else if (ch === "{" || ch === "[") netCloses--;
+  }
+  return netCloses;
 }
 
 /** End index of the string whose opening quote is at `start` (-1 when cut). */
@@ -1084,17 +1304,6 @@ function stringEndFrom(text: string, start: number): number {
     i++;
   }
   return -1;
-}
-
-/** True when every quote in `text` pairs up (no string runs off the end). */
-function isBalancedWindow(text: string, end: number): boolean {
-  let open = false;
-  for (let i = 0; i < end; i++) {
-    if (text[i] !== "\"") continue;
-    if (i > 0 && text[i - 1] === "\\") continue;
-    open = !open;
-  }
-  return !open;
 }
 
 /** Readers the peek drained to EOF or cancelled. */
@@ -1135,6 +1344,55 @@ function replay(chunks: Uint8Array[], cut = false): ReadableStream<Uint8Array> {
         return;
       }
       controller.close();
+    },
+  });
+}
+
+/**
+ * Lazy streaming replay: yields already-buffered head `chunks` first, then
+ * pulls directly from `reader` on demand (zero full-body buffering in RAM).
+ */
+function replayWithReader(
+  chunks: Uint8Array[],
+  reader: ReadableStreamDefaultReader<Uint8Array>,
+): ReadableStream<Uint8Array> {
+  let index = 0;
+  return new ReadableStream<Uint8Array>({
+    async pull(controller) {
+      if (index < chunks.length) {
+        controller.enqueue(chunks[index++]);
+        return;
+      }
+      try {
+        for (;;) {
+          const { done, value } = await reader.read();
+          if (done) {
+            stopReader(reader);
+            controller.close();
+            return;
+          }
+          if (value?.byteLength) {
+            controller.enqueue(value);
+            return;
+          }
+        }
+      } catch (err) {
+        stopReader(reader);
+        controller.error(err);
+      }
+    },
+    async cancel(reason) {
+      peekedReaders.add(reader);
+      try {
+        await reader.cancel(reason);
+      } catch {
+        // already cancelled/closed
+      }
+      try {
+        reader.releaseLock();
+      } catch {
+        // already released
+      }
     },
   });
 }
