@@ -5,6 +5,7 @@ import { resolveGuardModel, runWorkersAiModeration } from "@/adapters/moderation
 import { classifyModel } from "@/models/classify";
 import { KIND } from "@/models/types";
 import { normalizeProviderId } from "@/config/providerAliases";
+import { redactSecrets } from "@/config/urlSafety";
 import type { ChatCompletionRequest } from "@/types/openai";
 import type { EnvBindings } from "@/types/provider";
 
@@ -286,21 +287,23 @@ export async function executeDirectProviderTest(
       }
       const err = moderationRes.error;
       const status = moderationRes.status || 502;
-      const classification = (err?.classification as TestClassification) || classifyError(status, err?.message);
+      const safeMessage = redactSecrets(err?.message || "Moderation test failed");
+      const safeUpstream = err?.upstream ? redactSecrets(err.upstream) : undefined;
+      const classification = (err?.classification as TestClassification) || classifyError(status, safeMessage);
       return {
         provider: providerId,
         model,
         status,
         latency_ms: latency,
         success: false,
-        error: err?.message || "Moderation test failed",
+        error: safeMessage,
         classification,
         retryable: err?.retryable ?? isRetryableClassification(classification),
-        upstream: err?.upstream,
+        upstream: safeUpstream,
         testedAt: Date.now(),
       };
     } catch (err: unknown) {
-      const msg = err instanceof Error ? err.message : String(err);
+      const msg = redactSecrets(err instanceof Error ? err.message : String(err));
       const status = msg.includes("Timeout") ? 504 : 500;
       const classification = classifyError(status, msg);
       return {
@@ -460,7 +463,8 @@ export async function executeDirectProviderTest(
     }
 
     // Keep a larger upstream excerpt: the detail block shows the raw body.
-    const errText = (await res.text().catch(() => "")).slice(0, 2000);
+    // Redact echoed API keys, bearer tokens, and secret query params before returning.
+    const errText = redactSecrets((await res.text().catch(() => "")).slice(0, 4000)).slice(0, 2000);
     const classification = classifyError(res.status, errText);
     return {
       provider: providerId,
@@ -475,7 +479,7 @@ export async function executeDirectProviderTest(
       testedAt: Date.now(),
     };
   } catch (err: unknown) {
-    const msg = err instanceof Error ? err.message : String(err);
+    const msg = redactSecrets(err instanceof Error ? err.message : String(err));
     const status = msg.includes("Timeout") ? 504 : 500;
     const classification = classifyError(status, msg);
     return {

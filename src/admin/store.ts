@@ -3,6 +3,7 @@ import { ANTIGRAVITY_PUBLIC_CONFIG } from "@/config/constants";
 import { normalizeProviderId } from "@/config/providerAliases";
 import { getStaticCatalog } from "@/config/modelRegistry";
 import { PROVIDER_REGISTRY } from "@/config/providers";
+import { getMany, type BulkKvGet } from "@/models/kvBatch";
 
 export interface ProviderCredential {
   id?: string;
@@ -1333,6 +1334,100 @@ export async function getStoredProviderCredentials(env: EnvBindings, providerId:
   .filter(Boolean)
   .map((apiKey, idx) => ({ apiKey, priority: idx + 1, enabled: true }));
   cache.set(providerId, { data: result, ts: Date.now() });
+  return result;
+}
+
+/**
+ * Batch-fetches stored credentials for many providers in at most two KV bulk
+ * reads (`credentials_<id>`, plus legacy `keys_<id>` only for missing IDs) and
+ * warms the per-env `storedCredCaches` so subsequent `getStoredProviderCredentials`
+ * / `getProviderCredentials` calls hit memory with 0 extra KV reads.
+ */
+export async function batchGetStoredProviderCredentials(
+  env: EnvBindings,
+  providerIds: string[],
+): Promise<Map<string, ProviderCredential[]>> {
+  const result = new Map<string, ProviderCredential[]>();
+  const normalizedIds = Array.from(
+    new Set(providerIds.map((id) => normalizeProviderId(id)).filter(Boolean)),
+  );
+  if (normalizedIds.length === 0) return result;
+
+  const kv = env.OMNI_KEYS;
+  if (!kv) {
+    for (const id of normalizedIds) {
+      result.set(id, (inMemoryCredentials[id] || []).map((c) => ({ ...c })));
+    }
+    return result;
+  }
+
+  const credCache = storedCredCache(env);
+  const now = Date.now();
+  const toFetch: string[] = [];
+  for (const id of normalizedIds) {
+    const hit = credCache.get(id);
+    if (hit && now - hit.ts < STORED_CRED_TTL_MS) {
+      result.set(id, hit.data);
+    } else {
+      toFetch.push(id);
+    }
+  }
+  if (toFetch.length === 0) return result;
+
+  const bulkKv = kv as unknown as BulkKvGet;
+  try {
+    const first = await getMany(
+      bulkKv,
+      toFetch.map((id) => "credentials_" + id),
+    );
+    // Real KV bulk get returns a Map with every requested key (string | null).
+    // If a stub KV only supports single-key get(), `first` is empty — leave
+    // cache untouched so callers fall back to `getStoredProviderCredentials`.
+    if (first.size === 0) return result;
+
+    const fetchedAt = Date.now();
+    const missingForLegacy: string[] = [];
+    for (const id of toFetch) {
+      const raw = first.get("credentials_" + id);
+      if (raw) {
+        try {
+          const parsed = JSON.parse(raw) as ProviderCredential[];
+          if (Array.isArray(parsed)) {
+            const creds = parsed
+              .map((item, idx) => normalizeCredentialEntry(item, idx))
+              .filter((item): item is ProviderCredential => Boolean(item));
+            credCache.set(id, { data: creds, ts: fetchedAt });
+            result.set(id, creds);
+            continue;
+          }
+        } catch {}
+      }
+      missingForLegacy.push(id);
+    }
+
+    if (missingForLegacy.length > 0) {
+      const legacy = await getMany(
+        bulkKv,
+        missingForLegacy.map((id) => KV_CUSTOM_KEYS_PREFIX + id),
+      );
+      if (legacy.size > 0) {
+        const legacyTs = Date.now();
+        for (const id of missingForLegacy) {
+          const rawLegacy = legacy.get(KV_CUSTOM_KEYS_PREFIX + id);
+          const creds: ProviderCredential[] = (rawLegacy || "")
+            .split(",")
+            .map((apiKey) => apiKey.trim())
+            .filter(Boolean)
+            .map((apiKey, idx) => ({ apiKey, priority: idx + 1, enabled: true }));
+          credCache.set(id, { data: creds, ts: legacyTs });
+          result.set(id, creds);
+        }
+      }
+    }
+  } catch {
+    // Bulk read unavailable or failed: leave uncached so individual reads fall back safely.
+  }
+
   return result;
 }
 

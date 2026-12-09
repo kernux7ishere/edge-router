@@ -16,6 +16,7 @@ import {
   slugifyProviderId,
   appendProviderKeys,
   appendProviderCredentials,
+  batchGetStoredProviderCredentials,
   getStoredProviderCredentials,
   setStoredProviderCredentials,
   updateProviderCredential,
@@ -102,6 +103,7 @@ import {
   discoverAndStoreProviderIcon,
   removeStoredProviderIcon,
 } from "./providerIcons";
+import { validateSafeOutboundUrl } from "@/config/urlSafety";
 
 export { classifyError, executeDirectProviderTest };
 
@@ -273,6 +275,15 @@ function egressView(cfg: AdminConfig, id: string) {
 
 async function buildConfigResponse(c: any) {
   const cfg = await getAdminConfig(c.env);
+
+  // Pre-warm all stored provider credentials in ≤ 2 batched KV reads instead
+  // of 30–56 per-provider reads (staying well within Workers' 50-subrequest limit).
+  const allProviderIds = [
+    ...Object.keys(PROVIDER_REGISTRY),
+    ...Object.keys(cfg.customProviders || {}),
+    ...Object.values(SEARCH_PROVIDERS).map((d) => d.id),
+  ];
+  await batchGetStoredProviderCredentials(c.env, allProviderIds);
 
   const builtInPromises = Object.entries(PROVIDER_REGISTRY).map(async ([id, staticCfg]) => {
     try {
@@ -620,6 +631,18 @@ adminRouter.post("/providers/:id/endpoint", async (c) => {
   if (!parsed.ok) return parsed.response;
   const body = parsed.body as { baseUrl?: string };
   const rawUrl = (body.baseUrl || "").trim();
+  if (rawUrl) {
+    const safeUrl = validateSafeOutboundUrl(rawUrl, {
+      allowHttp: true,
+      allowLocalhost: id === "ollama",
+    });
+    if (!safeUrl.ok) {
+      return c.json(
+        { error: { message: `Invalid baseUrl: ${safeUrl.reason}`, type: "validation" } },
+        400,
+      );
+    }
+  }
   const cfg = await setProviderBaseUrl(c.env, id, rawUrl);
   const staticCfg = PROVIDER_REGISTRY[id];
   const effectiveBaseUrl =
@@ -859,7 +882,7 @@ adminRouter.post("/proxy-pools/:id/probe", async (c) => {
   if (!entry) {
     return c.json({ error: { message: "No proxy entry to test", type: "validation" } }, 400);
   }
-  const relayUrl = cfg.gatewaySettings?.proxyRelayUrl || cfg.providerProxyUrls?.["gemini"] || "";
+  const relayUrl = pool.relayUrl || cfg.gatewaySettings?.proxyRelayUrl || cfg.providerProxyUrls?.["gemini"] || "";
   const controlUrl = relayControlUrl(relayUrl, "/probe");
   if (!controlUrl) {
     return c.json(
@@ -1117,6 +1140,13 @@ adminRouter.post("/providers", async (c) => {
   }
   if (!/^https?:\/\/[^\s]+$/i.test(baseUrl)) {
     return c.json({ error: { message: "baseUrl must be an http:// or https:// URL.", type: "validation" } }, 400);
+  }
+  const safeBaseUrl = validateSafeOutboundUrl(baseUrl, { allowHttp: true, allowLocalhost: true });
+  if (!safeBaseUrl.ok) {
+    return c.json(
+      { error: { message: `Invalid baseUrl: ${safeBaseUrl.reason}`, type: "validation" } },
+      400,
+    );
   }
   if (body.protocol !== undefined && body.protocol !== "openai" && body.protocol !== "anthropic") {
     return c.json({ error: { message: 'protocol must be "openai" or "anthropic".', type: "validation" } }, 400);

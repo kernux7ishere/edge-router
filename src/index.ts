@@ -200,28 +200,6 @@ function credentialEntriesFromKv(raw: string | null | undefined): Array<{ enable
   return [];
 }
 
-// Restrict admin CORS to same-origin
-app.use("/api/admin/*", async (c, next) => {
-  const origin = c.req.header("Origin") || "";
-  const host = c.req.header("Host") || "";
-  const allowed = !origin || origin.includes(host) || origin === "null";
-  if (c.req.method === "OPTIONS") {
-    return new Response(null, {
-      status: 204,
-      headers: {
-        "Access-Control-Allow-Origin": allowed ? origin || "*" : "",
-        "Access-Control-Allow-Methods": "GET, POST, PUT, PATCH, DELETE, OPTIONS",
-        "Access-Control-Allow-Headers": "Authorization, Content-Type",
-        "Access-Control-Max-Age": "86400",
-      },
-    });
-  }
-  await next();
-  if (allowed && origin) {
-    c.header("Access-Control-Allow-Origin", origin);
-  }
-});
-
 // CORS — required for browser clients and IDEs. `/api/admin/*` keeps its own
 // host-limited policy (src/admin/cors.ts): a blanket `*` here would overwrite it.
 const clientCors = cors({
@@ -231,7 +209,7 @@ const clientCors = cors({
   exposeHeaders: ["*"],
 });
 app.use("*", async (c, next) => {
-  if (c.req.path.startsWith("/api/admin/")) return next();
+  if (c.req.path === "/api/admin" || c.req.path.startsWith("/api/admin/")) return next();
   return clientCors(c, next);
 });
 
@@ -242,11 +220,10 @@ app.use("/v1/*", async (c, next) => {
   // same request does not clone the config several times.
   let cfg = await getAdminConfigShared(c.env);
   let principal = await resolvePrincipal(c, token, cfg);
-  if (!principal) {
-    // A key written moments ago may be missing from this isolate's cached
-    // config (another POP stored it). Re-resolve on a freshly read config
-    // before answering 401 — the same rule on every /v1 route, so decisions
-    // and search cannot disagree about the same key.
+  if (!principal && token && !token.startsWith("sk-")) {
+    // Master token rotation may have happened on another isolate; re-resolve
+    // once on a freshly read config before answering 401. Virtual (`sk-`) keys
+    // already re-check and look up freshly issued records inside `resolvePrincipal`.
     const fresh = await reloadAdminConfigKeys(c.env, { force: true });
     if (fresh) {
       cfg = fresh;
@@ -268,6 +245,15 @@ app.use("/v1/*", async (c, next) => {
   // generic routed pass-through answer first would leak the raw upstream body
   // (the live symptom: `{…answers,usage}` with no `object`/`decision`).
   if (c.req.path === "/v1/decisions") return next();
+  // Large chat payloads take the streaming fast path in POST /v1/chat/completions;
+  // skipping compiled-route peeking here avoids cloning & reading multi-MB bodies twice.
+  if (c.req.path === "/v1/chat/completions") {
+    const contentLength = Number(c.req.header("content-length") || 0);
+    const largeThreshold = Number(c.env.LARGE_BODY_THRESHOLD_BYTES) || 262144;
+    if (Number.isFinite(contentLength) && contentLength > largeThreshold) {
+      return next();
+    }
+  }
   const routed = await handleRoutedRequest(c as any);
   if (routed) return routed;
   return next();
@@ -733,7 +719,7 @@ app.post("/v1/messages", async (c) => {
       return c.json(
         {
           error: {
-            message: `Model '${body.model}' is a moderation model and cannot be called on /v1/chat/completions. Use POST /v1/moderations instead.`,
+            message: `Model '${body.model}' is a moderation model and cannot be called on /v1/messages. Use POST /v1/moderations instead.`,
             type: "invalid_request_error",
             classification: "model_not_supported",
             retryable: false,
@@ -753,8 +739,9 @@ app.post("/v1/messages", async (c) => {
       adminCfg,
       undefined,
       true,
+      c.get("routePlan"),
     );
-    if (!response.ok && response.status === 403) {
+    if (!response.ok) {
       return response;
     }
     if (stream) {
@@ -795,17 +782,42 @@ app.post("/v1/messages", async (c) => {
 
 // POST /v1/responses (OpenAI Responses API compatibility)
 app.post("/v1/responses", async (c) => {
-  const body = (await c.req.json()) as Record<string, unknown>;
+  let body: Record<string, unknown>;
+  try {
+    const parsed: unknown = await c.req.json();
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      return c.json(
+        { error: { message: "Invalid JSON body", type: "invalid_request_error" } },
+        400,
+      );
+    }
+    body = parsed as Record<string, unknown>;
+  } catch {
+    return c.json(
+      { error: { message: "Invalid JSON body", type: "invalid_request_error" } },
+      400,
+    );
+  }
   const principal = c.get("principal") as import("./admin/auth").AuthPrincipal | null | undefined;
   const model = body.model as string;
   const adminCfg = c.get("adminConfig") ?? (await getAdminConfigShared(c.env));
-  if (adminCfg.customProviders) {
-    for (const [, cp] of ownEntries(adminCfg.customProviders)) {
-      if (cp && typeof cp === "object") registerCustomProvider(cp.id, cp as any);
-    }
-  }
+  ensureCustomProvidersRegistered(adminCfg);
   if (principal && model && !isRequestModelAllowed(model, adminCfg, principal)) {
     return forbidden(model);
+  }
+  if (model && classifyModel({ name: model }).kind === KIND.MODERATION) {
+    return c.json(
+      {
+        error: {
+          message: `Model '${model}' is a moderation model and cannot be called on /v1/responses. Use POST /v1/moderations instead.`,
+          type: "invalid_request_error",
+          classification: "model_not_supported",
+          retryable: false,
+          code: "model_not_supported_on_endpoint",
+        },
+      },
+      400,
+    );
   }
   const chatReq: ChatCompletionRequest = {
     model,
@@ -816,7 +828,16 @@ app.post("/v1/responses", async (c) => {
     max_tokens: (body.max_output_tokens as number | undefined) || (body.max_tokens as number | undefined),
     stream: body.stream as boolean | undefined,
   };
-  return dispatchWithCascade(chatReq, c.env, safeExecutionCtx(c) as any, principal as any, adminCfg, undefined, true);
+  return dispatchWithCascade(
+    chatReq,
+    c.env,
+    safeExecutionCtx(c) as any,
+    principal as any,
+    adminCfg,
+    undefined,
+    true,
+    c.get("routePlan"),
+  );
 });
 
 // POST /v1/search
@@ -1292,7 +1313,18 @@ app.all("*", async (c) => {
     return c.json({ error: { message: "Not found", type: "not_found" } }, 404);
   }
   if (c.env.ASSETS) {
-    return c.env.ASSETS.fetch(c.req.raw);
+    const res = await c.env.ASSETS.fetch(c.req.raw);
+    if (c.req.path.startsWith("/providers/")) {
+      const contentType = (res.headers.get("content-type") || "").toLowerCase();
+      const isImageExt = /\.(png|svg|webp|ico)$/i.test(c.req.path);
+      if (res.status === 404 || (isImageExt && contentType.includes("text/html"))) {
+        return new Response("Not Found", { status: 404 });
+      }
+    }
+    return res;
+  }
+  if (c.req.path.startsWith("/providers/")) {
+    return new Response("Not Found", { status: 404 });
   }
   return c.text("EdgeRouter API", 200);
 });
