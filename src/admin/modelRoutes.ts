@@ -17,6 +17,7 @@ import type { DictKv } from "@/models/dict";
 import {
   LIST_ENDPOINTS,
   LIST_PREFIX,
+  ROUTE_PREFIX,
   readSynced,
   markSynced,
   batchTargets,
@@ -25,11 +26,13 @@ import {
   removeTargets,
   pinnedTargetInput,
   upstreamModelId,
+  entryId,
   type CompileResult,
   type ListEndpoint,
   type ModelTargetInput,
 } from "@/models/compile";
 import { canonicalId } from "@/models/normalize";
+import { normalizeStoredList } from "@/models/routeCache";
 import { readMetaMapSafe, patchMetaMap } from "@/models/dict";
 import { KIND, SRC, fromTuple, toTuple, type MetaTuple } from "@/models/types";
 import { PROVIDER_REGISTRY } from "@/config/providers";
@@ -399,4 +402,60 @@ export async function countCompiledList(kv: DictKv, endpoint: string): Promise<n
   } catch {
     return 0;
   }
+}
+
+/**
+ * Coverage of the compiled store vs the enabled catalog, per provider: how
+ * many targets the Sync loop would compile, how many have a `model:route:*`
+ * row, and how many appear in the published `all` list. A provider that shows
+ * up in the admin catalog but has `routes: 0` names the compile bug directly.
+ */
+export async function syncCoverage(
+  kv: DictKv,
+  cfg: AdminConfig,
+): Promise<Array<{ provider: string; enabled: number; routes: number; listed: number }>> {
+  const perProvider = new Map<string, { enabled: number; routes: number; listed: number }>();
+  const bump = (provider: string, field: "enabled" | "routes" | "listed") => {
+    const row = perProvider.get(provider) ?? { enabled: 0, routes: 0, listed: 0 };
+    row[field] += 1;
+    perProvider.set(provider, row);
+  };
+
+  for (const target of enabledTargets(cfg)) bump(target.providerId, "enabled");
+
+  // Routes: list once (names only, no values).
+  const routeNames = new Set<string>();
+  let cursor: string | undefined;
+  for (;;) {
+    const page = await (kv as unknown as KVNamespace).list({ prefix: ROUTE_PREFIX, cursor, limit: 1000 });
+    for (const key of page.keys ?? []) {
+      const name = typeof key === "string" ? key : key.name;
+      const bare = name.slice(ROUTE_PREFIX.length);
+      const provider = bare.split("/")[0];
+      if (provider) {
+        routeNames.add(bare);
+        bump(provider, "routes");
+      }
+    }
+    if (page.list_complete || !page.cursor) break;
+    cursor = page.cursor;
+  }
+
+  // Published rows: the `all` list (ids only).
+  try {
+    const raw = await kv.get(`${LIST_PREFIX}all`);
+    const parsed = raw ? (JSON.parse(normalizeStoredList(raw)) as unknown) : [];
+    for (const item of Array.isArray(parsed) ? parsed : []) {
+      const text = typeof item === "string" ? item : JSON.stringify(item);
+      const id = entryId(text);
+      const provider = id.split("/")[0];
+      if (provider) bump(provider, "listed");
+    }
+  } catch {
+    // An absent list shows as 0 and is the point of this report.
+  }
+
+  return Array.from(perProvider.entries())
+    .map(([provider, row]) => ({ provider, ...row }))
+    .sort((a, b) => a.enabled - b.enabled || a.provider.localeCompare(b.provider));
 }

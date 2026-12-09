@@ -82,7 +82,9 @@ import {
   syncModelsBatch,
   takeLastModelSyncError,
   peekLastModelSyncError,
+  enabledTargets,
   listCompiledProviders,
+  syncCoverage,
   countCompiledList,
 } from "./modelRoutes";
 import {
@@ -2326,6 +2328,57 @@ adminRouter.post("/models/sync", async (c) => {
 });
 
 /**
+ * POST /models/resync — run a FULL Sync server-side in one call.
+ *
+ * The dashboard loop (`POST /models/sync` with `nextCursor`) can be interrupted
+ * by a closed tab, a reload or a flaky connection; the store then keeps the
+ * lists of a half-finished pass, which is exactly how a provider ends up in the
+ * catalog but not in `/v1/models`. This endpoint walks every page itself and
+ * only marks the store synced on the last page (the compile already rewrites
+ * every touched fragment, so it also refreshes stale single-kind rows).
+ */
+adminRouter.post("/models/resync", async (c) => {
+  const kv = c.env.OMNI_KEYS;
+  if (!kv) {
+    return c.json({ ok: false, error: "Model route store (OMNI_KEYS) is not configured", code: "kv_not_configured" }, 503);
+  }
+  const parsed = await readBodyStrict(c, { allowEmpty: true });
+  if (!parsed.ok) return parsed.response;
+  const body = parsed.body as { provider?: string };
+  const providerId = body.provider ? normalizeProviderId(body.provider) : undefined;
+
+  const cfg = await getAdminConfig(c.env);
+  const total = enabledTargets(cfg, providerId).length;
+  let cursor: number | undefined;
+  let pages = 0;
+  let processed = 0;
+  for (;;) {
+    takeLastModelSyncError();
+    const result = await syncModelsBatch(c.env, cfg, providerId, cursor, { useDict: true });
+    if (!result) {
+      return c.json(
+        {
+          ok: false,
+          error: takeLastModelSyncError() || "Model sync failed",
+          code: "compile_failed",
+          processed,
+          pages,
+          total,
+        },
+        500,
+      );
+    }
+    pages += 1;
+    processed += result.processed;
+    if (result.nextCursor === null) break;
+    cursor = result.nextCursor;
+    // Guard against a page that makes no progress.
+    if (result.processed === 0) break;
+  }
+  return c.json({ ok: true, processed, pages, total, synced: await (await import("@/models/compile")).readSynced(kv) });
+});
+
+/**
  * GET /models/sync/status — a one-call health check of the compiled store.
  *
  * Answers "is the compiled list authoritative, which providers/kind lists it
@@ -2347,6 +2400,9 @@ adminRouter.get("/models/sync/status", async (c) => {
   return c.json({
     ok: true,
     synced: await (await import("@/models/compile")).readSynced(kv as unknown as import("@/models/dict").DictKv),
+    // Per-provider enabled/routes/listed counts: the fastest way to see which
+    // provider the compile dropped.
+    coverage: await syncCoverage(kv as unknown as import("@/models/dict").DictKv, cfg),
     lists,
     providerCount: providers.length,
     providers,
@@ -3007,7 +3063,9 @@ adminRouter.post("/combos", async (c) => {
   // first. Each start replays the check, so a retry cannot bypass it either.
   // Written from inside the mutation; the closure keeps its declared type.
   const conflictRef: { current: { name?: string } | null } = { current: null };
-  const cfg = await mutateAdminConfig(c.env, (cfg) => {
+  const cfg = await mutateAdminConfig(
+    c.env,
+    (cfg) => {
     const existing = cfg.combos[id];
     if (existing && body.overwrite !== true) {
       // Abort the mutation: throwing is the only way out of the callback. The
@@ -3025,7 +3083,11 @@ adminRouter.post("/combos", async (c) => {
       createdAt: existing?.createdAt || new Date().toISOString(),
       updatedAt: new Date().toISOString(),
     };
-  }).catch((err: unknown) => {
+    },
+    // A conflict is final: never retry it on top of another base.
+    4,
+    { retryOnError: (err) => !(err instanceof ComboConflict) },
+  ).catch((err: unknown) => {
     if (err instanceof ComboConflict) return null;
     throw err;
   });
@@ -3459,13 +3521,16 @@ adminRouter.patch("/settings", async (c) => {
 // ---------------------------------------------------------------------------
 adminRouter.get("/usage", async (c) => {
   const cfg = await getAdminConfig(c.env);
+  // Query by principal id, exactly as `GET /usage/:keyId` does: a virtual
+  // key's usage is stored under its id (the key itself), so any other form
+  // (a masked preview, a name) would always read back null.
   const principals = [
     { id: "master", name: "Master Token" },
-    ...Object.values(cfg.virtualKeys || {}).map((vk) => ({ id: vk.id, name: vk.name })),
+    ...Object.entries(cfg.virtualKeys || {}).map(([id, vk]) => ({ id: vk.id || id, name: vk.name || id })),
   ];
   // One unreadable key must not blank the whole usage page: every key is
   // settled on its own and carries its own `error` (P2).
-  const summaries = await Promise.allSettled(
+  const summaries = await Promise.all(
     principals.map(async (p) => {
       try {
         const usage = await getUsageSummary(c.env, p.id);
@@ -3485,19 +3550,7 @@ adminRouter.get("/usage", async (c) => {
           error: err instanceof Error ? err.message : String(err),
         };
       }
-    })
-  ).then((settled) =>
-    settled.map((entry, index) => {
-      if (entry.status === "fulfilled") return entry.value;
-      return {
-        id: principals[index].id,
-        name: principals[index].name,
-        keyPreview: principals[index].id === "master" ? "master" : maskSecret(principals[index].id),
-        daily: null,
-        monthly: null,
-        error: entry.reason instanceof Error ? entry.reason.message : String(entry.reason),
-      };
-    })
+    }),
   );
   return c.json({ ok: true, summaries });
 });

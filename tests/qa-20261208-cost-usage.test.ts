@@ -331,3 +331,38 @@ describe("usage is visible immediately (no flush delay)", () => {
     expect(day).toMatchObject({ requestCount: 2, promptTokens: 10, completionTokens: 4 });
   });
 });
+
+describe("usage summaries resolve virtual keys by their id", () => {
+  it("a virtual key's own usage is returned under its id, not its preview", async () => {
+    const app = (await import("@/index")).default;
+    const { store, kv } = cacheKv();
+    // The admin route needs the config store and the master token.
+    const env = { AUTH_TOKEN: "master-secret-1234", OMNI_KEYS: kv, OMNI_CACHE: kv } as unknown as EnvBindings;
+    // A throwaway key and a recorded request for it.
+    const { mutateAdminConfig, invalidateCache } = await import("@/admin/store");
+    invalidateCache();
+    await mutateAdminConfig(env, (cfg) => {
+      cfg.virtualKeys["sk-throwaway"] = {
+        id: "sk-throwaway",
+        name: "throwaway",
+        createdAt: new Date().toISOString(),
+        restricted: false,
+        allowedModels: ["*"],
+        totalRequests: 0,
+        enabled: true,
+      };
+    });
+    const principal = { kind: "virtual", id: "sk-throwaway", name: "throwaway", restricted: false, allowedModels: ["*"] } as never;
+    await recordUsage(env, principal, "river", 100, 50);
+    const res = await app.request(
+      "/api/admin/usage",
+      { headers: { Authorization: "Bearer master-secret-1234" } },
+      env,
+    );
+    const body = (await res.json()) as { summaries: Array<{ id: string; daily: { requestCount: number } | null }> };
+    const row = body.summaries.find((s) => s.id === "sk-throwaway");
+    expect(row).toBeDefined();
+    expect(row!.daily?.requestCount).toBe(1);
+    void store;
+  });
+});

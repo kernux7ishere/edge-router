@@ -949,6 +949,7 @@ export async function mutateAdminConfig(
   env: EnvBindings,
   mutator: (cfg: AdminConfig) => void,
   maxRetries = 4,
+  options: { retryOnError?: (err: unknown) => boolean } = {},
 ): Promise<AdminConfig> {
   // KV has no compare-and-set, so a mutation is:
   //   1. read the stored config and its version `_seq`;
@@ -974,7 +975,17 @@ export async function mutateAdminConfig(
       }
       const version = seq + 1;
       cfg._seq = version;
-      mutator(cfg);
+      try {
+        mutator(cfg);
+      } catch (err) {
+        // A mutator that cannot apply its change on this base (e.g. "the combo
+        // already exists") must abort the whole mutation, not just one
+        // attempt: retrying or falling through to the last-resort write would
+        // apply it anyway. `retryOnError` opts a caller into a retry instead.
+        if (!options.retryOnError?.(err)) throw err;
+        await settle(25 * (attempt + 1));
+        continue;
+      }
       await saveAdminConfig(env, cfg);
       if (!kv) return cloneConfigShallow(cfg);
       ownWriteSeq.set(kv as unknown as object, version);
