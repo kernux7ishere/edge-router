@@ -166,6 +166,7 @@ function endpointForKind(kind: number): string | null {
   if (kind & KIND.IMAGE) return "/v1/images/generations";
   if (kind & KIND.STT) return "/v1/audio/transcriptions";
   if (kind & KIND.TTS) return "/v1/audio/speech";
+  if (kind & KIND.MODERATION) return "/v1/moderations";
   return null;
 }
 
@@ -182,6 +183,7 @@ function unsupportedMessage(model: string, kind: number, path: string): string {
           kind & KIND.IMAGE ? "image" : null,
           kind & KIND.STT ? "speech-to-text" : null,
           kind & KIND.TTS ? "text-to-speech" : null,
+          kind & KIND.MODERATION ? "moderation" : null,
         ]
           .filter(Boolean)
           .join(", ") || "unknown";

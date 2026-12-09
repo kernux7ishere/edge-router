@@ -17,6 +17,8 @@ describe("catalog context windows", () => {
       const ctx = ctxOf(target.modelId);
       if (ctx > 0) return false;
       const bare = target.modelId.toLowerCase();
+      // Moderation classifiers never return text, so they need no chat window.
+      if (/guard|moderation|safeguard/.test(bare)) return false;
       // Pure input-sized surfaces (embedding/rerank/asr/tts/image).
       return !/(bge|embed|rerank|whisper|nova-|aura-|melotts|flux|stable-diffusion|embeddinggemma|sdxl)/.test(bare);
     });

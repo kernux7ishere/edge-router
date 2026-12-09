@@ -14,6 +14,7 @@ export const KIND_BITS = {
   tts: 16,
   decision: 32,
   rerank: 64,
+  moderation: 128,
 } as const;
 
 export const CAP_BITS = {
@@ -32,6 +33,7 @@ export const KIND_LABELS: Record<number, string> = {
   16: "tts",
   32: "decision",
   64: "rerank",
+  128: "moderation",
   0: "not routable",
 };
 

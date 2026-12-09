@@ -53,7 +53,10 @@ export const STATIC_PROVIDER_CATALOGS: Record<string, string[]> = {
     "@cf/cloudflare/clef-omni",
     "@cf/cloudflare/clef-flash",
     "@cf/cloudflare/clairic",
+    // Moderators (kind MODERATION, served by POST /v1/moderations).
     "@cf/meta/llama-guard-3-8b",
+    "@cf/meta/llama-prompt-guard-2-22m",
+    "@cf/openai/gpt-oss-safeguard-20b",
     // Embeddings + rerank
     "@cf/baai/bge-large-en-v1.5",
     "@cf/baai/bge-small-en-v1.5",

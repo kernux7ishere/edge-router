@@ -123,7 +123,17 @@ export async function writeGroupsIfChanged(
 }
 
 /** Endpoints a `/v1/models` list can be built for. */
-export const LIST_ENDPOINTS = ["all", "chat", "embedding", "image", "stt", "tts", "decision", "rerank"] as const;
+export const LIST_ENDPOINTS = [
+  "all",
+  "chat",
+  "embedding",
+  "image",
+  "stt",
+  "tts",
+  "decision",
+  "rerank",
+  "moderation",
+] as const;
 export type ListEndpoint = (typeof LIST_ENDPOINTS)[number];
 
 /** The default list hides decision/rerank (they would clutter chat UIs). */
@@ -136,6 +146,9 @@ export const LIST_BITS: Record<ListEndpoint, number> = {
   tts: KIND.TTS,
   decision: KIND.DECISION,
   rerank: KIND.RERANK,
+  // Guard classifiers: reachable only through POST /v1/moderations, so they
+  // stay out of `all`/`chat` (kind NONE had no list at all before).
+  moderation: KIND.MODERATION,
 };
 
 export interface CompiledRoute {
@@ -335,6 +348,7 @@ export async function listEntriesFromStore(kv: DictKv): Promise<Record<ListEndpo
     tts: [],
     decision: [],
     rerank: [],
+    moderation: [],
   };
   const entries = new Map<string, string>();
   const add = (name: string, kind: number) => {

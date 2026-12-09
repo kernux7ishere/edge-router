@@ -69,8 +69,10 @@ describe("kind regex fixtures", () => {
     ["cohere-rerank-v3.5", KIND.RERANK],
     ["clef", KIND.DECISION],
     ["clef-omni", KIND.DECISION],
-    ["llama-guard-3-8b", KIND.NONE],
-    ["omni-moderation-latest", KIND.NONE],
+    // Guard/moderation models are their own kind now (served by
+    // /v1/moderations), not "not routable".
+    ["llama-guard-3-8b", KIND.MODERATION],
+    ["omni-moderation-latest", KIND.MODERATION],
     ["flux-1-schnell", KIND.IMAGE],
   ];
 
@@ -83,7 +85,7 @@ describe("kind regex fixtures", () => {
     expect(RX_RERANK.test("bge-reranker-v2-m3")).toBe(true);
     expect(RX_DECISION.test("clef-omni")).toBe(true);
     expect(kindFromRegex("bge-reranker-v2-m3")).toBe(KIND.RERANK);
-    expect(kindFromRegex("llama-guard-3-8b")).toBe(KIND.NONE);
+    expect(kindFromRegex("llama-guard-3-8b")).toBe(KIND.MODERATION);
   });
 
   it("does not match tokens inside words (boundaries)", () => {
@@ -181,7 +183,7 @@ describe("family inheritance", () => {
 
   it("never inherits a kind (a guard stays unsupported)", () => {
     const meta = classifyModel({ name: "gemini-3.9-guard", family });
-    expect(meta.kind).toBe(KIND.NONE);
+    expect(meta.kind).toBe(KIND.MODERATION);
   });
 
   it("requires at least two shared leading tokens", () => {

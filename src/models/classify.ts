@@ -12,7 +12,14 @@ import { canonicalId, sharedTokenPrefix } from "./normalize";
 /** Word-bounded token: must sit between separators (or at the ends). */
 const B = (alt: string) => new RegExp(`(?:^|[-_/.:])(?:${alt})(?:$|[-_/.:])`, "i");
 
-export const RX_UNSUPPORTED = B("guard|moderation|shield|safeguard");
+/**
+ * Guard / moderation classifiers. They used to be kind NONE ("not routable");
+ * they now get KIND.MODERATION and are served by POST /v1/moderations. Kept
+ * first in the first-match-wins order, so a guard model is never chat.
+ */
+export const RX_MODERATION = B("guard|moderation|shield|safeguard");
+/** Retained name for callers that only ask "is this unsupported?". */
+export const RX_UNSUPPORTED = RX_MODERATION;
 export const RX_DECISION = B("clef(?:-(?:omni|flash|lite|pro))?");
 export const RX_RERANK = B("rerank(?:er)?");
 export const RX_EMBED = B("embed(?:ding)?s?|bge|e5|gte|minilm|nomic-embed");
@@ -30,7 +37,7 @@ const KIND_RULES: Array<{ kind: number; rx: RegExp }> = [
 
 /** Endpoint kind decided by name alone (ignoring dict/override/family). */
 export function kindFromRegex(canon: string): number | null {
-  if (RX_UNSUPPORTED.test(canon)) return KIND.NONE;
+  if (RX_MODERATION.test(canon)) return KIND.MODERATION;
   if (RX_DECISION.test(canon)) return KIND.DECISION;
   if (RX_RERANK.test(canon)) return KIND.RERANK;
   for (const rule of KIND_RULES) {
@@ -101,8 +108,13 @@ export function classifyModel(input: ClassifyInput): ModelMeta {
   const regexKind = kindFromRegex(canon);
   let kind: number;
   let kindSrc: number;
-  if (regexKind === KIND.NONE || regexKind === KIND.DECISION || regexKind === KIND.RERANK) {
-    // Unsupported / decision / rerank always win, dict or not.
+  if (
+    regexKind === KIND.NONE ||
+    regexKind === KIND.MODERATION ||
+    regexKind === KIND.DECISION ||
+    regexKind === KIND.RERANK
+  ) {
+    // Moderation / unclassified / decision / rerank always win, dict or not.
     kind = regexKind;
     kindSrc = SRC.REGEX;
   } else if (dictKind !== null) {

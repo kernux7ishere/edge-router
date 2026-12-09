@@ -226,6 +226,7 @@ export function kindsOf(bitmask: number): string[] {
   if (bitmask & KIND.TTS) out.push("speech");
   if (bitmask & KIND.DECISION) out.push("decisions");
   if (bitmask & KIND.RERANK) out.push("rerank");
+  if (bitmask & KIND.MODERATION) out.push("moderation");
   return out;
 }
 
@@ -266,7 +267,8 @@ async function kindEntries(
 }
 
 /** Every kind whose list is part of the store (`chat` is derived from `all`). */
-const LIST_KINDS_WITH_LISTS: ListEndpoint[] = [  "all",
+const LIST_KINDS_WITH_LISTS: ListEndpoint[] = [
+  "all",
   "chat",
   "embedding",
   "image",
@@ -274,6 +276,7 @@ const LIST_KINDS_WITH_LISTS: ListEndpoint[] = [  "all",
   "tts",
   "decision",
   "rerank",
+  "moderation",
 ];
 
 /** The API name of a kind list ("embedding" list → "embeddings"). */
@@ -284,6 +287,7 @@ const LIST_KIND_NAME: Record<string, string> = {
   tts: "speech",
   decision: "decisions",
   rerank: "rerank",
+  moderation: "moderation",
 };
 
 /**

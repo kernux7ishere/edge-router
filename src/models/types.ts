@@ -17,7 +17,13 @@ export const KIND = {
   TTS: 16,
   DECISION: 32,
   RERANK: 64,
-  /** Not routable (guard/moderation/unclassified). */
+  /**
+   * Guard/moderation classifiers. They are served by POST /v1/moderations,
+   * never by chat — a guard model asked over /v1/chat/completions is refused
+   * with a pointer to the moderation endpoint.
+   */
+  MODERATION: 128,
+  /** Not routable (unknown/unclassified). */
   NONE: 0,
 } as const;
 

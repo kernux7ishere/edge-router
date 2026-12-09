@@ -44,6 +44,7 @@ import { adminRouter } from "./admin/routes";
 import { getSearchProviderDefinition } from "./config/searchProviders";
 import { guardApiRequest, handleRoutedRequest } from "./models/readPath";
 import { handleDecisions } from "./decisions/route";
+import { handleModerations } from "./moderation/route";
 import {
   buildModelsBody,
   buildModelsBodyForKinds,
@@ -639,6 +640,24 @@ app.post("/v1/chat/completions", async (c) => {
       return forbidden(body.model);
     }
 
+    // A guard/moderation model is never a chat model, with or without a
+    // compiled route: refuse before anything is dispatched and point at the
+    // endpoint that serves it.
+    if (body.model && classifyModel({ name: body.model }).kind === KIND.MODERATION) {
+      return c.json(
+        {
+          error: {
+            message: `Model '${body.model}' is a moderation model and cannot be called on /v1/chat/completions. Use POST /v1/moderations instead.`,
+            type: "invalid_request_error",
+            classification: "model_not_supported",
+            retryable: false,
+            code: "model_not_supported_on_endpoint",
+          },
+        },
+        400,
+      );
+    }
+
     const parsedBody = body;
     const gs = adminCfg.gatewaySettings || {};
     const modalityEnabled = gs.enableModalityBridge ?? c.env.ENABLE_MODALITY_BRIDGE !== "false";
@@ -703,6 +722,24 @@ app.post("/v1/messages", async (c) => {
     }
     if (principal && body.model && !isRequestModelAllowed(body.model, adminCfg, principal)) {
       return forbidden(body.model);
+    }
+
+    // A guard/moderation model is never a chat model, with or without a
+    // compiled route: refuse before anything is dispatched and point at the
+    // endpoint that serves it.
+    if (body.model && classifyModel({ name: body.model }).kind === KIND.MODERATION) {
+      return c.json(
+        {
+          error: {
+            message: `Model '${body.model}' is a moderation model and cannot be called on /v1/chat/completions. Use POST /v1/moderations instead.`,
+            type: "invalid_request_error",
+            classification: "model_not_supported",
+            retryable: false,
+            code: "model_not_supported_on_endpoint",
+          },
+        },
+        400,
+      );
     }
     const openAIBody = formatAnthropicToOpenAI(body);
     const stream = body.stream ?? false;
@@ -850,6 +887,9 @@ app.post("/v1/web/fetch", async (c) => {
     return c.json({ error: { message: err instanceof Error ? err.message : String(err) } }, 500);
   }
 });
+
+// POST /v1/moderations — guard models (Workers AI text classification).
+app.post("/v1/moderations", async (c) => handleModerations(c as never));
 
 // POST /v1/decisions — the single decision endpoint (clef-omni + any other
 // decision model through its compiled route). `/v1/decide` was removed.
