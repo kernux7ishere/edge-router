@@ -259,3 +259,27 @@ describe("a virtual key's usage is non-null after a chat", () => {
     expect(row.daily.requestCount).toBe(1);
   });
 });
+
+describe("usage key layouts", () => {
+  it("restores history written under the legacy layout", async () => {
+    const store = new Map<string, string>();
+    const kv = {
+      get: async (k: string | string[]) =>
+        Array.isArray(k) ? new Map(k.map((n) => [n, store.get(n) ?? null])) : (store.get(k) ?? null),
+      put: async (k: string, v: string) => void store.set(k, v),
+      delete: async () => {},
+      list: async ({ prefix }: { prefix: string }) => ({
+        keys: [...store.keys()].filter((n) => n.startsWith(prefix)).map((name) => ({ name })),
+        list_complete: true,
+        cursor: undefined,
+      }),
+    } as unknown as KVNamespace;
+    // History in the older layout (`<period>:<periodType>` third/fourth segment).
+    const legacy = JSON.stringify({ promptTokens: 9, completionTokens: 1, totalTokens: 10, estimatedCostUsd: 0.25, requestCount: 7, lastUpdated: 1 });
+    store.set(`usage:master:2026-12-09:day:iso1`, legacy);
+    const { getUsageSummary, resetUsageThrottle } = await import("@/routing/costTracker");
+    resetUsageThrottle();
+    const summary = await getUsageSummary({ OMNI_CACHE: kv } as never, "master");
+    expect(summary.daily).toMatchObject({ requestCount: 7, promptTokens: 9 });
+  });
+});

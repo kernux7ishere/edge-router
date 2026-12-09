@@ -5,6 +5,7 @@ import {
   mutateAdminConfig,
   deleteCombo,
   getAdminConfigFresh,
+  waitForConfig,
   markVirtualKeyCreated,
   markVirtualKeyRevoked,
   slugifyProviderId,
@@ -47,6 +48,7 @@ import {
   flushVirtualKeyCounters,
   flushPendingUsage,
   getUsageSummary,
+  inspectUsage,
   loadVirtualKeyCounters,
 } from "@/routing/costTracker";
 import type { EnvBindings } from "@/types/provider";
@@ -3114,6 +3116,11 @@ adminRouter.post("/combos", async (c) => {
     if (err instanceof ComboConflict) return null;
     throw err;
   });
+  if (cfg) {
+    // Confirm the create is visible on a fresh read before answering (see
+    // `waitForConfig`), so create -> immediate list cannot disagree.
+    await waitForConfig(c.env, (next) => Boolean(next.combos[id]));
+  }
   if (!cfg || conflictRef.current) {
     const name = conflictRef.current?.name || id;
     return c.json(
@@ -3146,12 +3153,15 @@ adminRouter.post("/combos", async (c) => {
 adminRouter.delete("/combos/:id", async (c) => {
   const id = c.req.param("id");
   await deleteCombo(c.env, id);
-  // Answer the effective state from a fresh read (never a pre-delete copy).
+  // Verify after writing: answer 200 only once a fresh read confirms the combo
+  // is gone, so the dashboard's next list cannot show a "deleted" combo (the
+  // live DELETE-200-with-no-effect symptom).
+  const removed = await waitForConfig(c.env, (cfg) => !cfg.combos[id]);
   const cfg = await getAdminConfigFresh(c.env);
   return c.json({
     ok: true,
     id,
-    removed: !cfg.combos[id],
+    removed: removed && !cfg.combos[id],
     combos: Object.values(cfg.combos),
   });
 });
@@ -3603,6 +3613,14 @@ adminRouter.get("/usage", async (c) => {
 adminRouter.get("/usage/:keyId", async (c) => {
   await flushPendingUsage(c.env).catch(() => {});
   const keyId = c.req.param("keyId");
+  if (c.req.query("debug")) {
+    // Diagnostic mode: every key consulted, what each one contributed, the
+    // isolate's own floor and the merged total. Answers "the count did not move
+    // — is the key missing, or is the read wrong?" in one call.
+    const detail = await inspectUsage(c.env, keyId);
+    const usage = await getUsageSummary(c.env, keyId);
+    return c.json({ keyId, debug: true, detail, summary: usage }, 200, { "Cache-Control": "no-store" });
+  }
   const usage = await getUsageSummary(c.env, keyId);
   return c.json({ keyId, ...usage });
 });

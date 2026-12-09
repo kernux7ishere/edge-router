@@ -71,3 +71,20 @@ describe("a throwing mutator never writes", () => {
     expect([await post(), await post()].sort()).toEqual([200, 409]);
   });
 });
+
+describe("DELETE and create are verified on a fresh read", () => {
+  it("create -> 409 -> delete (removed:true) -> list empty -> create 200", async () => {
+    const { env: e } = env();
+    const app = (await import("@/index")).default;
+    const body = JSON.stringify({ name: "cycle", targets: [] });
+    const create = async () => (await app.request("/api/admin/combos", { method: "POST", headers: auth, body }, e)).status;
+    expect(await create()).toBe(200);
+    expect(await create()).toBe(409);
+    const del = (await (await app.request("/api/admin/combos/cycle", { method: "DELETE", headers: auth }, e)).json()) as any;
+    expect(del.removed).toBe(true);
+    expect(del.combos).toHaveLength(0);
+    const list = (await (await app.request("/api/admin/combos", { headers: auth }, e)).json()) as any;
+    expect(list.combos).toHaveLength(0);
+    expect(await create()).toBe(200);
+  });
+});

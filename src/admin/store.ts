@@ -976,6 +976,31 @@ export async function getAdminConfigFresh(env: EnvBindings): Promise<AdminConfig
   return cloneConfigShallow(await loadAdminConfig(env, { force: true }));
 }
 
+/**
+ * Waits (briefly) until a forced-fresh read makes `check` true.
+ *
+ * A write is complete for the writer the moment it returns, but another colo's
+ * read can still serve the previous `admin:config` copy for a moment. Callers
+ * that answer "meaningful state" (a create, a delete) use this so the answer —
+ * and the dashboard's immediate reload — cannot contradict the write.
+ * Returns false on timeout instead of throwing: a slow propagation must not
+ * turn a successful write into a failure.
+ */
+export async function waitForConfig(
+  env: EnvBindings,
+  check: (cfg: AdminConfig) => boolean,
+  timeoutMs = 2_000,
+): Promise<boolean> {
+  const deadline = Date.now() + timeoutMs;
+  for (let probe = 0; ; probe++) {
+    invalidateCache();
+    const cfg = await getAdminConfigFresh(env);
+    if (check(cfg)) return true;
+    if (Date.now() >= deadline) return false;
+    await settle(Math.min(50 * (probe + 1), 250));
+  }
+}
+
 export async function saveAdminConfig(env: EnvBindings, cfg: AdminConfig): Promise<void> {
   const kv = env.OMNI_KEYS;
   cfg = takePendingMigration(env, cfg);

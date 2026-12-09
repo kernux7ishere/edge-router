@@ -30,6 +30,26 @@ function usageKey(scope: string, id: string, period: string): string {
 }
 
 /**
+ * THE canonical usage key of a principal and period, e.g.
+ * `usage:master:day:2026-12-09`. Per-isolate shards append `:<isolate>` to it.
+ */
+function usageBaseKey(scope: string, periodType: "day" | "month", period: string): string {
+  return usageKey(scope, periodType, period);
+}
+
+/**
+ * Additional key prefixes holding this principal's history, written by builds
+ * whose reader and writer put the period and the period type in different
+ * segments (e.g. `usage:master:2026-12-09:day:…`). Summing them restores
+ * records the canonical layout alone would hide.
+ */
+function legacyUsagePrefixes(scope: string, periodType: "day" | "month", period: string): string[] {
+  const canonical = `${usageBaseKey(scope, periodType, period)}:`;
+  const variants = [`usage:${scope}:${period}:`, `usage:${scope}:${period}:${periodType}:`];
+  return Array.from(new Set(variants)).filter((prefix) => prefix !== canonical && !prefix.startsWith(canonical));
+}
+
+/**
  * Per-isolate shard of a usage record (P1-C3).
  *
  * KV has no atomic increment: two isolates flushing the same record read the
@@ -63,41 +83,75 @@ function usageShardKey(scope: string, id: string, period: string): string {
 }
 
 /** Sums a record and all its isolate shards (one batched read). */
+interface UsageReadDetail {
+  /** Prefixes consulted, in order (diagnostic). */
+  prefixes: string[];
+  /** Keys found and read (diagnostic). */
+  keys: string[];
+  /** What each key contributed (diagnostic). */
+  perKey: Array<{ key: string; record: UsageRecord }>;
+}
+
+/**
+ * Sums every stored record of one principal and period: the canonical key, its
+ * per-isolate shards, and the layouts older builds wrote (so existing history
+ * stays visible after a key-layout fix).
+ */
 async function readUsageTotal(
   kv: KVNamespace,
   scope: string,
-  id: string,
+  periodType: "day" | "month",
   period: string,
-  /** Which period `period` belongs to (day/month), for the local read floor. */
-  periodType?: "day" | "month",
+  detail?: UsageReadDetail,
 ): Promise<UsageRecord> {
-  const base = usageKey(scope, id, period);
   const record = emptyUsage();
-  // `list` finds this record's shards; read them together with the base key in
-  // one batch. A binding without `list` (tests, old runtimes) simply sees the
-  // base key, which is also where a pre-shard record lives.
-  const names = new Set<string>([base]);
-  try {
-    const listed = await kv.list({ prefix: base, pagination: undefined } as never);
-    for (const key of listed.keys ?? []) {
-      const name = typeof key === "string" ? key : key.name;
-      if (name === base || name.startsWith(`${base}:`)) names.add(name);
+  const prefixes = [usageBaseKey(scope, periodType, period), ...legacyUsagePrefixes(scope, periodType, period)];
+  if (detail) detail.prefixes = prefixes;
+
+  // Every key under every known layout. A binding without `list` (tests, old
+  // runtimes) simply sees the canonical key.
+  const names = new Set<string>();
+  for (const prefix of prefixes) {
+    names.add(prefix.replace(/:$/, ""));
+    try {
+      const listed = await kv.list({ prefix, pagination: undefined } as never);
+      for (const key of listed.keys ?? []) {
+        const name = typeof key === "string" ? key : key.name;
+        if (name.startsWith(prefix) || name === prefix.replace(/:$/, "")) names.add(name);
+      }
+    } catch {
+      // No `list` support: the canonical key alone.
     }
-  } catch {
-    // No `list` support: the base key alone.
   }
+
   // ≤ 100 keys per KV bulk call (GET_BULK limit): a busy period can have more
   // shards than that, and an over-long batch throws every usage read away.
   const values = await getMany(kv as never, [...names]);
-  if (values instanceof Map) {
-    for (const raw of values.values()) addRecord(record, raw);
-  } else {
-    for (const raw of (values as unknown as Array<string | null>) ?? []) addRecord(record, raw);
+  const entries = values instanceof Map ? [...values.entries()] : [];
+  for (const [key, raw] of entries) {
+    if (!raw) continue;
+    const before = { ...record };
+    addRecord(record, raw);
+    if (detail) {
+      detail.keys.push(key);
+      detail.perKey.push({
+        key,
+        record: {
+          promptTokens: record.promptTokens - before.promptTokens,
+          completionTokens: record.completionTokens - before.completionTokens,
+          totalTokens: record.totalTokens - before.totalTokens,
+          estimatedCostUsd: record.estimatedCostUsd - before.estimatedCostUsd,
+          requestCount: record.requestCount - before.requestCount,
+          lastUpdated: 0,
+        },
+      });
+    }
   }
+
   // A request answered by this isolate must be visible here at once, even if
   // KV has not replicated the shard to this colo's view yet. `max` keeps a
   // shard already included in the sum from being counted twice.
-  const own = periodType ? ownUsageFor(scope, periodType, period) : null;
+  const own = ownUsageFor(scope, periodType, period);
   if (own) {
     record.promptTokens = Math.max(record.promptTokens, own.promptTokens);
     record.completionTokens = Math.max(record.completionTokens, own.completionTokens);
@@ -324,6 +378,32 @@ async function flushUsage(
  * the entry first: a failed write puts it back on a fresh bucket so the next
  * flush retries it, even when the period rolled over in between.
  */
+/** Diagnostic view of one principal's usage (`GET /usage/:id?debug=1`). */
+export async function inspectUsage(
+  env: EnvBindings,
+  principalId: string,
+): Promise<Record<string, unknown>> {
+  const kv = env.OMNI_CACHE;
+  if (!kv) return { error: "OMNI_CACHE is not bound" };
+  const periods = getCurrentPeriods();
+  const out: Record<string, unknown> = {};
+  for (const periodType of ["day", "month"] as const) {
+    const period = periods[periodType];
+    const detail: UsageReadDetail = { prefixes: [], keys: [], perKey: [] };
+    const total = await readUsageTotal(kv as unknown as KVNamespace, principalId, periodType, period, detail);
+    out[periodType] = {
+      period,
+      total,
+      // What this isolate itself has written for the period (the read floor).
+      ownFloor: ownUsageFor(principalId, periodType, period),
+      prefixesConsulted: detail.prefixes,
+      keysFound: detail.keys,
+      perKey: detail.perKey,
+    };
+  }
+  return out;
+}
+
 /**
  * Records what this isolate has written for `<scope>:<periodType>:<bucket>`.
  * The reader takes the max of the stored sum and this floor, so a delta already
@@ -834,8 +914,8 @@ export async function getUsageSummary(
 
   const periods = getCurrentPeriods();
   const [dailyRecord, monthlyRecord] = await Promise.all([
-    readUsageTotal(kv, principalId, "day", periods.day, "day"),
-    readUsageTotal(kv, principalId, "month", periods.month, "month"),
+    readUsageTotal(kv, principalId, "day", periods.day),
+    readUsageTotal(kv, principalId, "month", periods.month),
   ]);
   const dailyRaw = dailyRecord.requestCount > 0 || dailyRecord.totalTokens > 0 ? JSON.stringify(dailyRecord) : null;
   const monthlyRaw =
