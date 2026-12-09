@@ -182,6 +182,18 @@ export function pickValidModel(
   return fallback;
 }
 
+/**
+ * Keeps the previous multi-selection: every entry the catalogue still offers
+ * stays (in order); if none survives, falls back to the first concrete model
+ * (never a wildcard, never an unknown) via `pickValidModel`.
+ */
+export function keepValidModels(options: CliModelOption[], previous: string[]): string[] {
+  const kept = previous.filter((value) => options.some((o) => o.value === value));
+  if (kept.length > 0) return kept;
+  const fallback = pickValidModel(options, "");
+  return fallback ? [fallback] : [];
+}
+
 /** True when the catalogue has nothing a snippet could legitimately use. */
 export function hasConcreteModel(options: CliModelOption[]): boolean {
   return options.some((o) => !o.wildcard);

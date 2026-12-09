@@ -7,6 +7,7 @@ import {
   hasConcreteModel,
   isKeyRestricted,
   keyOptionLabel,
+  keepValidModels,
   listCliModelOptions,
   pickValidModel,
   restrictedModelOptionsWithKnown,
@@ -27,11 +28,18 @@ interface CliToolDef {
   description: string;
   protocol: "openai" | "anthropic";
   configPath: string;
-  buildSnippet: (opts: { baseUrl: string; rootUrl: string; apiKey: string; model: string }) => string;
+  /**
+   * Builds the config for the selected models (selection order). Every tool gets
+   * the whole list; a tool whose config has a single model slot uses the first
+   * and the page tells the user when more were selected.
+   */
+  buildSnippet: (opts: { baseUrl: string; rootUrl: string; apiKey: string; models: string[] }) => string;
 }
 
 /** Sentinel for the "type any token yourself" choice in the key picker. */
 const CUSTOM_KEY = "__custom__";
+/** Tools whose config holds exactly one model (`model = "…"`). */
+const SINGLE_MODEL_TOOLS = new Set(["codex", "deepseek-tui"]);
 const CUSTOM_KEY_VALUE = "<YOUR_AUTH_TOKEN_OR_VIRTUAL_KEY>";
 
 /** clef-omni is called through POST /v1/decisions, not the chat endpoint. */
@@ -60,8 +68,11 @@ const CLI_TOOLS: CliToolDef[] = [
     description: "OpenCode AI terminal coding agent",
     protocol: "openai",
     configPath: "~/.config/opencode/opencode.json",
-    buildSnippet: ({ baseUrl, apiKey, model }) =>
-      JSON.stringify(
+    buildSnippet: ({ baseUrl, apiKey, models }) => {
+      // Every selected model becomes an entry in the provider's model dict; the
+      // default `model` is the first one in selection order.
+      const modelsDict = Object.fromEntries(models.map((m) => [m, { name: m }]));
+      return JSON.stringify(
         {
           $schema: "https://opencode.ai/config.json",
           provider: {
@@ -72,16 +83,15 @@ const CLI_TOOLS: CliToolDef[] = [
                 baseURL: baseUrl,
                 apiKey,
               },
-              models: {
-                [model]: { name: model },
-              },
+              models: modelsDict,
             },
           },
-          model: `edgerouter/${model}`,
+          model: `edgerouter/${models[0]}`,
         },
         null,
         2
-      ),
+      );
+    },
   },
   {
     id: "claude",
@@ -90,21 +100,26 @@ const CLI_TOOLS: CliToolDef[] = [
     description: "Anthropic Claude Code CLI via native /v1/messages",
     protocol: "anthropic",
     configPath: "~/.claude/settings.json",
-    buildSnippet: ({ rootUrl, apiKey, model }) =>
-      JSON.stringify(
+    buildSnippet: ({ rootUrl, apiKey, models }) => {
+      // Four singular model slots, filled in selection order. Missing slots
+      // repeat the first model so the CLI never sees an empty tier; extras
+      // beyond four cannot be expressed here (the page warns about them).
+      const pick = (index: number) => models[index] ?? models[0];
+      return JSON.stringify(
         {
           env: {
             ANTHROPIC_BASE_URL: rootUrl,
             ANTHROPIC_AUTH_TOKEN: apiKey,
-            ANTHROPIC_MODEL: model,
-            ANTHROPIC_DEFAULT_OPUS_MODEL: model,
-            ANTHROPIC_DEFAULT_SONNET_MODEL: model,
-            ANTHROPIC_DEFAULT_HAIKU_MODEL: model,
+            ANTHROPIC_MODEL: pick(0),
+            ANTHROPIC_DEFAULT_OPUS_MODEL: pick(0),
+            ANTHROPIC_DEFAULT_SONNET_MODEL: pick(1),
+            ANTHROPIC_DEFAULT_HAIKU_MODEL: pick(2),
           },
         },
         null,
         2
-      ),
+      );
+    },
   },
   {
     id: "deepseek-tui",
@@ -113,11 +128,11 @@ const CLI_TOOLS: CliToolDef[] = [
     description: "DeepSeek terminal coding agent (OpenAI-compatible)",
     protocol: "openai",
     configPath: "~/.deepseek/config.toml",
-    buildSnippet: ({ baseUrl, apiKey, model }) =>
+    buildSnippet: ({ baseUrl, apiKey, models }) =>
       `provider = "openai"
 base_url = "${baseUrl}"
 api_key = "${apiKey}"
-model = "${model}"`,
+model = "${models[0]}"`,
   },
   {
     id: "codex",
@@ -126,8 +141,8 @@ model = "${model}"`,
     description: "OpenAI Codex CLI / App via the OpenAI-compatible provider",
     protocol: "openai",
     configPath: "~/.codex/config.toml",
-    buildSnippet: ({ baseUrl, apiKey, model }) =>
-      `model = "${model}"
+    buildSnippet: ({ baseUrl, apiKey, models }) =>
+      `model = "${models[0]}"
 model_provider = "edgerouter"
 
 [model_providers.edgerouter]
@@ -142,14 +157,20 @@ wire_api = "responses"
 ];
 
 /**
- * Searchable model picker: a text box that filters the full catalogue (hundreds
- * of models) instead of a silently truncated <select>.
+ * Searchable multi-select picker.
+ *
+ * Models are toggled like the API-key allowlist (checkbox + "(N selected)");
+ * the selection is shown as removable chips and keeps its ORDER, because the
+ * Claude/Codex snippets map it positionally. Combos are expanded into their
+ * target models when ticked, so a combo contributes all of the models it can
+ * serve.
  */
 function ModelCombobox({
   label,
   options,
   value,
   onChange,
+  onToggleCombo,
   emptyHint,
   wildcardBadge,
   wildcardHint,
@@ -159,8 +180,11 @@ function ModelCombobox({
 }: {
   label: string;
   options: CliModelOption[];
-  value: string;
-  onChange: (value: string) => void;
+  /** Selected model values, in selection order. */
+  value: string[];
+  onChange: (value: string[]) => void;
+  /** Expands (and ticks) a combo's target models. */
+  onToggleCombo: (comboId: string, selected: boolean) => void;
   emptyHint?: string;
   wildcardBadge: string;
   wildcardHint: string;
@@ -171,6 +195,7 @@ function ModelCombobox({
   const [open, setOpen] = useState(false);
   const [query, setQuery] = useState("");
   const rootRef = useRef<HTMLDivElement | null>(null);
+  const selected = useMemo(() => new Set(value), [value]);
 
   useEffect(() => {
     if (!open) return;
@@ -190,23 +215,62 @@ function ModelCombobox({
 
   const filtered = useMemo(() => filterCliModels(options, query).slice(0, 200), [options, query]);
 
+  /** Toggles one option, keeping selection order (append / remove). */
+  const toggle = (option: CliModelOption) => {
+    if (option.kind === "combo") {
+      onToggleCombo(option.value, !selected.has(option.value));
+      return;
+    }
+    if (selected.has(option.value)) {
+      onChange(value.filter((v) => v !== option.value));
+    } else {
+      onChange([...value, option.value]);
+    }
+  };
+
   return (
     <div className="relative flex flex-col gap-1.5" ref={rootRef}>
-      <label className="text-sm font-medium text-text-main">{label}</label>
+      <div className="flex items-baseline justify-between gap-2">
+        <label className="text-sm font-medium text-text-main">{label}</label>
+        {value.length > 0 && (
+          <span className="text-[11px] font-medium text-primary">({value.length} selected)</span>
+        )}
+      </div>
+
+      {/* Chips: the selection, in order, each removable. */}
+      {value.length > 0 && (
+        <div className="flex flex-wrap gap-1.5" data-cli-selected-chips>
+          {value.map((v) => (
+            <span
+              key={v}
+              className="inline-flex items-center gap-1 rounded-lg bg-primary/10 px-2 py-1 text-[11px] font-mono text-primary"
+            >
+              {v}
+              <button
+                type="button"
+                aria-label={`Remove ${v}`}
+                onClick={() => onChange(value.filter((x) => x !== v))}
+                className="material-symbols-outlined text-[13px] leading-none hover:text-red-500"
+              >
+                close
+              </button>
+            </span>
+          ))}
+        </div>
+      )}
+
       <div className="flex items-center gap-1.5">
         <input
-          value={open ? query : value}
-          placeholder={value || "Search models…"}
+          value={query}
+          placeholder={value.length ? "Add more models…" : "Search models…"}
           title={searchHint}
           onChange={(e) => {
             setQuery(e.target.value);
             setOpen(true);
           }}
-          onFocus={() => {
-            setQuery("");
-            setOpen(true);
-          }}
+          onFocus={() => setOpen(true)}
           className="w-full py-2.5 px-3 text-xs font-mono text-text-main bg-surface-2 rounded-[10px] border border-transparent focus:outline-none focus:ring-2 focus:ring-brand-500/30"
+          data-cli-model-search
         />
         <button
           type="button"
@@ -221,6 +285,7 @@ function ModelCombobox({
       {open && (
         <div
           role="listbox"
+          aria-multiselectable="true"
           className="absolute left-0 right-0 top-full z-30 mt-1 max-h-64 overflow-y-auto rounded-xl border border-border-subtle bg-surface shadow-xl py-1"
         >
           {options.length === 0 ? (
@@ -228,48 +293,59 @@ function ModelCombobox({
           ) : filtered.length === 0 ? (
             <p className="px-3 py-2 text-xs text-text-muted">No match for “{query}”.</p>
           ) : (
-            filtered.map((option) => (
-              <button
-                key={option.value}
-                type="button"
-                role="option"
-                aria-selected={option.value === value}
-                onClick={() => {
-                  onChange(option.value);
-                  setOpen(false);
-                  setQuery("");
-                }}
-                className={`flex w-full items-center justify-between gap-2 truncate px-3 py-1.5 text-left text-xs font-mono ${
-                  option.value === value
-                    ? "bg-primary/10 text-primary"
-                    : "text-text-main hover:bg-surface-2"
-                }`}
-              >
-                <span className="truncate">{option.label}</span>
-                {option.wildcard && (
-                  <span
-                    className="shrink-0 rounded bg-amber-500/15 px-1.5 py-0.5 text-[10px] font-sans font-medium text-amber-600 dark:text-amber-400"
-                    title={wildcardHint}
-                  >
-                    {wildcardBadge}
+            filtered.map((option) => {
+              const isSelected = selected.has(option.value);
+              return (
+                <button
+                  key={option.value}
+                  type="button"
+                  role="option"
+                  aria-selected={isSelected}
+                  onClick={() => toggle(option)}
+                  className={`flex w-full items-center justify-between gap-2 truncate px-3 py-1.5 text-left text-xs font-mono ${
+                    isSelected ? "bg-primary/10 text-primary" : "text-text-main hover:bg-surface-2"
+                  }`}
+                >
+                  <span className="flex min-w-0 items-center gap-2">
+                    <span
+                      className={`material-symbols-outlined text-[14px] leading-none ${
+                        isSelected ? "text-primary" : "text-text-muted"
+                      }`}
+                    >
+                      {isSelected ? "check_box" : "check_box_outline_blank"}
+                    </span>
+                    <span className="truncate">{option.label}</span>
                   </span>
-                )}
-                {option.unknown && (
-                  <span
-                    className="shrink-0 rounded bg-red-500/15 px-1.5 py-0.5 text-[10px] font-sans font-medium text-red-600 dark:text-red-400"
-                    title={unknownHint}
-                  >
-                    {unknownBadge || "unknown"}
+                  <span className="flex shrink-0 items-center gap-1">
+                    {option.kind === "combo" && (
+                      <span className="rounded bg-primary/10 px-1.5 py-0.5 text-[10px] font-sans font-medium text-primary">
+                        combo
+                      </span>
+                    )}
+                    {option.wildcard && (
+                      <span
+                        className="rounded bg-amber-500/15 px-1.5 py-0.5 text-[10px] font-sans font-medium text-amber-600 dark:text-amber-400"
+                        title={wildcardHint}
+                      >
+                        {wildcardBadge}
+                      </span>
+                    )}
+                    {option.unknown && (
+                      <span
+                        className="rounded bg-red-500/15 px-1.5 py-0.5 text-[10px] font-sans font-medium text-red-600 dark:text-red-400"
+                        title={unknownHint}
+                      >
+                        {unknownBadge || "unknown"}
+                      </span>
+                    )}
                   </span>
-                )}
-              </button>
-            ))
+                </button>
+              );
+            })
           )}
         </div>
       )}
-      {options.length > 0 && (
-        <p className="text-[11px] text-text-muted">{options.length} available</p>
-      )}
+      {options.length > 0 && <p className="text-[11px] text-text-muted">{options.length} available</p>}
       {searchHint && <p className="text-[11px] text-text-muted">{searchHint}</p>}
     </div>
   );
@@ -287,10 +363,13 @@ export default function CliToolsPage() {
   const [selectedTool, setSelectedTool] = useState<CliToolDef | null>(null);
   /** Selected virtual key id, or CUSTOM_KEY for manual entry. */
   const [selectedKeyId, setSelectedKeyId] = useState<string>(CUSTOM_KEY);
-  const [customKey, setCustomKey] = useState(CUSTOM_KEY_VALUE);
-  // No built-in default combo: start empty and let the catalogue pick the first
-  // concrete option once it loads (`pickValidModel`).
-  const [selectedModel, setSelectedModel] = useState("");
+  // Empty, not the placeholder text: the input must show a grey placeholder
+  // and the snippet falls back to the stand-in only when this is empty.
+  const [customKey, setCustomKey] = useState("");
+  // Selection ORDER matters (Claude/Codex map it positionally). No built-in
+  // default model: start empty and let the catalogue pick the first concrete
+  // one once it loads (`pickValidModel`).
+  const [selectedModels, setSelectedModels] = useState<string[]>([]);
   const [copied, setCopied] = useState(false);
   /** The key/model pickers are empty until this succeeds: show why. */
   const [dataError, setDataError] = useState<string | null>(null);
@@ -350,8 +429,9 @@ export default function CliToolsPage() {
       : restrictedOptions.map((o) => (o.unknown ? { ...o, wildcard: true } : o));
   }, [keyRestricted, allModelOptions, restrictedOptions, hideUnknown]);
 
-  // When the key (or the catalogue behind it) changes, keep the current model
-  // if the key still allows it, otherwise fall back to the first concrete one.
+  // When the key (or the catalogue behind it) changes, keep the current
+  // selection entries the key still allows, otherwise fall back to the first
+  // concrete one (never a wildcard, never an unknown).
   // The effect is keyed on stable primitives, not on the options array: a
   // restricted key's options can be a fresh array on every render, which would
   // make `[modelOptions]` re-fire forever. `catalogueKey` changes when the
@@ -361,7 +441,7 @@ export default function CliToolsPage() {
   const modelOptionsRef = useRef(modelOptions);
   modelOptionsRef.current = modelOptions;
   useEffect(() => {
-    setSelectedModel((current) => pickValidModel(modelOptionsRef.current, current));
+    setSelectedModels((current) => keepValidModels(modelOptionsRef.current, current));
   }, [selectedKeyId, keyRestricted, catalogueKey]);
 
   const keyValue = selectedKey ? selectedKey.id : customKey.trim() || CUSTOM_KEY_VALUE;
@@ -369,19 +449,57 @@ export default function CliToolsPage() {
   /** P2-7: with no concrete model there is nothing a snippet could call. */
   const noUsableModel = modelOptions.length === 0 || !hasConcreteModel(modelOptions);
 
-  // With every entry hidden, modelOptions is empty and `pickValidModel` keeps
-  // the previous (possibly stale) selection; never emit a snippet for it.
-  const selectedUnknown = modelOptions.some((o) => o.value === selectedModel && o.unknown);
+  // Guards are per selection: an unknown entry (or one a restricted key cannot
+  // use) must never silently become a snippet model.
+  const selectedUnknown = selectedModels.some(
+    (v) => modelOptions.find((o) => o.value === v)?.unknown === true
+  );
+  const usableModels = useMemo(
+    () =>
+      selectedModels
+        .map((v) => modelOptions.find((o) => o.value === v))
+        .filter((o): o is CliModelOption => Boolean(o) && !o!.unknown)
+        .map((o) => o.value),
+    [selectedModels, modelOptions]
+  );
 
   const snippet = useMemo(() => {
-    if (!selectedTool || noUsableModel || selectedUnknown) return "";
+    if (!selectedTool || noUsableModel || selectedUnknown || usableModels.length === 0) return "";
     return selectedTool.buildSnippet({
       baseUrl: `${origin}/v1`,
       rootUrl: origin,
       apiKey: keyValue,
-      model: selectedModel.trim(),
+      models: usableModels,
     });
-  }, [selectedTool, origin, keyValue, selectedModel, noUsableModel, selectedUnknown]);
+  }, [selectedTool, origin, keyValue, usableModels, noUsableModel, selectedUnknown]);
+
+  /** Models the current tool's config cannot hold (beyond its model slots). */
+  const droppedNote = useMemo(() => {
+    if (!selectedTool || usableModels.length === 0) return "";
+    const slots = SINGLE_MODEL_TOOLS.has(selectedTool.id) ? 1 : selectedTool.id === "claude" ? 4 : Infinity;
+    if (usableModels.length <= slots) return "";
+    const dropped = usableModels.slice(slots);
+    return `This tool's config has ${slots === 1 ? "a single model slot" : `${slots} model slots`}: only ${usableModels
+      .slice(0, slots)
+      .join(", ")} ${slots === 1 ? "is" : "are"} written. Not included: ${dropped.join(", ")}.`;
+  }, [selectedTool, usableModels]);
+
+  /** A combo tick adds all of its target models (and vice versa). */
+  const handleToggleCombo = (comboId: string, nextSelected: boolean) => {
+    const combo = combos.find((c) => c.id === comboId);
+    const targets = (combo?.targets || [])
+      .map((target) => `${target.provider}/${target.model}`)
+      .filter((value) => modelOptions.some((o) => o.value === value && !o.unknown));
+    setSelectedModels((current) => {
+      if (!nextSelected) {
+        return current.filter((v) => v !== comboId && !targets.includes(v));
+      }
+      const next = [...current];
+      if (!next.includes(comboId)) next.push(comboId);
+      for (const target of targets) if (!next.includes(target)) next.push(target);
+      return next;
+    });
+  };
 
   // Decision endpoint (POST /v1/decisions): not a chat model, so it has its own
   // snippet rather than an entry in the model picker.
@@ -513,8 +631,9 @@ export default function CliToolsPage() {
               <ModelCombobox
                 label={t("cli.selectModel")}
                 options={modelOptions}
-                value={selectedModel}
-                onChange={setSelectedModel}
+                value={selectedModels}
+                onChange={setSelectedModels}
+                onToggleCombo={handleToggleCombo}
                 emptyHint={t("cli.noModelsForKey")}
                 wildcardBadge={t("cli.wildcardBadge")}
                 wildcardHint={t("cli.wildcardHint")}
@@ -553,7 +672,7 @@ export default function CliToolsPage() {
                   variant="secondary"
                   icon={copied ? "check" : "content_copy"}
                   onClick={handleCopy}
-                  disabled={noUsableModel || selectedUnknown}
+                  disabled={noUsableModel || selectedUnknown || usableModels.length === 0}
                 >
                   {copied ? t("common.copied") : t("common.copy")}
                 </Button>
@@ -572,9 +691,23 @@ export default function CliToolsPage() {
                   </span>
                 </div>
               ) : (
-                <pre className="max-h-72 overflow-auto rounded-xl border border-border-subtle bg-bg p-3 text-[11px] leading-relaxed font-mono text-text-main whitespace-pre-wrap break-all">
-                  {snippet}
-                </pre>
+                <>
+                  <pre className="max-h-72 overflow-auto rounded-xl border border-border-subtle bg-bg p-3 text-[11px] leading-relaxed font-mono text-text-main whitespace-pre-wrap break-all">
+                    {snippet}
+                  </pre>
+                  {/* A tool with fewer model slots than the selection: say
+                      which models are left out instead of dropping them
+                      silently. */}
+                  {droppedNote && (
+                    <div
+                      className="rounded-xl border border-amber-500/40 bg-amber-500/10 p-3 text-xs text-amber-600 dark:text-amber-400 flex items-start gap-2"
+                      data-cli-dropped-note
+                    >
+                      <span className="material-symbols-outlined text-[16px] shrink-0">info</span>
+                      <span>{droppedNote}</span>
+                    </div>
+                  )}
+                </>
               )}
             </div>
 
