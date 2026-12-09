@@ -268,6 +268,26 @@ const KV_ADMIN_KEY = "admin:config";
 const KV_CUSTOM_KEYS_PREFIX = "keys_";
 
 const CACHE_TTL_MS = 5_000;
+
+/**
+ * Reads the stored config from KV's **central** copy instead of a colo cache.
+ *
+ * KV caches reads at the edge (~60 s): a plain `get` can return the previous
+ * document long after a write anywhere, which is what made the combo guard
+ * answer 409 on one isolate and 200 on the next, and made a deleted combo
+ * "come back". `cacheTtl: 0` asks for the authoritative value; it costs a
+ * round trip, so it is used only where correctness beats latency (mutation
+ * base, the duplicate guard, the post-write check) — never on the dashboard
+ * hot path.
+ */
+async function getStoredConfigRaw(kv: KVNamespace): Promise<string | null> {
+  try {
+    return await kv.get(KV_ADMIN_KEY, { cacheTtl: 0 } as never);
+  } catch {
+    // A runtime that does not support the option: fall back to the plain read.
+    return kv.get(KV_ADMIN_KEY);
+  }
+}
 let cache: { data: AdminConfig; ts: number } | null = null;
 /**
  * When this isolate last re-read the stored config because a request carried
@@ -1013,7 +1033,7 @@ export async function peekStoredAdminConfig(env: EnvBindings): Promise<AdminConf
   const kv = env.OMNI_KEYS;
   if (!kv) return null;
   try {
-    const raw = await kv.get(KV_ADMIN_KEY);
+    const raw = await getStoredConfigRaw(kv);
     if (!raw) return null;
     const parsed = JSON.parse(raw) as Partial<AdminConfig>;
     return { ...DEFAULT_ADMIN_CONFIG, ...parsed, _seq: parsed._seq ?? 0 } as AdminConfig;
@@ -1056,6 +1076,23 @@ const settle = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve
 
 /** The stored config and its version — the base a mutation is applied to. */
 async function readBase(env: EnvBindings): Promise<{ cfg: AdminConfig; seq: number }> {
+  const kv = env.OMNI_KEYS;
+  if (!kv) {
+    const base = await loadAdminConfig(env, { force: true });
+    return { cfg: base, seq: base._seq ?? 0 };
+  }
+  // A mutation must build on the authoritative document, never a colo-cached
+  // older copy (that is how two writers both "succeeded").
+  try {
+    const raw = await getStoredConfigRaw(kv);
+    if (raw) {
+      const parsed = JSON.parse(raw) as Partial<AdminConfig>;
+      const merged = { ...DEFAULT_ADMIN_CONFIG, ...parsed, _seq: parsed._seq ?? 0 } as AdminConfig;
+      return { cfg: cloneConfigShallow(merged), seq: merged._seq };
+    }
+  } catch {
+    // Fall through to the normal (possibly cached) read.
+  }
   const base = await loadAdminConfig(env, { force: true });
   return { cfg: base, seq: base._seq ?? 0 };
 }
@@ -1110,7 +1147,7 @@ export async function mutateAdminConfig(
       if (attempt < maxRetries) {
         for (let probe = 0; probe < 3 && !confirmed; probe++) {
           if (probe > 0) await settle(50 * probe);
-          const stored = await kv.get(KV_ADMIN_KEY);
+          const stored = await getStoredConfigRaw(kv);
           if (!stored) continue;
           try {
             if (((JSON.parse(stored) as Partial<AdminConfig>)._seq ?? 0) >= version) confirmed = true;
