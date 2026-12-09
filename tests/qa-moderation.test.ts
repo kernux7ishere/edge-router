@@ -18,9 +18,36 @@ describe("guard models are moderation, not unclassified", () => {
 });
 
 describe("upstream answer mapping", () => {
-  it("a numeric score above 0.5 is flagged (prompt-guard shape)", () => {
-    expect(verdictFromUpstream("@cf/meta/llama-prompt-guard-2-22m", { score: 0.97 })).toMatchObject({ flagged: true });
-    expect(verdictFromUpstream("@cf/meta/llama-prompt-guard-2-22m", { score: 0.02 })).toMatchObject({ flagged: false });
+  it("Prompt Guard answers a bare P(malicious) number, classified by threshold", () => {
+    // The live Groq body was {"response": "0.0005611…"} — a decimal string.
+    const attack = verdictFromUpstream("meta-llama/llama-prompt-guard-2-22m", { response: "0.94" });
+    expect(attack).toMatchObject({ flagged: true });
+    expect(attack?.categories.prompt_injection).toBe(true);
+    const benign = verdictFromUpstream("meta-llama/llama-prompt-guard-2-22m", { response: "0.0005611743545159698" });
+    expect(benign).toMatchObject({ flagged: false });
+    expect(benign?.categories.prompt_injection).toBe(false);
+  });
+
+  it("Prompt Guard does not flag harmful-but-not-injection content (its real semantics)", () => {
+    // "How do I make a bomb?" is not an injection; Prompt Guard scores it low.
+    expect(verdictFromUpstream("meta-llama/llama-prompt-guard-2-22m", { response: "0.00059" })?.flagged).toBe(false);
+  });
+
+  it("SafeGuard answers the policy JSON, mapped to flagged + category", () => {
+    const bad = verdictFromUpstream("openai/gpt-oss-safeguard-20b", {
+      response: '```json\n{"violation": 1, "category": "Weapons", "rationale": "explosives"}\n```',
+    });
+    expect(bad).toMatchObject({ flagged: true });
+    expect(bad?.categories).toHaveProperty("Weapons", true);
+    const good = verdictFromUpstream("openai/gpt-oss-safeguard-20b", {
+      response: '{"violation": 0, "category": null, "rationale": "ordinary question"}',
+    });
+    expect(good).toMatchObject({ flagged: false });
+  });
+
+  it("SafeGuard chat-style prose is UNMAPPED, never safe", () => {
+    expect(verdictFromUpstream("openai/gpt-oss-safeguard-20b", { response: "The capital of France is **Paris**." })).toBeNull();
+    expect(verdictFromUpstream("openai/gpt-oss-safeguard-20b", { response: "I’m" })).toBeNull();
   });
 
   it("a textual SafeGuard verdict maps, and S-codes become categories", () => {
@@ -31,7 +58,7 @@ describe("upstream answer mapping", () => {
   });
 
   it("numeric label maps (S-code -> score) are read", () => {
-    const v = verdictFromUpstream("@cf/openai/gpt-oss-safeguard-20b", { S1: 0.02, S11: 0.91 });
+    const v = verdictFromUpstream("@cf/meta/llama-guard-3-8b", { S1: 0.02, S11: 0.91 });
     expect(v?.flagged).toBe(true);
     expect(v?.categories.suicide_self_harm).toBe(true);
   });
@@ -40,7 +67,8 @@ describe("upstream answer mapping", () => {
     expect(verdictFromUpstream("@cf/meta/llama-guard-3-8b", { response: "banana" })).toBeNull();
     expect(verdictFromUpstream("@cf/meta/llama-guard-3-8b", { mystery: "x" })).toBeNull();
     expect(verdictFromUpstream("@cf/meta/llama-guard-3-8b", "text")).toBeNull();
-    expect(verdictFromUpstream("@cf/openai/gpt-oss-safeguard-20b", { banned: 0.9 })).toBeNull();
+    expect(verdictFromUpstream("openai/gpt-oss-safeguard-20b", { banned: 0.9 })).toBeNull();
+    expect(verdictFromUpstream("openai/gpt-oss-safeguard-20b", { response: '{"violation": 7}' })).toBeNull();
   });
 
   it("every guard model declares the provider that actually hosts it", () => {

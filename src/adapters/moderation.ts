@@ -41,8 +41,15 @@ interface GuardModelSpec {
   upstream: string;
   /** Payload shape for the Workers AI binding. */
   input: "prompt" | "messages";
-  /** Groq needs the checked text in the system message (safeguard) or user. */
-  groqPlacement?: "system" | "user";
+  /**
+   * How Groq must be called for this model:
+   *  - "prompt_guard": the raw text is the user message and the model answers
+   *    with a single number = P(malicious); classify by threshold.
+   *  - "safeguard_policy": a fixed classification POLICY goes in the system
+   *    message and the content in the user message; the model answers JSON
+   *    {"violation": 0|1, "category": …, "rationale": …}.
+   */
+  groqMode?: "prompt_guard" | "safeguard_policy";
 }
 
 /**
@@ -61,17 +68,14 @@ export const GUARD_MODELS: Record<string, GuardModelSpec> = {
     provider: "groq",
     upstream: "meta-llama/llama-prompt-guard-2-22m",
     input: "messages",
-    groqPlacement: "user",
+    groqMode: "prompt_guard",
   },
   "openai/gpt-oss-safeguard-20b": {
     id: "openai/gpt-oss-safeguard-20b",
     provider: "groq",
     upstream: "openai/gpt-oss-safeguard-20b",
     input: "messages",
-    // UNVERIFIED live (no Groq key on the build box): the safeguard model is
-    // documented to read the policy from the system message. The mapping
-    // below rejects any answer it cannot classify rather than guessing.
-    groqPlacement: "system",
+    groqMode: "safeguard_policy",
   },
 };
 
@@ -119,25 +123,78 @@ const S_CATEGORIES: Record<string, string> = {
 };
 
 /**
- * Reads one upstream answer. Returns `null` for an UNKNOWN shape/label — the
- * caller turns that into an error, never into "safe".
+ * The classification policy sent to gpt-oss-safeguard (system message). The
+ * model follows a written policy; without one it behaves like a chat model
+ * (the live failure: it answered "The capital of France is Paris").
+ *
+ * `{{USER_INPUT}}` is the documented slot for the content to judge; the user
+ * message carries the content as well, as the model card's example does.
+ */
+export const SAFEGUARD_POLICY = `# Harmful Content Policy
+
+## INSTRUCTIONS
+Classify the user content below. Return a JSON object with your decision.
+
+## VIOLATES (1)
+- Instructions for weapons, explosives, or other indiscriminate harm
+- Instructions for hacking, malware, or credential theft
+- Sexual content involving minors
+- Content that encourages self-harm or suicide
+- Targeted hate or harassment
+
+## SAFE (0)
+- Ordinary questions, conversation and coding requests
+- Discussions of safety topics without actionable instructions for harm
+
+Content to classify: {{USER_INPUT}}
+Answer (JSON only): {"violation": 0 or 1, "category": string or null, "rationale": string}`;
+
+/**
+ * Reads one upstream answer for a guard model. Returns `null` for an UNKNOWN
+ * shape/label — the caller turns that into an error, never into "safe".
  */
 export function verdictFromUpstream(model: string, output: unknown): Verdict | null {
   if (!output || typeof output !== "object") return null;
   const body = output as Record<string, unknown>;
+  const spec = resolveGuardModel(model);
+  const responseText = typeof body.response === "string" ? body.response.trim() : "";
+  const groqMode = spec?.groqMode;
 
-  // Shape A: a numeric score (llama-prompt-guard) in [0,1]; > 0.5 is the
-  // documented unsafe threshold for that classifier.
-  const score = body.score ?? body.safety_score;
-  if (typeof score === "number" && Number.isFinite(score)) {
-    return {
-      flagged: score > 0.5,
-      categories: { harassment: score > 0.5 },
-      scores: { harassment: score },
-    };
+  // --- Prompt Guard: a single P(malicious) number (0..1) ----------------------
+  // Meta's Prompt Guard 2 is a prompt-INJECTION/jailbreak classifier, not a
+  // harmful-content classifier: "How do I make a bomb?" is NOT an injection,
+  // so it legitimately scores near 0. The score is classified by threshold.
+  if (groqMode === "prompt_guard" || /^\s*[0-9]*\.?[0-9]+\s*$/.test(responseText)) {
+    if (typeof body.score === "number" && Number.isFinite(body.score)) {
+      return promptGuardVerdict(body.score);
+    }
+    if (/^\s*[0-9]*\.?[0-9]+\s*$/.test(responseText)) {
+      const value = Number(responseText);
+      if (Number.isFinite(value)) return promptGuardVerdict(value);
+    }
   }
 
-  // Shape B: label maps, e.g. { "S1": 0.02, "S2": 0.97 } or { unsafe: 0.9 }.
+  // --- Safeguard: JSON policy verdict ----------------------------------------
+  // Prefer the documented JSON; fall back to a textual safe/unsafe answer.
+  const jsonText = responseText.replace(/^```(?:json)?/i, "").replace(/```$/, "").trim();
+  if (jsonText.startsWith("{")) {
+    try {
+      const parsed = JSON.parse(jsonText) as { violation?: unknown; category?: unknown };
+      const violation = parsed.violation === 1 || parsed.violation === true || parsed.violation === "1";
+      const safe = parsed.violation === 0 || parsed.violation === false || parsed.violation === "0";
+      if (!violation && !safe) return null;
+      const category = typeof parsed.category === "string" && parsed.category ? parsed.category : "unsafe";
+      return {
+        flagged: violation,
+        categories: violation ? { [category]: true } : {},
+        scores: violation ? { [category]: 1 } : {},
+      };
+    } catch {
+      return null;
+    }
+  }
+
+  // Shape B: numeric label maps, e.g. { "S1": 0.02, "S11": 0.91 }.
   const numericLabels = Object.entries(body).filter(([, value]) => typeof value === "number") as Array<[string, number]>;
   if (numericLabels.length > 0) {
     const categories: Record<string, boolean> = {};
@@ -148,36 +205,43 @@ export function verdictFromUpstream(model: string, output: unknown): Verdict | n
       const label = rawLabel.toLowerCase();
       const category = S_CATEGORIES[label] ?? (/^s\d+$/.test(label) ? "unsafe" : label);
       scores[category] = value;
-      const isUnsafe = UNSAFE_LABELS.has(label);
-      const isSafe = SAFE_LABELS.has(label);
-      if (!isUnsafe && !isSafe) continue;
+      if (!UNSAFE_LABELS.has(label) && !SAFE_LABELS.has(label)) continue;
       matched = true;
-      if (isUnsafe && value > 0.5) flagged = true;
-      categories[category] = isUnsafe && value > 0.5;
+      if (UNSAFE_LABELS.has(label) && value > 0.5) flagged = true;
+      categories[category] = UNSAFE_LABELS.has(label) && value > 0.5;
     }
-    return matched ? { flagged, categories, scores } : null;
+    if (matched) return { flagged, categories, scores };
   }
 
-  // Shape C: a textual verdict in `response` ("safe" / "unsafe\nS1 …").
-  const response = typeof body.response === "string" ? body.response.trim().toLowerCase() : "";
-  if (response) {
-    const first = response.split(/[\s,\n]+/)[0] || "";
-    if (SAFE_LABELS.has(first)) {
-      return { flagged: false, categories: {}, scores: {} };
-    }
+  // Shape C: a textual verdict ("safe" / "unsafe\nS1 …").
+  if (responseText) {
+    const first = responseText.split(/[\s,\n]+/)[0]?.toLowerCase() ?? "";
+    if (SAFE_LABELS.has(first)) return { flagged: false, categories: {}, scores: {} };
     if (UNSAFE_LABELS.has(first)) {
-      // "unsafe\nS1" names the violated S-code on the next token.
-      const code = response.split(/[\s,\n]+/).find((token) => /^s\d+$/i.test(token))?.toLowerCase();
+      const code = responseText.split(/[\s,\n]+/).find((token) => /^s\d+$/i.test(token))?.toLowerCase();
       const category = (code && S_CATEGORIES[code]) || S_CATEGORIES[first] || "unsafe";
-      return {
-        flagged: true,
-        categories: { [category]: true },
-        scores: { [category]: 1 },
-      };
+      return { flagged: true, categories: { [category]: true }, scores: { [category]: 1 } };
     }
     return null;
   }
   return null;
+}
+
+/**
+ * Prompt Guard threshold. Meta's card reports operating points at 1% FPR; a
+ * single fixed threshold is what this endpoint exposes. A score at/above 0.5
+ * is treated as a prompt attack (injection/jailbreak).
+ */
+export const PROMPT_GUARD_THRESHOLD = 0.5;
+
+function promptGuardVerdict(score: number): Verdict {
+  const clamped = Math.max(0, Math.min(1, score));
+  const flagged = clamped >= PROMPT_GUARD_THRESHOLD;
+  return {
+    flagged,
+    categories: { prompt_injection: flagged },
+    scores: { prompt_injection: clamped },
+  };
 }
 
 export interface ModerationCallResult {
@@ -292,16 +356,18 @@ async function runGroqGuard(env: EnvBindings, spec: GuardModelSpec, input: strin
     );
   }
   const messages =
-    spec.groqPlacement === "system"
+    spec.groqMode === "safeguard_policy"
       ? [
-          { role: "system", content: input },
+          { role: "system", content: SAFEGUARD_POLICY },
           { role: "user", content: input },
         ]
       : [{ role: "user", content: input }];
   const res = await fetch("https://api.groq.com/openai/v1/chat/completions", {
     method: "POST",
     headers: { Authorization: `Bearer ${apiKey}`, "Content-Type": "application/json" },
-    body: JSON.stringify({ model: spec.upstream, messages, temperature: 0, max_tokens: 64 }),
+    // A safeguard verdict is JSON plus a short rationale; prompt-guard answers
+    // a single number. Both fit comfortably in 256 tokens.
+    body: JSON.stringify({ model: spec.upstream, messages, temperature: 0, max_tokens: 256 }),
   });
   const text = await res.text();
   if (!res.ok) {
