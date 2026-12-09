@@ -155,7 +155,9 @@ export async function runWorkersAiModeration(
   modelName: string,
   inputs: string[],
 ): Promise<ModerationCallResult> {
-  const bare = modelName.replace(/^cloudflare-ai\//, "").replace(/^@cf\//, "");
+  // Accept every id the catalogue publishes: `@cf/meta/x`, `meta/x` and the
+  // Workers AI vendor form `meta-llama/x`.
+  const bare = modelName.replace(/^cloudflare-ai\//, "").replace(/^@cf\//, "").replace(/^meta-llama\//, "meta/");
   const spec = GUARD_MODELS[bare];
   const ai = (env as EnvBindings & { AI?: { run: (model: string, input: unknown) => Promise<unknown> } }).AI;
   if (!ai) {

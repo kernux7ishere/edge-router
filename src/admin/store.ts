@@ -997,6 +997,52 @@ export async function getAdminConfigFresh(env: EnvBindings): Promise<AdminConfig
 }
 
 /**
+ * Per-combo existence marker, written on create and deleted on delete.
+ *
+ * The whole `admin:config` document is large and reaches other colos late; a
+ * small standalone key propagates much faster, so the duplicate guard can
+ * `get` it (a reliable read of a known key) instead of depending on the whole
+ * document arriving in time. This is what makes create → duplicate-create →
+ * 409 deterministic across runs and colos.
+ */
+function comboMarkerKey(id: string): string {
+  return `admin:combo:${id}`;
+}
+
+export async function markComboCreated(env: EnvBindings, id: string): Promise<void> {
+  const kv = env.OMNI_KEYS;
+  if (!kv) return;
+  try {
+    await kv.put(comboMarkerKey(id), "1", { expirationTtl: 30 * 86400 });
+  } catch (err) {
+    // Never fail a create because the marker could not be written; the guard
+    // falls back to the document.
+    console.warn("[admin] combo marker write failed:", err instanceof Error ? err.message : err);
+  }
+}
+
+export async function clearComboMarker(env: EnvBindings, id: string): Promise<void> {
+  const kv = env.OMNI_KEYS;
+  if (!kv) return;
+  try {
+    await kv.delete(comboMarkerKey(id));
+  } catch (err) {
+    console.warn("[admin] combo marker delete failed:", err instanceof Error ? err.message : err);
+  }
+}
+
+/** True when the marker (or a fresh document read) says the combo exists. */
+export async function comboMarkerExists(env: EnvBindings, id: string): Promise<boolean> {
+  const kv = env.OMNI_KEYS;
+  if (!kv) return false;
+  try {
+    return (await kv.get(comboMarkerKey(id))) !== null;
+  } catch {
+    return false;
+  }
+}
+
+/**
  * Waits (briefly) until a forced-fresh read makes `check` true.
  *
  * A write is complete for the writer the moment it returns, but another colo's

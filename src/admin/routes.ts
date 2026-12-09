@@ -7,6 +7,9 @@ import {
   getAdminConfigFresh,
   peekStoredAdminConfig,
   waitForConfig,
+  markComboCreated,
+  clearComboMarker,
+  comboMarkerExists,
   markVirtualKeyCreated,
   markVirtualKeyRevoked,
   slugifyProviderId,
@@ -3090,9 +3093,12 @@ adminRouter.post("/combos", async (c) => {
   // and delete still read the store: this is the *existence* check only, which
   // failing closed is the safe direction for.)
   const storedDoc = await peekStoredAdminConfig(c.env);
-  const storedExists = Boolean(storedDoc?.combos?.[id]);
+  // The per-combo marker propagates faster than the whole document, so it is
+  // the primary existence signal; the document is the fallback.
+  const markerExists = await comboMarkerExists(c.env, id);
+  const storedExists = markerExists || Boolean(storedDoc?.combos?.[id]);
   if (storedExists && body.overwrite !== true) {
-    const existing = storedDoc!.combos[id];
+    const existing = storedDoc?.combos?.[id] ?? { name: id };
     return c.json(
       {
         error: {
@@ -3136,8 +3142,8 @@ adminRouter.post("/combos", async (c) => {
     throw err;
   });
   if (cfg) {
-    // Confirm the create is visible on a fresh read before answering (see
-    // `waitForConfig`), so create -> immediate list cannot disagree.
+    // Record the marker first (fast propagation), then confirm on a fresh read.
+    await markComboCreated(c.env, id);
     await waitForConfig(c.env, (next) => Boolean(next.combos[id]));
   }
   if (!cfg || conflictRef.current) {
@@ -3175,6 +3181,7 @@ adminRouter.delete("/combos/:id", async (c) => {
   // Verify after writing: answer 200 only once a fresh read confirms the combo
   // is gone, so the dashboard's next list cannot show a "deleted" combo (the
   // live DELETE-200-with-no-effect symptom).
+  await clearComboMarker(c.env, id);
   const removed = await waitForConfig(c.env, (cfg) => !cfg.combos[id]);
   const cfg = await getAdminConfigFresh(c.env);
   return c.json({

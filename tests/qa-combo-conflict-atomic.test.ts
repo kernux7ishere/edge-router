@@ -115,3 +115,30 @@ describe("the guard sees a combo written on another colo", () => {
     expect(((await res.json()) as any).error.code).toBe("combo_exists");
   });
 });
+
+describe("the per-combo marker makes the guard deterministic", () => {
+  it("409s when only the marker has propagated", async () => {
+    const { env: e, data } = env();
+    const app = (await import("@/index")).default;
+    const { markComboCreated, invalidateCache } = await import("@/admin/store");
+    // No combo in the stored document at all; only the standalone marker.
+    data.set("admin:config", JSON.stringify({ version: 4, _seq: 1, virtualKeys: {}, combos: {}, providerStates: {} }));
+    invalidateCache();
+    await markComboCreated(e, "marker-only");
+    const res = await app.request(
+      "/api/admin/combos",
+      { method: "POST", headers: auth, body: JSON.stringify({ name: "marker-only", targets: [] }) },
+      e,
+    );
+    expect(res.status).toBe(409);
+  });
+
+  it("a delete clears the marker so a re-create succeeds", async () => {
+    const { env: e } = env();
+    const app = (await import("@/index")).default;
+    const body = JSON.stringify({ name: "marked", targets: [] });
+    expect((await app.request("/api/admin/combos", { method: "POST", headers: auth, body }, e)).status).toBe(200);
+    await app.request("/api/admin/combos/marked", { method: "DELETE", headers: auth }, e);
+    expect((await app.request("/api/admin/combos", { method: "POST", headers: auth, body }, e)).status).toBe(200);
+  });
+});
