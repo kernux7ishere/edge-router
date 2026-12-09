@@ -194,7 +194,7 @@ export function estimateMaxRequestCost(
  * isolate (KV Free allows 1000 writes/day). Usage below the window stays in a
  * per-isolate pending delta and is folded into the next write.
  *
- * The delta lives in memory until the next allowed write. A bucket rollover
+ * The delta is written on the request that produced it. A bucket rollover
  * (`day` → `month` change) flushes the old bucket *before* switching state, so
  * crossing midnight/month end never drops it; `flushPendingUsage` exposes the
  * same flush to callers that own a storage/lifecycle path.
@@ -351,11 +351,12 @@ async function addUsage(
     }
     addPending(state.pending, delta);
 
-    // Inside the window: keep accumulating, the next allowed write flushes it.
-    // The first delta of an isolate is written immediately (`lastWrite === 0`):
-    // a cold isolate must not hold the very first request for 30 s, which made
-    // a fresh read see "not recorded" right after the request.
-    if (state.lastWrite !== 0 && now - state.lastWrite < USAGE_WRITE_WINDOW_MS) continue;
+    // Every request is written through immediately: usage must be visible as
+    // soon as the request answers. (It used to debounce 30 s per isolate, so a
+    // read straight after a chat saw the old count — the live "usage not
+    // recorded" symptom. The shard-per-isolate write keeps concurrent isolates
+    // from overwriting each other, so write volume is not a correctness issue;
+    // a failed write is retried from the pending delta.)
     writes.push(writePending(kv, scope, periodType, state));
   }
   // The returned promise covers every KV write this call started: callers

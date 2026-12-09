@@ -70,6 +70,7 @@ import {
   getAdminConfig,
   getAdminConfigShared,
   getAntigravityOAuthCredentials,
+  reloadAdminConfigKeys,
 } from "./admin/store";
 import { hasGatewayFields, rawBodyMayNeedLiteCompression } from "./routing/rawBody";
 import { prepareChatRequestBody } from "./routing/largeBody";
@@ -228,8 +229,19 @@ app.use("/v1/*", async (c, next) => {
   const token = extractBearer(c);
   // Fetch the config once and share it with the handler via context, so the
   // same request does not clone the config several times.
-  const cfg = await getAdminConfigShared(c.env);
-  const principal = await resolvePrincipal(c, token, cfg);
+  let cfg = await getAdminConfigShared(c.env);
+  let principal = await resolvePrincipal(c, token, cfg);
+  if (!principal) {
+    // A key written moments ago may be missing from this isolate's cached
+    // config (another POP stored it). Re-resolve on a freshly read config
+    // before answering 401 — the same rule on every /v1 route, so decisions
+    // and search cannot disagree about the same key.
+    const fresh = await reloadAdminConfigKeys(c.env, { force: true });
+    if (fresh) {
+      cfg = fresh;
+      principal = await resolvePrincipal(c, token, cfg);
+    }
+  }
   if (!principal) return unauthorized();
   c.set("principal", principal);
   c.set("adminConfig", cfg);
@@ -338,6 +350,25 @@ app.get("/health", (c) =>
   })
 );
 
+/** Derived store lists (`model:meta`/routes) when `model:list:*` is missing. */
+let derivedStoreListsCache: { at: number; lists: Record<string, string[]> } | null = null;
+async function deriveStoreLists(
+  kv: import("./models/dict").DictKv,
+): Promise<Record<string, string[]> | null> {
+  if (derivedStoreListsCache && Date.now() - derivedStoreListsCache.at < 60_000) {
+    return derivedStoreListsCache.lists;
+  }
+  try {
+    const { listEntriesFromStore } = await import("./models/compile");
+    const lists = await listEntriesFromStore(kv);
+    if (lists.all.length === 0) return null;
+    derivedStoreListsCache = { at: Date.now(), lists };
+    return lists;
+  } catch {
+    return null;
+  }
+}
+
 // GET /v1/models
 app.get("/v1/models", async (c) => {
   // Compiled routes own the list when the store has it (single KV read, cached
@@ -409,10 +440,47 @@ app.get("/v1/models", async (c) => {
         },
       });
     }
+    // The stored lists can be missing while the store itself is populated (a
+    // sync that stopped before its last page, or one written by an older build
+    // that only knew `provider/model` rows). Derive the lists from the store —
+    // never answer the store's models with the legacy catalog, which imports
+    // nothing from it (the live "205 models, no gemini" symptom).
+    if (synced) {
+      const healed = await deriveStoreLists(kv);
+      if (healed) {
+        let body = JSON.stringify({
+          object: "list",
+          data: healed[kinds[0]].map((frag) => JSON.parse(frag) as unknown),
+        });
+        const viewer = c.get("principal") as import("./admin/auth").AuthPrincipal | null | undefined;
+        if (viewer && isPrincipalRestricted(viewer)) {
+          const cfgForLists = c.get("adminConfig") ?? (await getAdminConfigShared(c.env));
+          const providerIds = Array.from(
+            new Set(listAllAvailableModels(cfgForLists).map((m) => m.providerId)),
+          );
+          const usable = await resolveUsableProviders(c.env, cfgForLists.providerStates, providerIds);
+          body = filterCompiledModelsForPrincipal(body, {
+            restricted: true,
+            allow: (provider, upstream) =>
+              usable.has(provider) && isModelAllowed(viewer, `${provider}/${upstream}`, provider),
+            allowCombo: (id) => isModelAllowed(viewer, id),
+            combos: Object.values(cfgForLists.combos || {})
+              .filter((combo) => combo.enabled)
+              .map((combo) => ({ id: combo.id, description: combo.description })),
+          });
+        }
+        return new Response(body, {
+          headers: {
+            "Content-Type": "application/json",
+            "X-EdgeRouter-Models": "routes",
+            "X-EdgeRouter-Models-Source": "store-derived",
+            "Access-Control-Allow-Origin": "*",
+          },
+        });
+      }
+    }
     // A missing compiled list (even when `synced`) must not hide legacy models:
     // fall through to the catalog below, which filters by kind and principal.
-    // Say why in a header: otherwise an empty store silently answers with the
-    // (kind-agnostic) legacy catalog and nothing points at the store.
     fallbackReason = !synced ? "not-synced" : "list-missing";
   }
 

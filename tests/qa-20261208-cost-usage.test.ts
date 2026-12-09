@@ -200,10 +200,11 @@ describe("P1-C2 usage throttle rollover", () => {
   it("flushes the previous day's bucket before switching state", async () => {
     const { store, kv } = cacheKv();
     const env = makeEnv(kv);
-    await recordUsage(env, master, "deepseek", 10, 0); // first call writes
-    await flushPendingUsage(env); // settle: a first write is never dropped
-    await recordUsage(env, master, "deepseek", 10, 0); // throttled: pending
-    expect(usageOf(store, "usage:master:day:2026-12-08")!.promptTokens).toBe(10);
+    await recordUsage(env, master, "deepseek", 10, 0);
+    await flushPendingUsage(env);
+    await recordUsage(env, master, "deepseek", 10, 0);
+    // Every request is written through immediately (no debounce window).
+    expect(usageOf(store, "usage:master:day:2026-12-08")!.promptTokens).toBe(20);
 
     // Midnight UTC: the new day starts and the old pending delta must not be lost.
     vi.setSystemTime(new Date("2026-12-09T00:00:01Z"));
@@ -212,7 +213,8 @@ describe("P1-C2 usage throttle rollover", () => {
 
     const yesterday = usageOf(store, "usage:master:day:2026-12-08");
     const today = usageOf(store, "usage:master:day:2026-12-09");
-    expect(yesterday!.promptTokens).toBe(20); // 10 written + 10 flushed on rollover
+    // Nothing is lost or double-counted across the midnight rollover.
+    expect(yesterday!.promptTokens).toBe(20);
     expect(today!.promptTokens).toBe(1);
   });
 
@@ -315,5 +317,17 @@ describe("P1-A1 budget validation and clamping", () => {
     expect(after!.estimatedCostUsd).toBeGreaterThanOrEqual(0.28);
     const blocked = await checkBudget(env, master, { dailyLimitUsd: 0.15 });
     expect(blocked?.status).toBe(402);
+  });
+});
+
+describe("usage is visible immediately (no flush delay)", () => {
+  it("a second request in the same window is written, not held for 30 s", async () => {
+    const { store, kv } = cacheKv();
+    const env = makeEnv(kv);
+    await recordUsage(env, master, "groq", 5, 2);
+    await recordUsage(env, master, "groq", 5, 2);
+    // Both deltas are on disk right away: a reader sees 2 requests, not 1.
+    const day = usageOf(store, "usage:master:day:2026-12-08");
+    expect(day).toMatchObject({ requestCount: 2, promptTokens: 10, completionTokens: 4 });
   });
 });

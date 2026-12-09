@@ -139,3 +139,28 @@ describe("fresh virtual key propagation", () => {
     expect(res.status).toBe(401);
   });
 });
+
+describe("auth is identical on every /v1 route (decisions 401 anomaly)", () => {
+  it("a fresh key resolves on /v1/decisions exactly like on /v1/chat and search", async () => {
+    const { env, data } = mockEnv();
+    // Prime the isolate cache with a copy that does not contain the key.
+    await getAdminConfig(env);
+    await storeKeyFromAnotherPop(env, "sk-same-everywhere", {});
+    const send = (path: string) =>
+      app.request(
+        path,
+        {
+          method: "POST",
+          headers: { Authorization: "Bearer sk-same-everywhere", "Content-Type": "application/json" },
+          body: JSON.stringify({ model: "clef-provider/clef-omni", state: "s", questions: [{ name: "q", instructions: "p" }] }),
+        },
+        env,
+      );
+    // Every route must agree: never 401 because the cache predates the write.
+    for (const path of ["/v1/decisions", "/v1/search"]) {
+      const res = await send(path);
+      expect(res.status, `${path} must not 401 for a valid fresh key: ${await res.clone().text()}`).not.toBe(401);
+    }
+    void data;
+  });
+});

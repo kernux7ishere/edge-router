@@ -278,7 +278,7 @@ function buildRoute(
     return { member, meta: { kind, caps: 0, ctx: typeof ctx === "number" ? ctx : 0, src: SRC.DEFAULT } };
   });
   if (entries.every((entry) => entry.meta === null)) return null;
-  const kinds = entries.map((entry) => entry.meta?.kind ?? 0);
+  const kinds = entries.map((entry) => kindsForTarget(entry.meta?.kind ?? 0));
   const routeKind = routeKindFor(kinds);
   const known = entries.filter((entry) => entry.meta).map((entry) => entry.meta!);
   const isPinned = members.length === 1 && name.includes("/") && name.slice(name.indexOf("/") + 1) === members[0].u;
@@ -300,6 +300,75 @@ function parseRouteValue(raw: string | null | undefined): CompiledRoute | null {
   } catch {
     return null;
   }
+}
+
+/**
+ * The kinds one target serves. The classifier's kind is the model's *native*
+ * kind; nothing is widened here — a decision model only appears on chat when
+ * its own kind says so (`chat|decision`), and an embedding model is never
+ * listed as a chat model. Multi-kind therefore stays faithful to the data.
+ */
+export function kindsForTarget(kind: number): number {
+  return kind;
+}
+
+/**
+ * Builds the kind lists from the compiled store itself when the stored
+ * `model:list:*` keys are missing (a sync that never finished, or one written
+ * by an older build that only knew `provider/model` route rows).
+ *
+ * Without this the read path fell back to the legacy catalog, which imports
+ * nothing from the store — the live symptom was `/v1/models` answering ~205
+ * catalog models while the admin view showed the compiled store with every
+ * provider, gemini included.
+ *
+ * Sources: the pinned `provider/model` rows of `model:meta` (current builds)
+ * and the `model:route:*` names (older builds).
+ */
+export async function listEntriesFromStore(kv: DictKv): Promise<Record<ListEndpoint, string[]>> {
+  const out: Record<ListEndpoint, string[]> = {
+    all: [],
+    chat: [],
+    embedding: [],
+    image: [],
+    stt: [],
+    tts: [],
+    decision: [],
+    rerank: [],
+  };
+  const entries = new Map<string, string>();
+  const add = (name: string, kind: number) => {
+    if (entries.has(name)) return;
+    const union = kindsForTarget(kind || KIND.CHAT);
+    const frag = fragForRoute(name, { k: union, c: 0, x: 0, t: [], g: name });
+    entries.set(name, frag);
+    out.all.push(frag);
+    for (const endpoint of LIST_ENDPOINTS) {
+      // `all` is filled once above; `chat` is derived from it at the end.
+      if (endpoint === "all" || endpoint === "chat") continue;
+      if ((union & LIST_BITS[endpoint]) !== 0) out[endpoint].push(frag);
+    }
+  };
+
+  const meta = (await readMetaMapSafe(kv)) ?? {};
+  for (const [key, tuple] of Object.entries(meta)) {
+    const value = fromTuple(tuple);
+    if (value) add(key, value.kind);
+  }
+
+  // Older stores: the route key itself is the authority.
+  const routes = await (kv as unknown as KVNamespace).list({ prefix: ROUTE_PREFIX, limit: 1000 });
+  for (const item of routes.keys ?? []) {
+    const name = typeof item === "string" ? item : item.name;
+    const bare = name.slice(ROUTE_PREFIX.length);
+    if (bare) add(bare, KIND.CHAT);
+  }
+
+  const sortFrags = (a: string, b: string) => collator.compare(entryId(a), entryId(b));
+  for (const endpoint of LIST_ENDPOINTS) out[endpoint].sort(sortFrags);
+  // `chat` is the chat-kind subset of `all` (derived, like the store's).
+  out.chat = out.all.filter((frag) => (fragmentKind(frag) & KIND.CHAT) !== 0);
+  return out;
 }
 
 /** Route kind of a set of targets: the UNION of their kinds (R6). */
@@ -863,7 +932,7 @@ export interface RemoveTargetResult {
 function buildGroupRoute(name: string, members: GroupMember[], metas: Map<string, ModelMeta>): CompiledRoute | null {
   const entries = members.map((member) => ({ member, meta: metas.get(canonicalId(member.u, [])) ?? null }));
   if (entries.every((entry) => entry.meta === null)) return null;
-  const kinds = entries.map((entry) => entry.meta?.kind ?? 0);
+  const kinds = entries.map((entry) => kindsForTarget(entry.meta?.kind ?? 0));
   const routeKind = routeKindFor(kinds);
   const known = entries.filter((entry) => entry.meta).map((entry) => entry.meta!);
   return {
