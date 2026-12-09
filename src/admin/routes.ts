@@ -1929,6 +1929,13 @@ adminRouter.post("/providers/:id/fetch-models", async (c) => {
  * many models and returns the remainder as `skipped`.
  */
 const TEST_MODELS_PER_INVOCATION = 40;
+/**
+ * Cloudflare Workers Free allows 50 outbound subrequests per invocation. Cap
+ * outbound fetches below that so retries/key rotation never trip "Too many
+ * subrequests by single Worker invocation"; any remaining models are handed
+ * back in `skipped` for the next batch.
+ */
+const MAX_TEST_SUBREQUESTS_PER_INVOCATION = 45;
 
 adminRouter.post("/providers/:id/test-models", async (c) => {
   const id = normalizeProviderId(c.req.param("id"));
@@ -1983,12 +1990,18 @@ adminRouter.post("/providers/:id/test-models", async (c) => {
       ? 30000
       : 12000;
 
+  let subrequestsUsed = 0;
+  let rateLimited = false;
+  let retryAfterSeconds = 0;
+  const allowExtraRetries = targetModels.length <= 10;
+
   const testOne = async (model: string) => {
     let usableCredentials = providerCredentials;
     let result: Awaited<ReturnType<typeof executeDirectProviderTest>> | undefined;
     let limitedKey = "";
     for (let keyIndex = 0; keyIndex < Math.max(usableCredentials.length, 1); keyIndex++) {
       const currentKey = usableCredentials[keyIndex]?.apiKey || apiKey;
+      subrequestsUsed += 1;
       result = await executeDirectProviderTest(
         c.env,
         id,
@@ -2011,9 +2024,11 @@ adminRouter.post("/providers/:id/test-models", async (c) => {
         limitedKey = currentKey;
         if (currentKey) await markKeyRateLimited(c.env, currentKey, 60, id);
       }
+      if (subrequestsUsed >= MAX_TEST_SUBREQUESTS_PER_INVOCATION) break;
       if (keyIndex + 1 < usableCredentials.length) continue;
-      if (!isTransientRetryable) break;
+      if (!isTransientRetryable || !allowExtraRetries) break;
       await new Promise((resolve) => setTimeout(resolve, id === "pollinations" ? 2500 : 1000));
+      subrequestsUsed += 1;
       result = await executeDirectProviderTest(
         c.env,
         id,
@@ -2025,8 +2040,12 @@ adminRouter.post("/providers/:id/test-models", async (c) => {
         resolveRequestProxy(cfg, id, usableCredentials[keyIndex]).upstreamProxyUrl,
       );
     }
-    if (result?.status === 429 && limitedKey && usableCredentials.length > 1) {
-      usableCredentials = usableCredentials.filter((entry) => entry.apiKey !== limitedKey);
+    if (result?.status === 429) {
+      rateLimited = true;
+      retryAfterSeconds = Math.max(retryAfterSeconds, id === "pollinations" ? 5 : 3);
+      if (limitedKey && usableCredentials.length > 1) {
+        usableCredentials = usableCredentials.filter((entry) => entry.apiKey !== limitedKey);
+      }
     }
     return result!;
   };
@@ -2040,11 +2059,16 @@ adminRouter.post("/providers/:id/test-models", async (c) => {
       const send = (payload: unknown) => controller.enqueue(encoder.encode(`${JSON.stringify(payload)}\n`));
       send({ type: "start", total: targetModels.length, skipped: skipped.length });
       let next = 0;
+      const deferred: string[] = [];
       const worker = async () => {
         for (;;) {
           const index = next++;
           if (index >= targetModels.length) return;
           const model = targetModels[index];
+          if (rateLimited || subrequestsUsed >= MAX_TEST_SUBREQUESTS_PER_INVOCATION) {
+            deferred.push(model);
+            continue;
+          }
           try {
             const result = await testOne(model);
             send({ type: "result", result });
@@ -2066,7 +2090,12 @@ adminRouter.post("/providers/:id/test-models", async (c) => {
       };
       try {
         await Promise.all(Array.from({ length: concurrency }, () => worker()));
-        send({ type: "done", skipped });
+        const remaining = [...deferred, ...skipped];
+        send({
+          type: "done",
+          skipped: remaining,
+          ...(rateLimited ? { rateLimited: true, retryAfter: retryAfterSeconds } : {}),
+        });
       } catch (err: unknown) {
         send({ type: "error", error: err instanceof Error ? err.message : String(err) });
       } finally {

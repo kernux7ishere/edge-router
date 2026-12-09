@@ -114,6 +114,8 @@ export default function ProviderDetailPage({
   } | null>(null);
   const [testing, setTesting] = useState(false);
   const [testingModelId, setTestingModelId] = useState<string | null>(null);
+  const [testProgress, setTestProgress] = useState<{ tested: number; total: number; skippedFresh: number } | null>(null);
+  const [notTestedModels, setNotTestedModels] = useState<Set<string>>(new Set());
   // Seeded from localStorage: a test result survives a reload, with its age.
   const [testResults, setTestResults] = useState<Record<string, ModelTestResult>>(() => loadStoredModelTests());
   const [disableFailedOpen, setDisableFailedOpen] = useState(false);
@@ -230,10 +232,12 @@ export default function ProviderDetailPage({
   // later `const` here is a TDZ crash that unmounts the whole dashboard.
   const modelMeta = config?.modelMeta || {};
   /**
-   * Test Models sends a chat completion; a provider entry whose kind cannot be
-   * exercised by it is shown as "not tested" instead of a fake failure.
+   * Test Models exercises chat completions and moderation guards; any other
+   * kind (embedding/image/decision/rerank) is shown as "not tested" instead of
+   * a fake failure.
    */
-  const supportsKind = (p: ProviderItem, kind: number) => kind === KIND_BITS.chat;
+  const supportsKind = (_p: ProviderItem, kind: number) =>
+    kind === KIND_BITS.chat || kind === KIND_BITS.moderation;
   const metaFor = (providerIdForKey: string, modelId: string) =>
     decodeMeta(modelMeta[canonLookupKey(providerIdForKey, modelId)]);
 
@@ -575,76 +579,202 @@ export default function ProviderDetailPage({
     }
   };
 
+  const MODEL_TEST_FRESH_TTL_MS = 6 * 60 * 60 * 1000;
+
   const handleTestModels = async (requested?: string[]) => {
     if (!provider) return;
-    // Test Models sends a chat completion: never send an embedding/decision/
-    // image row (rows without meta stay testable).
-    const modelsToTest = requested
+    // Test Models exercises chat + moderation rows (and unclassified rows):
+    // never send embedding/decision/image rows.
+    const explicitModels = requested
       ? testableModels(requested, provider.id, metaFor)
       : undefined;
-    if (requested?.length && modelsToTest && modelsToTest.length === 0) {
+    if (requested?.length && explicitModels && explicitModels.length === 0) {
       notify("info", t("providers.kindNotTested"));
       return;
     }
-    const singleModel = modelsToTest?.length === 1 ? modelsToTest[0] : null;
+
+    // For "Test all", filter to testable enabled models and skip those that
+    // already passed within the 6h TTL (unless every model is fresh, in which
+    // case re-test all so clicking the button always runs).
+    let initialModels: string[] | undefined = explicitModels;
+    let skippedFresh = 0;
+    if (!requested) {
+      const enabledModels = (provider.allModels || provider.models || []).filter(
+        (m) => modelStates[`${provider.id}/${m}`]?.enabled !== false,
+      );
+      const testableAll = testableModels(enabledModels, provider.id, metaFor);
+      if (testableAll.length > 0) {
+        const now = Date.now();
+        const stale = testableAll.filter((m) => {
+          const prev = testResults[m];
+          return !(prev?.success && prev.testedAt && now - prev.testedAt < MODEL_TEST_FRESH_TTL_MS);
+        });
+        if (stale.length > 0 && stale.length < testableAll.length) {
+          skippedFresh = testableAll.length - stale.length;
+          initialModels = stale;
+        } else {
+          initialModels = testableAll;
+        }
+      }
+    }
+
+    const singleModel = initialModels?.length === 1 ? initialModels[0] : null;
     if (singleModel) setTestingModelId(singleModel);
     else setTesting(true);
+
     let okCount = 0;
     let tested = 0;
-    let expected = modelsToTest?.length ?? 0;
+    let expected = initialModels?.length ?? 0;
+    let notTestedCount = 0;
+    if (!singleModel) {
+      setTestProgress(expected > 0 ? { tested: 0, total: expected, skippedFresh } : null);
+      setNotTestedModels(new Set());
+    } else {
+      setNotTestedModels((prev) => {
+        if (!prev.has(singleModel)) return prev;
+        const next = new Set(prev);
+        next.delete(singleModel);
+        return next;
+      });
+    }
+
     try {
-      // A Worker invocation reaches only ~50 subrequests: the endpoint tests
-      // ≤40 models per call and returns the rest as `skipped`, so walk the
-      // queue here and show "tested X of N". Each call streams one result per
-      // line, so a row's badge appears the moment its model finishes.
+      // A Worker invocation allows ~50 subrequests: the endpoint tests ≤40
+      // models per call and returns the rest as `skipped`. Walk the queue
+      // sequentially, show live "Tested X / N" progress, retry a failed batch
+      // once, and mark any still-unreached models as "not tested".
       const endpoint = `/api/admin/providers/${encodeURIComponent(provider.id)}/test-models`;
-      type Item = { type: string; total?: number; skipped?: string[]; result?: ModelTestResult };
-      const onItem = (item: Item) => {
-        if (item.type === "done" && item.skipped?.length) pending.push(...item.skipped);
-        if (item.type === "result" && item.result) {
-          const result = item.result;
-          tested += 1;
-          if (result.success) okCount += 1;
-          saveStoredModelTest(result);
-          setTestResults((prev) => ({ ...prev, [result.model]: result }));
-        }
+      type Item = {
+        type: string;
+        total?: number;
+        skipped?: number | string[];
+        rateLimited?: boolean;
+        retryAfter?: number;
+        result?: ModelTestResult;
       };
-      const pending: string[] = [];
-      if (requested) {
-        // Explicit selection (chat rows only): pass it in one call; the server
-        // returns the rest as `skipped`, which is drained below.
-        await apiFetchNdjson<Item>(endpoint, { method: "POST", body: JSON.stringify({ models: modelsToTest }) }, onItem);
-      } else {
-        // "Test all": the first call discovers the list and returns the remainder.
-        await apiFetchNdjson<Item>(endpoint, { method: "POST", body: JSON.stringify({}) }, (item) => {
-          if (item.type === "start") expected = (item.total ?? 0) + (item.skipped?.length ?? 0);
-          onItem(item);
-        });
+
+      const pending: string[] = initialModels ? [...initialModels] : [];
+      const seenResult = new Set<string>();
+
+      const runBatch = async (batchModels?: string[]): Promise<{ rateLimited: boolean; retryAfter: number }> => {
+        const received = new Set<string>();
+        let batchRateLimited = false;
+        let batchRetryAfter = 0;
+
+        const onItem = (item: Item) => {
+          if (item.type === "start") {
+            const skippedCount =
+              typeof item.skipped === "number"
+                ? item.skipped
+                : Array.isArray(item.skipped)
+                  ? item.skipped.length
+                  : 0;
+            if (!batchModels) {
+              expected = Math.max(expected, (item.total ?? 0) + skippedCount);
+            }
+            if (!singleModel && expected > 0) {
+              setTestProgress({ tested, total: expected, skippedFresh });
+            }
+          }
+          if (item.type === "done") {
+            if (Array.isArray(item.skipped) && item.skipped.length > 0) {
+              const queued = new Set(pending);
+              for (const m of item.skipped) {
+                if (!seenResult.has(m) && !queued.has(m)) {
+                  pending.push(m);
+                  queued.add(m);
+                }
+              }
+            }
+            if (item.rateLimited) {
+              batchRateLimited = true;
+              batchRetryAfter = Math.max(batchRetryAfter, item.retryAfter ?? 3);
+            }
+          }
+          if (item.type === "result" && item.result) {
+            const result = item.result;
+            received.add(result.model);
+            if (!seenResult.has(result.model)) {
+              seenResult.add(result.model);
+              tested += 1;
+              if (result.success) okCount += 1;
+            }
+            saveStoredModelTest(result);
+            setTestResults((prev) => ({ ...prev, [result.model]: result }));
+            setNotTestedModels((prev) => {
+              if (!prev.has(result.model)) return prev;
+              const next = new Set(prev);
+              next.delete(result.model);
+              return next;
+            });
+            if (!singleModel && expected > 0) {
+              setTestProgress({ tested, total: expected, skippedFresh });
+            }
+          }
+        };
+
+        const body = batchModels ? { models: batchModels } : {};
+        try {
+          await apiFetchNdjson<Item>(endpoint, { method: "POST", body: JSON.stringify(body) }, onItem);
+        } catch (err) {
+          // Retry the remaining untested models of this batch once before
+          // marking them "not tested" (distinct from a real model failure).
+          const remaining = batchModels ? batchModels.filter((m) => !received.has(m)) : undefined;
+          if (!remaining || remaining.length === 0) throw err;
+          try {
+            await apiFetchNdjson<Item>(
+              endpoint,
+              { method: "POST", body: JSON.stringify({ models: remaining }) },
+              onItem,
+            );
+          } catch {
+            const stillUntested = remaining.filter((m) => !received.has(m));
+            if (stillUntested.length > 0) {
+              notTestedCount += stillUntested.length;
+              setNotTestedModels((prev) => {
+                const next = new Set(prev);
+                for (const m of stillUntested) next.add(m);
+                return next;
+              });
+            }
+          }
+        }
+        return { rateLimited: batchRateLimited, retryAfter: batchRetryAfter };
+      };
+
+      if (!initialModels) {
+        const first = await runBatch(undefined);
+        if (first.rateLimited && pending.length > 0) {
+          await new Promise((r) => setTimeout(r, Math.min(Math.max(first.retryAfter, 1), 15) * 1000));
+        }
       }
-      // Keep draining what the server handed back, 40 at a time (its own cap).
+
       while (pending.length > 0) {
         const batch = pending.splice(0, 40);
-        await apiFetchNdjson<Item>(
-          endpoint,
-          { method: "POST", body: JSON.stringify({ models: batch }) },
-          (item) => {
-            if (item.type === "start") expected += item.skipped?.length ?? 0;
-            onItem(item);
-          },
-        );
+        const batchOutcome = await runBatch(batch);
+        if (batchOutcome.rateLimited && pending.length > 0) {
+          await new Promise((r) => setTimeout(r, Math.min(Math.max(batchOutcome.retryAfter, 1), 15) * 1000));
+        }
       }
+
       const testedLabel = expected > tested ? `${tested} of ${expected}` : String(tested);
-      const summary = `Tested ${testedLabel} model(s): ${okCount} passed`;
+      const extras: string[] = [];
+      if (skippedFresh > 0) extras.push(`${skippedFresh} cached OK`);
+      if (notTestedCount > 0) extras.push(`${notTestedCount} not tested`);
+      const suffix = extras.length > 0 ? ` (${extras.join(", ")})` : "";
+      const summary = `Tested ${testedLabel} model(s): ${okCount} passed${suffix}`;
       // P2-1: a run where nothing passed is not a success. All failed → error,
       // some failed → warning, everything passed → success.
       if (tested > 0 && okCount === 0) notify("error", summary);
       else if (okCount < tested) notify("warning", summary);
+      else if (notTestedCount > 0) notify("warning", summary);
       else notify("success", summary);
     } catch (err: any) {
       notify("error", err.message || "Model test failed");
     } finally {
       setTesting(false);
       setTestingModelId(null);
+      setTestProgress(null);
     }
   };
 
@@ -2073,7 +2203,9 @@ export default function ProviderDetailPage({
                 onClick={() => handleTestModels()}
                 loading={testing}
               >
-                {t("providers.testModels")}
+                {testing && testProgress
+                  ? `Tested ${testProgress.tested} / ${testProgress.total}`
+                  : t("providers.testModels")}
               </Button>
               {failedModelsForDisable.qualifying.length > 0 && (
                 <Button
@@ -2260,11 +2392,15 @@ export default function ProviderDetailPage({
                             </span>
                           </button>
                         )}
-                        {tr && (
+                        {tr ? (
                           <Badge variant={tr.success ? "success" : "error"} size="sm">
                             {tr.success ? `${tr.latency_ms}ms` : `${tr.status} ${tr.classification}`}
                           </Badge>
-                        )}
+                        ) : notTestedModels.has(m) ? (
+                          <Badge variant="warning" size="sm">
+                            not tested
+                          </Badge>
+                        ) : null}
                       </div>
                       {tr?.output && (
                         <p className="text-[11px] text-text-muted truncate mt-0.5" title={tr.output}>{tr.output}</p>
@@ -2280,7 +2416,7 @@ export default function ProviderDetailPage({
                               classification: tr?.classification,
                               retryable: tr?.retryable,
                               message: testError.message,
-                              upstream: testError.hasDetails ? testError.details : undefined,
+                              upstream: testError.hasDetails ? testError.details : tr?.upstream || undefined,
                               at: tr?.testedAt,
                             }}
                           />
@@ -2449,6 +2585,7 @@ export default function ProviderDetailPage({
                   ["tts", KIND_BITS.tts],
                   ["decision", KIND_BITS.decision],
                   ["rerank", KIND_BITS.rerank],
+                  ["moderation", KIND_BITS.moderation],
                   ["not routable", 0],
                 ] as const
               ).map(([label, value]) => (

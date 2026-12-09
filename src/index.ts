@@ -14,7 +14,7 @@ import {
 } from "./oauth/providers";
 import { applyContextCompression } from "./compression/pipeline";
 import { applyModalityBridge, ModalityGateError } from "./modality/bridge";
-import { dispatchWithCascade, isRequestModelAllowed } from "./routing/cascade";
+import { dispatchWithCascade, isRequestModelAllowed, recordRequestUsage } from "./routing/cascade";
 import { getProviderCredentials } from "./routing/keyPool";
 import { normalizeProviderId } from "./config/providerAliases";
 import { envHasUsableCredential, KEYLESS_PROVIDERS as KEYLESS_PROVIDER_IDS } from "./routing/credentialHealth";
@@ -42,7 +42,7 @@ import { resolveAntigravityEgress } from "./config/antigravityEgress";
 import { executeMcpTool, handleMcpSse, MCP_TOOLS_LIST } from "./mcp/server";
 import { adminRouter } from "./admin/routes";
 import { getSearchProviderDefinition } from "./config/searchProviders";
-import { guardApiRequest, handleRoutedRequest } from "./models/readPath";
+import { guardApiRequest, handleRoutedRequest, stripRoutingFields } from "./models/readPath";
 import { handleDecisions } from "./decisions/route";
 import { handleModerations } from "./moderation/route";
 import {
@@ -894,6 +894,99 @@ app.post("/v1/moderations", async (c) => handleModerations(c as never));
 // POST /v1/decisions — the single decision endpoint (clef-omni + any other
 // decision model through its compiled route). `/v1/decide` was removed.
 app.post("/v1/decisions", async (c) => handleDecisions(c as never));
+
+// POST /v1/rerank — compiled routes answer in the `/v1/*` middleware above;
+// this fallback handles uncompiled Workers AI rerankers directly and ensures
+// invalid/unknown rerank calls return structured JSON instead of SPA HTML.
+app.post("/v1/rerank", async (c) => {
+  let body: Record<string, unknown>;
+  try {
+    const parsed: unknown = await c.req.json();
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      return c.json(
+        { error: { message: "Request body must be a JSON object", type: "invalid_request_error", classification: "invalid_request", retryable: false } },
+        400,
+      );
+    }
+    body = parsed as Record<string, unknown>;
+  } catch {
+    return c.json(
+      { error: { message: "Invalid JSON body", type: "invalid_request_error", classification: "invalid_request", retryable: false } },
+      400,
+    );
+  }
+  const model = typeof body.model === "string" ? body.model.trim() : "";
+  if (!model) {
+    return c.json(
+      { error: { message: "Field 'model' is required.", type: "invalid_request_error", classification: "invalid_request", retryable: false } },
+      400,
+    );
+  }
+  const refused = await guardApiRequest(c, model);
+  if (refused) return refused;
+
+  if ((classifyModel({ name: model }).kind & KIND.RERANK) === 0) {
+    return c.json(
+      {
+        error: {
+          message: `Model '${model}' is not a rerank model.`,
+          type: "invalid_request_error",
+          classification: "model_not_supported",
+          retryable: false,
+        },
+      },
+      400,
+    );
+  }
+
+  const stripped = model.replace(/^cloudflare-ai\//i, "").replace(/^cf\//i, "");
+  if (stripped.startsWith("@cf/") || /^cloudflare-ai\//i.test(model)) {
+    if (!c.env.AI) {
+      return c.json(
+        {
+          error: {
+            message: "Cloudflare Workers AI binding (env.AI) is missing.",
+            type: "api_error",
+            classification: "unavailable",
+            retryable: true,
+          },
+        },
+        503,
+      );
+    }
+    try {
+      const output = await c.env.AI.run(stripped as never, stripRoutingFields(body) as never);
+      recordRequestUsage(c.env, c.get("principal"), "cloudflare-ai", 0, 0, safeExecutionCtx(c));
+      return c.json(output as Record<string, unknown>, 200, { "X-EdgeRouter-Model": model });
+    } catch (err: unknown) {
+      const detail = err instanceof Error ? err.message : String(err);
+      return c.json(
+        {
+          error: {
+            message: `Workers AI rerank model '${stripped}' failed: ${detail}`,
+            type: "api_error",
+            classification: "other_error",
+            retryable: false,
+            upstream: detail,
+          },
+        },
+        502,
+      );
+    }
+  }
+
+  return c.json(
+    {
+      error: {
+        message: `No compiled route found for rerank model '${model}'. Sync models or specify a Workers AI rerank model.`,
+        type: "invalid_request_error",
+        classification: "model_not_found",
+        retryable: false,
+      },
+    },
+    404,
+  );
+});
 
 /**
  * Images/audio predate the cascade and never saw the principal: gate them like

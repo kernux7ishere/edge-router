@@ -77,6 +77,12 @@ const GATEWAY_ENDPOINTS: Array<{
     iconClass: "bg-amber-500/10 text-amber-500",
   },
   {
+    label: "Moderations",
+    path: "/v1/moderations",
+    icon: "shield",
+    iconClass: "bg-orange-500/10 text-orange-500",
+  },
+  {
     label: "MCP SSE",
     path: "/api/mcp/sse",
     icon: "hub",
@@ -203,10 +209,17 @@ export default function EndpointPage() {
   const loadAll = async (options: { fresh?: boolean } = {}) => {
     setLoading(true);
     const q = options.fresh ? "?fresh=1" : "";
-    const keysPromise = apiFetch<{ keys: ApiKeyItem[] }>(`/api/admin/virtual-keys${q}`).then((r) => {
-      setKeys(r.keys || []);
-      return r;
-    });
+    const keysPromise = apiFetch<{ keys: ApiKeyItem[] }>(`/api/admin/virtual-keys${q}`)
+      .then((r) => {
+        setKeys(r.keys || []);
+        setLoadErrors((prev) => ({ ...prev, keys: undefined }));
+        return r;
+      })
+      .finally(() => {
+        // Clear the keys spinner as soon as `/virtual-keys` resolves instead of
+        // waiting on `/config` + `/combos`.
+        setLoading(false);
+      });
     const cfgPromise = apiFetch<AdminConfigResponse>("/api/admin/config").then((r) => {
       setProviders(r.providers || []);
       return r;
@@ -230,21 +243,26 @@ export default function EndpointPage() {
       notify("warning", auxMessage);
     }
     setLoadErrors(errors);
-    setLoading(false);
   };
 
   /**
    * After a mutation: read fresh (not the cached copy) and, if the change is
    * not visible yet, retry for a short bounded time instead of trusting one
-   * possibly-stale reload.
+   * possibly-stale reload. Avoids overwriting optimistic UI state with stale
+   * reads while KV converges.
    */
   const reloadUntil = async (visible: (keys: ApiKeyItem[]) => boolean, timeoutMs = 8_000) => {
     const started = Date.now();
     for (;;) {
       const res = await apiFetch<{ keys: ApiKeyItem[] }>(`/api/admin/virtual-keys?fresh=1`);
-      const keys = res.keys || [];
-      setKeys(keys);
-      if (visible(keys) || Date.now() - started > timeoutMs) return keys;
+      const freshKeys = res.keys || [];
+      if (visible(freshKeys)) {
+        setKeys(freshKeys);
+        return freshKeys;
+      }
+      if (Date.now() - started > timeoutMs) {
+        return freshKeys;
+      }
       await new Promise((r) => setTimeout(r, 400));
     }
   };
@@ -367,18 +385,37 @@ export default function EndpointPage() {
     setSaving(true);
     try {
       if (editingKey) {
-        await apiFetch(`/api/admin/virtual-keys/${encodeURIComponent(editingKey.id)}`, {
-          method: "PATCH",
-          body: JSON.stringify({
-            name: formName.trim() || editingKey.name,
-            rpmLimit: rpmLimit ?? null,
-            dailyBudgetUsd: dailyBudgetUsd ?? null,
-            monthlyBudgetUsd: monthlyBudgetUsd ?? null,
-            restricted: formRestricted,
-            allowedModels,
-          }),
-        });
+        const nextName = formName.trim() || editingKey.name;
+        const res = await apiFetch<{ ok: boolean; key?: ApiKeyItem }>(
+          `/api/admin/virtual-keys/${encodeURIComponent(editingKey.id)}`,
+          {
+            method: "PATCH",
+            body: JSON.stringify({
+              name: nextName,
+              rpmLimit: rpmLimit ?? null,
+              dailyBudgetUsd: dailyBudgetUsd ?? null,
+              monthlyBudgetUsd: monthlyBudgetUsd ?? null,
+              restricted: formRestricted,
+              allowedModels,
+            }),
+          },
+        );
+        const updated = res.key;
+        if (updated) {
+          setKeys((prev) => prev.map((k) => (k.id === updated.id ? { ...k, ...updated } : k)));
+        }
+        setModalOpen(false);
+        setConfirmEmptyAllowlist(false);
         notify("success", "API key updated");
+        await reloadUntil((list) => {
+          const found = list.find((k) => k.id === editingKey.id);
+          return Boolean(
+            found &&
+              found.name === nextName &&
+              Boolean(found.restricted) === formRestricted &&
+              (found.allowedModels || []).join(",") === allowedModels.join(","),
+          );
+        });
       } else {
         const res = await apiFetch<{ ok: boolean; key: ApiKeyItem }>("/api/admin/virtual-keys", {
           method: "POST",
@@ -394,11 +431,18 @@ export default function EndpointPage() {
         if (res.key?.key) {
           setRevealedKey(res.key.key);
         }
+        if (res.key) {
+          setKeys((prev) => [...prev.filter((k) => k.id !== res.key.id), res.key]);
+        }
+        setModalOpen(false);
+        setConfirmEmptyAllowlist(false);
         notify("success", "API key created");
+        if (res.key?.id) {
+          await reloadUntil((list) => list.some((k) => k.id === res.key.id));
+        } else {
+          await loadAll({ fresh: true });
+        }
       }
-      setModalOpen(false);
-      setConfirmEmptyAllowlist(false);
-      await loadAll();
     } catch (err: any) {
       notify("error", err.message || "Failed to save API key");
     } finally {
@@ -422,19 +466,21 @@ export default function EndpointPage() {
 
   const handleDeleteKey = async () => {
     if (!deleteTarget) return;
+    const targetId = deleteTarget.id;
     setDeleting(true);
     try {
-      await apiFetch(`/api/admin/virtual-keys/${encodeURIComponent(deleteTarget.id)}`, {
+      await apiFetch(`/api/admin/virtual-keys/${encodeURIComponent(targetId)}`, {
         method: "DELETE",
       });
+      setKeys((prev) => prev.filter((k) => k.id !== targetId));
       setVisibleKeys((prev) => {
         const next = new Set(prev);
-        next.delete(deleteTarget.id);
+        next.delete(targetId);
         return next;
       });
       setDeleteTarget(null);
       notify("success", "API key deleted");
-      await reloadUntil((keys) => !keys.some((k) => k.id === deleteTarget.id));
+      await reloadUntil((keys) => !keys.some((k) => k.id === targetId));
     } catch (err: any) {
       notify("error", err.message || "Failed to delete key");
     } finally {
