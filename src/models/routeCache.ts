@@ -302,6 +302,9 @@ async function membershipsFor(
       const list = out.get(id);
       if (!list) out.set(id, [kind]);
       else if (!list.includes(kind)) list.push(kind);
+      // An entry that lives in `all` is a chat model: reachable through
+      // /v1/chat/completions whether or not the derived `chat` list exists.
+      if (kind === "all" && !list?.includes("chat")) list?.push("chat");
     }
   }
   return out;
