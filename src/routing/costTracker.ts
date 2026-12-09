@@ -123,7 +123,21 @@ async function readUsageTotal(
   // runtimes) simply sees the canonical key.
   const names = new Set<string>();
   for (const prefix of prefixes) {
-    names.add(prefix.replace(/:$/, ""));
+    const base = prefix.replace(/:$/, "");
+    names.add(base);
+    // Shard names the writer recorded in a stable pointer (reliable `get`),
+    // because `list` can lag across colos.
+    try {
+      const pointer = await kv.get(shardPointerKey(base));
+      if (pointer) {
+        const parsed = JSON.parse(pointer) as unknown;
+        for (const name of Array.isArray(parsed) ? parsed : []) {
+          if (typeof name === "string" && name.startsWith(prefix.replace(/:$/, ""))) names.add(name);
+        }
+      }
+    } catch {
+      // No pointer: fall back to the list result.
+    }
     try {
       const listed = await kv.list({ prefix, pagination: undefined } as never);
       for (const key of listed.keys ?? []) {
@@ -387,6 +401,11 @@ async function flushUsage(
   const ttl = periodType === "day" ? 35 * 86400 : 90 * 86400;
   try {
     await kv.put(key, JSON.stringify(record), { expirationTtl: ttl });
+    // `kv.list` is eventually consistent (worse than `get`), so a reader on
+    // another colo may not discover this shard. A stable pointer key names it,
+    // and `get` of a known key is reliable: the reader unions the pointer with
+    // whatever `list` returns.
+    await noteShardPointer(kv, key, periodType);
   } catch (err) {
     // A rejected TTL must not lose the record: write it without one.
     usageErrors.set(`${key}`, { at: Date.now(), message: err instanceof Error ? `${err.name}: ${err.message}` : String(err) });
@@ -424,6 +443,41 @@ export async function inspectUsage(
     };
   }
   return out;
+}
+
+/**
+ * Shard pointer: a stable key holding every shard name written for
+ * `<base>` (e.g. `usageptr:usage:master:day:2026-12-09`).
+ *
+ * KV `list` is eventually consistent per colo, so a reader can miss a shard
+ * that `get` would return. The writer therefore also records the name under a
+ * fixed key; readers `get` that key (reliable) and fall back to `list`.
+ */
+function shardPointerKey(base: string): string {
+  return `usageptr:${base}`;
+}
+
+const SHARD_POINTER_MAX = 200;
+
+async function noteShardPointer(kv: KVNamespace, shardKey: string, periodType: string): Promise<void> {
+  const base = shardKey.includes(":") ? shardKey.slice(0, shardKey.lastIndexOf(":")) : shardKey;
+  const pointerKey = shardPointerKey(base);
+  let names: string[] = [];
+  try {
+    const raw = await kv.get(pointerKey);
+    if (raw) {
+      const parsed = JSON.parse(raw) as unknown;
+      if (Array.isArray(parsed)) names = parsed.filter((x): x is string => typeof x === "string");
+    }
+  } catch {
+    names = [];
+  }
+  if (names.includes(shardKey)) return;
+  names.push(shardKey);
+  if (names.length > SHARD_POINTER_MAX) names = names.slice(-SHARD_POINTER_MAX);
+  await kv.put(pointerKey, JSON.stringify(names), {
+    expirationTtl: periodType === "day" ? 35 * 86400 : 90 * 86400,
+  });
 }
 
 /**

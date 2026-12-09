@@ -101,3 +101,25 @@ describe("a real chat through a custom provider", () => {
     expect(usageKeys, `keys: ${usageKeys.join(" | ")}`).toContainEqual(expect.stringMatching(/^usage:master:day:/));
   });
 });
+
+describe("a shard KV list cannot see is still read", () => {
+  it("uses the writer's shard pointer when list lags", async () => {
+    const { store, kv } = memoryKv();
+    const writer = await import("@/routing/costTracker");
+    writer.resetUsageThrottle();
+    await writer.recordUsage(envOf(kv), { kind: "master", id: "master" } as never, "groq", 12, 3);
+    // Simulate a remote colo whose `list` has not caught up: hide the shards
+    // from list while `get` still works.
+    const blind = {
+      get: (k: string | string[]) => (kv as any).get(k),
+      put: (kv as any).put,
+      delete: async () => {},
+      list: async () => ({ keys: [], list_complete: true, cursor: undefined }),
+    } as unknown as KVNamespace;
+    vi.resetModules();
+    const reader = await import("@/routing/costTracker");
+    const summary = await reader.getUsageSummary(envOf(blind), "master");
+    expect(summary.daily).toMatchObject({ requestCount: 1, promptTokens: 12, completionTokens: 3 });
+    void store;
+  });
+});
