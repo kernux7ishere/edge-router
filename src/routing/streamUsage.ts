@@ -149,6 +149,10 @@ export function meterSseUsage(source: Response, options: MeterSseUsageOptions): 
   const finish = () => {
     if (finished) return;
     finished = true;
+    // Normal end: tell the upstream we are done with it. This is a no-op on an
+    // already-closed body; `undefined` (not `reason`) avoids delivering an
+    // undefined rejection reason to the source reader.
+    void reader.cancel().catch(() => {});
     report();
     if (!reported) {
       // No usage on the stream: still one served request.

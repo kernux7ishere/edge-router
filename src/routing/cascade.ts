@@ -350,7 +350,15 @@ export async function authorizeApiRequest(
   return null;
 }
 
-/** Records spend for a request that does not go through the cascade. */
+/**
+ * Records spend for a request that does not go through the cascade.
+ *
+ * Hand `ctx` (the request's `waitUntil`) or `await` the returned promise: the
+ * callers in the compiled read path hand the write to an execution context, and
+ * must do it for the same reason the cascade awaits its own write — a pending
+ * promise that is not kept alive can be frozen with the isolate, leaving the
+ * usage record missing from the read until a later flush.
+ */
 export function recordRequestUsage(
   env: EnvBindings,
   principal: AuthPrincipal | null | undefined,
@@ -359,8 +367,8 @@ export function recordRequestUsage(
   completionTokens: number,
   ctx?: ExecutionContext,
   adminCfg?: AdminConfig,
-): void {
-  if (!principal) return;
+): Promise<void> {
+  if (!principal) return Promise.resolve();
   const usage = recordUsage(
     env,
     principal,
@@ -370,7 +378,7 @@ export function recordRequestUsage(
     ...(adminCfg ? pricedArgs(adminCfg, providerId) : ([null, undefined] as [null, undefined])),
   );
   if (ctx) ctx.waitUntil(usage);
-  else void usage;
+  return usage;
 }
 
 function sanitiseError(raw: string, provider: string, status: number): string {
@@ -389,6 +397,24 @@ function extractTokenUsage(body: any): { prompt: number; completion: number } {
     prompt: usage.prompt_tokens || usage.input_tokens || 0,
     completion: usage.completion_tokens || usage.output_tokens || 0,
   };
+}
+
+/**
+ * The provider a cache HIT was served by (for its price). The cache key is a
+ * hash of the request, so the provider is not stored: the cached body carries
+ * the upstream model id and is mapped back through the same candidates the
+ * first (miss) request used. An unknown answer falls back to the request model
+ * and costs 0.
+ */
+function cachedProviderId(request: ChatCompletionRequest, adminCfg: AdminConfig, body: any): string {
+  const upstreamModel = typeof body?.model === "string" ? body.model : "";
+  const model = request.model || "";
+  const candidates = resolveCandidates({ ...request, model }, adminCfg).candidates;
+  if (upstreamModel) {
+    const hit = candidates.find((c) => c.model === upstreamModel || c.model.endsWith(`/${upstreamModel}`));
+    if (hit) return hit.provider;
+  }
+  return candidates[0]?.provider ?? model;
 }
 
 /**
@@ -432,7 +458,30 @@ export async function dispatchWithCascade(
   }
 
   const cached = await getCachedResponse(request, rawBody);
-  if (cached) return cached;
+  if (cached) {
+    // A cache HIT is still a served request by this principal: it must count in
+    // usage/budgets, or a repeat chat would leave the count flat (the live
+    // "requestCount does not move" symptom for a deterministic request). The
+    // cached answer carries its original `usage` (the body is stored whole), so
+    // tokens and cost are recorded too; a body without it is one request.
+    if (principal) {
+      const hitBody = await cached
+        .clone()
+        .json()
+        .catch(() => null);
+      const hitUsage = hitBody ? extractTokenUsage(hitBody) : { prompt: 0, completion: 0 };
+      const hitProvider = cachedProviderId(request, adminCfg, hitBody);
+      await recordUsage(
+        env,
+        principal,
+        hitProvider,
+        hitUsage.prompt,
+        hitUsage.completion,
+        ...pricedArgs(adminCfg, hitProvider),
+      ).catch(() => {});
+    }
+    return cached;
+  }
 
   // A compiled route fixes the provider order (bare name = fallback group).
   // P0-3: the compiled order is principal-independent, so a restricted key
