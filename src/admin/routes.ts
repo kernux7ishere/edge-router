@@ -5,6 +5,7 @@ import {
   mutateAdminConfig,
   deleteCombo,
   getAdminConfigFresh,
+  peekStoredAdminConfig,
   waitForConfig,
   markVirtualKeyCreated,
   markVirtualKeyRevoked,
@@ -3084,10 +3085,28 @@ adminRouter.post("/combos", async (c) => {
   // first. Each start replays the check, so a retry cannot bypass it either.
   // Written from inside the mutation; the closure keeps its declared type.
   const conflictRef: { current: { name?: string } | null } = { current: null };
-  // The ONLY source of truth is the admin config the store maintains — the same
-  // one list and delete use. (Reading `admin:config` from KV directly here made
-  // the guard disagree with them: a key deleted through the store could linger
-  // in a KV copy and produce a 409 for a combo the list did not show.)
+  // The guard must see a combo written a heartbeat ago on another colo, so it
+  // consults the stored document directly as well as the store's copy. (List
+  // and delete still read the store: this is the *existence* check only, which
+  // failing closed is the safe direction for.)
+  const storedDoc = await peekStoredAdminConfig(c.env);
+  const storedExists = Boolean(storedDoc?.combos?.[id]);
+  if (storedExists && body.overwrite !== true) {
+    const existing = storedDoc!.combos[id];
+    return c.json(
+      {
+        error: {
+          message: `A combo named "${existing.name || id}" already exists (id "${id}").`,
+          type: "conflict",
+          code: "combo_exists",
+          id,
+          existingId: id,
+          overwriteAccepted: false,
+        },
+      },
+      409,
+    );
+  }
   const cfg = await mutateAdminConfig(
     c.env,
     (cfg) => {

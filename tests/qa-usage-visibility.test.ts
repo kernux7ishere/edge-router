@@ -274,12 +274,49 @@ describe("usage key layouts", () => {
         cursor: undefined,
       }),
     } as unknown as KVNamespace;
-    // History in the older layout (`<period>:<periodType>` third/fourth segment).
-    const legacy = JSON.stringify({ promptTokens: 9, completionTokens: 1, totalTokens: 10, estimatedCostUsd: 0.25, requestCount: 7, lastUpdated: 1 });
-    store.set(`usage:master:2026-12-09:day:iso1`, legacy);
+    // The EXACT key the live store holds (seen in GET ?debug=1):
+    // `usage:master:month:2026-12` — period before period type, no isolate.
+    const legacy = JSON.stringify({ promptTokens: 150, completionTokens: 2, totalTokens: 152, estimatedCostUsd: 0.000232, requestCount: 24, lastUpdated: 1 });
+    store.set(`usage:master:month:2026-12`, legacy);
     const { getUsageSummary, resetUsageThrottle } = await import("@/routing/costTracker");
     resetUsageThrottle();
     const summary = await getUsageSummary({ OMNI_CACHE: kv } as never, "master");
-    expect(summary.daily).toMatchObject({ requestCount: 7, promptTokens: 9 });
+    // The live history was stored under the month layout; it must be restored.
+    expect(summary.monthly).toMatchObject({ requestCount: 24, promptTokens: 150 });
+  });
+});
+
+describe("a rejected expirationTtl never loses the record", () => {
+  it("falls back to a no-TTL write and the count still lands", async () => {
+    const store = new Map<string, string>();
+    const kv = {
+      get: async (k: string | string[]) =>
+        Array.isArray(k) ? new Map(k.map((n) => [n, store.get(n) ?? null])) : (store.get(k) ?? null),
+      // KV rejects an oversized TTL the way the live platform did.
+      put: async (k: string, v: string, opts?: { expirationTtl?: number }) => {
+        if (opts?.expirationTtl && opts.expirationTtl > 100 * 86400) {
+          throw new Error("KV PUT failed: expirationTtl is too large");
+        }
+        store.set(k, v);
+      },
+      delete: async () => {},
+      list: async ({ prefix }: { prefix: string }) => ({
+        keys: [...store.keys()].filter((n) => n.startsWith(prefix)).map((name) => ({ name })),
+        list_complete: true,
+        cursor: undefined,
+      }),
+    } as unknown as KVNamespace;
+    const cost = await import("@/routing/costTracker");
+    cost.resetUsageThrottle();
+    const master = { kind: "master", id: "master" } as never;
+    await cost.recordUsage({ OMNI_CACHE: kv } as never, master, "groq", 5, 2);
+    // The record must be ON DISK: a swallowed rejection leaves the store empty,
+    // and only a *different* isolate (fresh module state, no floor) would then
+    // read 0 — which is exactly what live showed.
+    expect([...store.keys()].some((k) => k.startsWith("usage:master:day:"))).toBe(true);
+    vi.resetModules();
+    const fresh = await import("@/routing/costTracker");
+    const summary = await fresh.getUsageSummary({ OMNI_CACHE: kv } as never, "master");
+    expect(summary.daily).toMatchObject({ requestCount: 1, promptTokens: 5 });
   });
 });

@@ -44,9 +44,20 @@ function usageBaseKey(scope: string, periodType: "day" | "month", period: string
  * records the canonical layout alone would hide.
  */
 function legacyUsagePrefixes(scope: string, periodType: "day" | "month", period: string): string[] {
-  const canonical = `${usageBaseKey(scope, periodType, period)}:`;
-  const variants = [`usage:${scope}:${period}:`, `usage:${scope}:${period}:${periodType}:`];
-  return Array.from(new Set(variants)).filter((prefix) => prefix !== canonical && !prefix.startsWith(canonical));
+  const canonical = usageBaseKey(scope, periodType, period);
+  // Layouts seen in the live store and in earlier builds:
+  //   usage:<scope>:<periodType>:<period>[:<isolate>]   ← canonical (current)
+  //   usage:<scope>:<period>:<periodType>               ← e.g. usage:master:month:2026-12 (exact key)
+  //   usage:<scope>:<period>:<periodType>:<isolate>     ← same, sharded
+  //   usage:<scope>:<period>:<periodType>:…             ← prefix form
+  // Each returned entry is a PREFIX; an exact key is also matched by its own
+  // prefix, so the caller must list under it and include the bare key itself.
+  const variants = [
+    canonical + ":", // canonical shards (the reader adds the bare key too)
+    `usage:${scope}:${period}:${periodType}:`,
+    `usage:${scope}:${period}:${periodType}`,
+  ];
+  return Array.from(new Set(variants)).filter((prefix) => prefix !== canonical + ":");
 }
 
 /**
@@ -369,8 +380,18 @@ async function flushUsage(
   record.estimatedCostUsd += delta.estimatedCostUsd;
   record.requestCount += delta.requestCount;
   record.lastUpdated = Date.now();
-  const ttl = periodType === "day" ? 35 * 86400 : 400 * 86400;
-  await kv.put(key, JSON.stringify(record), { expirationTtl: ttl });
+  // KV rejects an `expirationTtl` above the platform bound; the monthly value
+  // used to be 400 days (34.5M seconds), which made EVERY monthly usage write
+  // throw — and the caller swallowed the error, so the count silently never
+  // moved (the live symptom). Keep well inside a safe bound.
+  const ttl = periodType === "day" ? 35 * 86400 : 90 * 86400;
+  try {
+    await kv.put(key, JSON.stringify(record), { expirationTtl: ttl });
+  } catch (err) {
+    // A rejected TTL must not lose the record: write it without one.
+    usageErrors.set(`${key}`, { at: Date.now(), message: err instanceof Error ? `${err.name}: ${err.message}` : String(err) });
+    await kv.put(key, JSON.stringify(record));
+  }
 }
 
 /**
@@ -396,6 +417,7 @@ export async function inspectUsage(
       total,
       // What this isolate itself has written for the period (the read floor).
       ownFloor: ownUsageFor(principalId, periodType, period),
+      lastWriteError: lastUsageError(principalId, periodType),
       prefixesConsulted: detail.prefixes,
       keysFound: detail.keys,
       perKey: detail.perKey,
@@ -442,11 +464,27 @@ async function writePending(
     await flushUsage(kv, usageShardKey(scope, periodType, bucket), periodType, delta);
     noteOwnUsage(scope, periodType, bucket, delta);
     state.lastWrite = Date.now();
-  } catch {
-    // Failed write: put the delta back so the next flush retries it.
+  } catch (err) {
+    // Failed write: put the delta back so the next flush retries it, and keep
+    // the reason visible to `?debug=1` (a silently swallowed KV error is
+    // indistinguishable from "the count did not change").
+    recordUsageError(scope, periodType, err);
     addPending(state.pending, delta);
     state.lastWrite = 0;
   }
+}
+
+/** Last usage write failure per `<scope>:<periodType>` (diagnostic only). */
+const usageErrors = new Map<string, { at: number; message: string }>();
+function recordUsageError(scope: string, periodType: string, err: unknown): void {
+  usageErrors.set(`${scope}:${periodType}`, {
+    at: Date.now(),
+    message: err instanceof Error ? `${err.name}: ${err.message}` : String(err),
+  });
+}
+/** Exposes the last write failure (diagnostic; never used for control flow). */
+export function lastUsageError(scope: string, periodType: string): { at: number; message: string } | null {
+  return usageErrors.get(`${scope}:${periodType}`) ?? null;
 }
 
 async function addUsage(

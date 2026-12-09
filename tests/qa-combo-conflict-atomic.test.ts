@@ -88,3 +88,30 @@ describe("DELETE and create are verified on a fresh read", () => {
     expect(await create()).toBe(200);
   });
 });
+
+describe("the guard sees a combo written on another colo", () => {
+  it("409s when the stored document has the id but this isolate's cache does not", async () => {
+    const { env: e, data } = env();
+    const app = (await import("@/index")).default;
+    const { getAdminConfig, invalidateCache } = await import("@/admin/store");
+    // Prime this isolate's cache with a config that has no combos.
+    invalidateCache();
+    await getAdminConfig(e);
+    // Make sure a stored document exists (a read alone never writes one).
+    if (!data.get("admin:config")) {
+      data.set("admin:config", JSON.stringify({ version: 4, _seq: 1, virtualKeys: {}, combos: {}, providerStates: {} }));
+    }
+    // Another colo writes the combo straight to KV (cache stays empty).
+    const raw = JSON.parse(data.get("admin:config")!);
+    raw._seq = (raw._seq ?? 0) + 1;
+    raw.combos = { "cross-colo": { id: "cross-colo", name: "Cross", strategy: "priority", targets: [], enabled: true } };
+    data.set("admin:config", JSON.stringify(raw));
+    const res = await app.request(
+      "/api/admin/combos",
+      { method: "POST", headers: auth, body: JSON.stringify({ name: "cross-colo", targets: [] }) },
+      e,
+    );
+    expect(res.status).toBe(409);
+    expect(((await res.json()) as any).error.code).toBe("combo_exists");
+  });
+});

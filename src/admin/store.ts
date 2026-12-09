@@ -1001,6 +1001,27 @@ export async function waitForConfig(
   }
 }
 
+/**
+ * The stored config document exactly as KV currently holds it, bypassing both
+ * the isolate cache and any "newer-than-cache" rule.
+ *
+ * Used where a guard must reject a duplicate even when another colo wrote it a
+ * heartbeat ago: the cache can be older than KV, but this read never is (within
+ * KV's own consistency). `null` means "nothing stored" or unreadable.
+ */
+export async function peekStoredAdminConfig(env: EnvBindings): Promise<AdminConfig | null> {
+  const kv = env.OMNI_KEYS;
+  if (!kv) return null;
+  try {
+    const raw = await kv.get(KV_ADMIN_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<AdminConfig>;
+    return { ...DEFAULT_ADMIN_CONFIG, ...parsed, _seq: parsed._seq ?? 0 } as AdminConfig;
+  } catch {
+    return null;
+  }
+}
+
 export async function saveAdminConfig(env: EnvBindings, cfg: AdminConfig): Promise<void> {
   const kv = env.OMNI_KEYS;
   cfg = takePendingMigration(env, cfg);
