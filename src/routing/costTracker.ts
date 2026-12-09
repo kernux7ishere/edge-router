@@ -176,7 +176,18 @@ async function readUsageTotal(
   // A request answered by this isolate must be visible here at once, even if
   // KV has not replicated the shard to this colo's view yet. `max` keeps a
   // shard already included in the sum from being counted twice.
+  //
+  // Known limitation: `own` is THIS isolate's written total, so two colos can
+  // legitimately report different numbers while KV catches up (the stored sum
+  // misses shards the other colo wrote). The floor never lowers a value here,
+  // and `?debug=1` reports `ownFloor` and `keysFound` separately so the cause
+  // is visible rather than guessed.
   const own = ownUsageFor(scope, periodType, period);
+  if (own && typeof detail !== "undefined") {
+    // Provenance for the diagnostic: which part came from the floor.
+    (detail as UsageReadDetail & { floorApplied?: boolean }).floorApplied =
+      own.requestCount > record.requestCount;
+  }
   if (own) {
     record.promptTokens = Math.max(record.promptTokens, own.promptTokens);
     record.completionTokens = Math.max(record.completionTokens, own.completionTokens);
@@ -213,6 +224,33 @@ function getCurrentPeriods(): { day: string; month: string } {
 }
 
 /** Exact id, then common spellings: `agy` (alias), `River`, `river-ai`. */
+/**
+ * Published per-million prices for models that appear under several providers
+ * (a custom provider usually proxies one of them). Used only when neither an
+ * explicit price nor a provider price exists, so a custom provider saved
+ * without rates still records a realistic cost instead of silently $0.
+ *
+ * Sources: each provider's own price page (see the block at the top of
+ * src/config/providers.ts).
+ */
+const MODEL_PRICES: Array<{ match: RegExp; input: number; output: number }> = [
+  // DeepSeek-V4.1-Flash (deepseek / ollama 0.3-1.2; openrouter/hf 0.05-0.48).
+  { match: /deepseek-v4\.1-flash|deepseek-flash/i, input: 0.05, output: 0.48 },
+  { match: /deepseek-v4|deepseek-r1|deepseek-chat|deepseek-reasoner/i, input: 0.3, output: 1.2 },
+  // Gemini flash family.
+  { match: /gemini-[\d.]+-flash/i, input: 0.75, output: 3.75 },
+];
+
+/** The best known price for a model id (0 when nothing matches). */
+export function knownModelPrice(modelId: string): { input: number; output: number } | null {
+  const id = (modelId || "").trim();
+  if (!id) return null;
+  for (const entry of MODEL_PRICES) {
+    if (entry.match.test(id)) return { input: entry.input, output: entry.output };
+  }
+  return null;
+}
+
 function findProviderConfig(providerId: string) {
   const raw = (providerId || "").trim();
   if (!raw) return undefined;
@@ -696,9 +734,19 @@ export async function recordUsage(
   /** Prices of a custom provider stored in the admin config (P1-A7). */
   pricing?: Partial<ProviderPricing> | null,
   /** Usage bucket when it differs from the principal (e.g. the custom provider id). */
-  bucketKey?: string
+  bucketKey?: string,
+  /**
+   * The upstream model id. Used only when neither an explicit price nor a
+   * provider price exists: a custom provider saved without rates still records
+   * the published price of the model it proxies instead of $0.
+   */
+  modelId?: string,
 ): Promise<void> {
-  const cost = estimateCost(providerId, promptTokens, completionTokens, pricing);
+  const base = estimateCost(providerId, promptTokens, completionTokens, pricing);
+  const fallback = base > 0 ? null : knownModelPrice(modelId || "");
+  const cost = base > 0 || !fallback
+    ? base
+    : (promptTokens / 1_000_000) * fallback.input + (completionTokens / 1_000_000) * fallback.output;
   await addUsage(
     env,
     principal,
@@ -729,13 +777,19 @@ export async function recordStreamUsage(
   /** Prices of a custom provider stored in the admin config (P1-A7). */
   pricing?: Partial<ProviderPricing> | null,
   /** Usage bucket when it differs from the principal (e.g. the custom provider id). */
-  bucketKey?: string
+  bucketKey?: string,
+  /** Upstream model id: last-resort price lookup (see `recordUsage`). */
+  modelId?: string,
 ): Promise<void> {
   if (!principal) return;
   const observed = usage?.observed === true;
   const prompt = observed ? Math.max(0, Math.floor(Number(usage?.promptTokens) || 0)) : 0;
   const completion = observed ? Math.max(0, Math.floor(Number(usage?.completionTokens) || 0)) : 0;
-  const cost = observed ? estimateCost(providerId, prompt, completion, pricing) : 0;
+  const baseCost = observed ? estimateCost(providerId, prompt, completion, pricing) : 0;
+  const streamFallback = baseCost > 0 ? null : knownModelPrice(modelId || "");
+  const cost = streamFallback
+    ? (prompt / 1_000_000) * streamFallback.input + (completion / 1_000_000) * streamFallback.output
+    : baseCost;
   await addUsage(
     env,
     principal,
@@ -764,12 +818,14 @@ export function meterStreamResponse(
   pricing?: Partial<ProviderPricing> | null,
   /** Usage bucket when it differs from the principal (e.g. the custom provider id). */
   bucketKey?: string,
+  /** Upstream model id: last-resort price lookup (see `recordUsage`). */
+  modelId?: string,
 ): Response {
   if (!principal) return response;
   // The write starts at the end of the stream; `waitUntil` keeps the isolate
   // alive until it lands (`recordStreamUsage` now returns the real promise).
   const record = (summary: unknown) => {
-    const done = recordStreamUsage(env, principal, providerId, summary as never, pricing, bucketKey);
+    const done = recordStreamUsage(env, principal, providerId, summary as never, pricing, bucketKey, modelId);
     if (ctx) ctx.waitUntil(done);
     else void done;
   };

@@ -270,19 +270,25 @@ export function isRequestModelAllowed(
  * provider keeps its stored prices and its own bucket, the principal's budget
  * sums every custom bucket below (`checkBudget(..., [ids])`).
  */
-function pricedArgs(adminCfg: AdminConfig, providerId: string): [
+function pricedArgs(adminCfg: AdminConfig, providerId: string, modelId?: string): [
   { costPerMillionInput?: number; costPerMillionOutput?: number } | null,
+  string | undefined,
   string | undefined,
 ] {
   const cp = adminCfg.customProviders?.[normalizeProviderId(providerId)];
-  // Price a custom provider from its stored rates, but record the usage under
-  // the CALLER (no bucketKey): the row used to move to `usage:<provider>:…`,
-  // so the principal's own usage never saw the request at all (live: a chat
-  // through a custom provider left the master's day count empty).
-  if (!cp) return [null, undefined];
+  // Price a custom provider from its stored rates (when it has any), but record
+  // the usage under the CALLER (no bucketKey): the row used to move to
+  // `usage:<provider>:…`, so the principal's own usage never saw the request.
+  // A provider saved without rates yields 0 here; `modelId` lets `recordUsage`
+  // fall back to the model's published price instead of recording $0.
+  if (!cp) return [null, undefined, modelId];
+  const hasRates = (cp.costPerMillionInput ?? 0) > 0 || (cp.costPerMillionOutput ?? 0) > 0;
   return [
-    { costPerMillionInput: cp.costPerMillionInput, costPerMillionOutput: cp.costPerMillionOutput },
+    hasRates
+      ? { costPerMillionInput: cp.costPerMillionInput, costPerMillionOutput: cp.costPerMillionOutput }
+      : null,
     undefined,
+    modelId,
   ];
 }
 
@@ -380,7 +386,9 @@ export function recordRequestUsage(
     providerId,
     promptTokens,
     completionTokens,
-    ...(adminCfg ? pricedArgs(adminCfg, providerId) : ([null, undefined] as [null, undefined])),
+    ...(adminCfg
+      ? pricedArgs(adminCfg, providerId)
+      : ([null, undefined, undefined] as [null, undefined, undefined])),
   );
   if (ctx) ctx.waitUntil(usage);
   return usage;
@@ -711,7 +719,7 @@ export async function dispatchWithCascade(
 
               if (principal) {
                 const usage = extractTokenUsage(processed);
-                await recordUsage(env, principal, candidate.provider, usage.prompt, usage.completion, ...pricedArgs(adminCfg, candidate.provider));
+                await recordUsage(env, principal, candidate.provider, usage.prompt, usage.completion, ...pricedArgs(adminCfg, candidate.provider, candidate.model));
               }
 
               recordLatency();
@@ -748,7 +756,7 @@ export async function dispatchWithCascade(
               try {
                 const body = await cloned.json();
                 const usage = extractTokenUsage(body);
-                await recordUsage(env, principal!, candidate.provider, usage.prompt, usage.completion, ...pricedArgs(adminCfg, candidate.provider));
+                await recordUsage(env, principal!, candidate.provider, usage.prompt, usage.completion, ...pricedArgs(adminCfg, candidate.provider, candidate.model));
               } catch {
                 // A body that cannot be read is still one served request.
                 await recordUsage(env, principal!, candidate.provider, 0, 0, ...pricedArgs(adminCfg, candidate.provider)).catch(() => {});
@@ -771,7 +779,7 @@ export async function dispatchWithCascade(
           // tokens from its SSE `usage`, otherwise one request with unknown
           // tokens — so budgets/usage see stream traffic (the default).
           if (responseIsStream) {
-            return meterStreamResponse(env, principal, candidate.provider, response, ctx, ...pricedArgs(adminCfg, candidate.provider));
+            return meterStreamResponse(env, principal, candidate.provider, response, ctx, ...pricedArgs(adminCfg, candidate.provider, candidate.model));
           }
           const skipped = attempts.filter((a) => a.message === "Skipped: no usable credential");
           if (skipped.length > 0) {

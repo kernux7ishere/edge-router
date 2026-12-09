@@ -366,3 +366,24 @@ describe("usage summaries resolve virtual keys by their id", () => {
     void store;
   });
 });
+
+describe("a custom provider saved without rates records the model's known price", () => {
+  it("river/DeepSeek-V4.1-Flash costs more than 0", async () => {
+    const { store, kv } = cacheKv();
+    const env = makeEnv(kv);
+    resetUsageThrottle();
+    // No pricing argument at all: the provider has no stored rates.
+    await recordUsage(env, master, "river", 100, 50, null, undefined, "deepseek-ai/DeepSeek-V4.1-Flash");
+    const day = usageOf(store, "usage:master:day:2026-12-08");
+    expect(day!.estimatedCostUsd).toBeGreaterThan(0);
+    expect(day!.promptTokens).toBe(100);
+  });
+
+  it("an unknown model still records 0 rather than inventing a price", async () => {
+    const { store, kv } = cacheKv();
+    const env = makeEnv(kv);
+    resetUsageThrottle();
+    await recordUsage(env, master, "river", 100, 50, null, undefined, "totally-unknown-model");
+    expect(usageOf(store, "usage:master:day:2026-12-08")!.estimatedCostUsd).toBe(0);
+  });
+});
