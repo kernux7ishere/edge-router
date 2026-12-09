@@ -1,5 +1,5 @@
 import type { Context } from "hono";
-import { getAdminConfig, reloadAdminConfigKeys } from "./store";
+import { getAdminConfig, lookupNewVirtualKey, reloadAdminConfigKeys } from "./store";
 import { normalizeProviderId } from "@/config/providerAliases";
 import type { EnvBindings } from "@/types/provider";
 
@@ -168,6 +168,13 @@ export async function resolvePrincipal(
       cfg = fresh;
       const retried = principalForVirtualKey(cfg, token);
       if (retried) return retried;
+    }
+    // The key may be too new for this colo's config document: its per-key
+    // record propagates on its own, so a freshly issued key works on first use
+    // instead of answering 401 for the propagation window.
+    const fast = await lookupNewVirtualKey(c.env, token);
+    if (fast) {
+      return principalForVirtualKey({ virtualKeys: { [token]: fast } } as import("./store").AdminConfig, token);
     }
   }
 

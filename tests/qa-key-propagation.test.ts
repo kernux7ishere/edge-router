@@ -164,3 +164,45 @@ describe("auth is identical on every /v1 route (decisions 401 anomaly)", () => {
     void data;
   });
 });
+
+describe("a brand-new key resolves even when the config document is stale", () => {
+  it("uses the per-key record when the cached/config copy lacks the key", async () => {
+    const { env, data } = mockEnv();
+    const created = (await (await app.request(
+      "/api/admin/virtual-keys",
+      { method: "POST", headers: master, body: JSON.stringify({ name: "fresh", restricted: false, allowedModels: ["*"] }) },
+      env,
+    )).json()) as any;
+    const key = created.key.id as string;
+    // Simulate every colo still serving the pre-create config.
+    const raw = JSON.parse(data.get("admin:config")!);
+    delete raw.virtualKeys[key];
+    data.set("admin:config", JSON.stringify(raw));
+    invalidateCache();
+    vi.stubGlobal("fetch", async () => new Response(JSON.stringify({ choices: [] }), { headers: { "Content-Type": "application/json" } }));
+    const res = await app.request(
+      "/v1/chat/completions",
+      { method: "POST", headers: { Authorization: `Bearer ${key}`, "Content-Type": "application/json" }, body: JSON.stringify({ model: "groq/x", messages: [] }) },
+      env,
+    );
+    // Auth resolved (not 401) even with no trace of the key in the config.
+    expect(res.status).not.toBe(401);
+  });
+
+  it("a revoked key does not resolve through the fast record", async () => {
+    const { env } = mockEnv();
+    const created = (await (await app.request(
+      "/api/admin/virtual-keys",
+      { method: "POST", headers: master, body: JSON.stringify({ name: "gone", restricted: false, allowedModels: ["*"] }) },
+      env,
+    )).json()) as any;
+    const key = created.key.id as string;
+    await app.request(`/api/admin/virtual-keys/${key}`, { method: "DELETE", headers: master }, env);
+    const res = await app.request(
+      "/v1/chat/completions",
+      { method: "POST", headers: { Authorization: `Bearer ${key}`, "Content-Type": "application/json" }, body: JSON.stringify({ model: "groq/x", messages: [] }) },
+      env,
+    );
+    expect(res.status).toBe(401);
+  });
+});

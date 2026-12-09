@@ -4,6 +4,7 @@ import {
   getAdminConfig,
   mutateAdminConfig,
   deleteCombo,
+  markVirtualKeyCreated,
   markVirtualKeyRevoked,
   slugifyProviderId,
   appendProviderKeys,
@@ -2841,6 +2842,20 @@ adminRouter.post("/virtual-keys", async (c) => {
       enabled: true,
     };
   });
+  // Record the key's resolution fields on their own so a fresh key works on
+  // the first request from any colo, not after the config document propagates.
+  await markVirtualKeyCreated(c.env, {
+    id: keyId,
+    name,
+    createdAt,
+    restricted,
+    allowedModels: allowed,
+    rpmLimit: limits.limits.rpmLimit,
+    dailyBudgetUsd: limits.limits.dailyBudgetUsd,
+    monthlyBudgetUsd: limits.limits.monthlyBudgetUsd,
+    totalRequests: 0,
+    enabled: true,
+  }).catch(() => {});
   return c.json({
     ok: true,
     key: {

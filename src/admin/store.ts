@@ -729,6 +729,8 @@ export async function markVirtualKeyRevoked(env: EnvBindings, id: string): Promi
   await kv.put(KV_REVOKED_KEYS, JSON.stringify(Array.from(current)), {
     expirationTtl: REVOKED_KEY_TTL_SECONDS,
   });
+  // Drop the fast-resolution record too: the key must not resolve again.
+  await kv.delete(KV_NEW_KEY_PREFIX + id).catch(() => {});
   revokedKeysCache.set(blobKey, { at: Date.now(), ids: current });
   // The dashboard list must not show it either.
   invalidateCache();
@@ -757,6 +759,64 @@ async function readRevokedKeys(
     return ids;
   } catch {
     return cached?.ids ?? new Set();
+  }
+}
+
+/**
+ * Brand-new virtual keys, stored one small value per key.
+ *
+ * `admin:config` is a single large document: a key created a moment ago can be
+ * absent from a colo's copy for a while, which made fresh keys answer 401 for
+ * 12-60 s. This per-key record propagates far faster and lets `resolvePrincipal`
+ * find a key that its cached config does not have yet. It is removed when the key
+ * is revoked and expires on its own.
+ */
+const KV_NEW_KEY_PREFIX = "admin:key:";
+const NEW_KEY_TTL_SECONDS = 24 * 60 * 60;
+
+/** Records the created key's fields for fast resolution (called by create). */
+export async function markVirtualKeyCreated(
+  env: EnvBindings,
+  key: NonNullable<AdminConfig["virtualKeys"]>[string],
+): Promise<void> {
+  const kv = env.OMNI_KEYS;
+  if (!kv || !key?.id) return;
+  // Only what key resolution needs; usage and counters live elsewhere.
+  const record = {
+    id: key.id,
+    name: key.name,
+    restricted: key.restricted,
+    allowedModels: key.allowedModels,
+    rpmLimit: key.rpmLimit,
+    enabled: key.enabled !== false,
+  };
+  await kv.put(KV_NEW_KEY_PREFIX + key.id, JSON.stringify(record), { expirationTtl: NEW_KEY_TTL_SECONDS });
+}
+
+/** The fast record of a key this isolate's config does not know (or null). */
+export async function lookupNewVirtualKey(
+  env: EnvBindings,
+  id: string,
+): Promise<NonNullable<AdminConfig["virtualKeys"]>[string] | null> {
+  const kv = env.OMNI_KEYS;
+  if (!kv || !id) return null;
+  try {
+    const raw = await kv.get(KV_NEW_KEY_PREFIX + id);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Record<string, unknown>;
+    if (parsed.id !== id || parsed.enabled === false) return null;
+    return {
+      id,
+      name: typeof parsed.name === "string" ? parsed.name : id,
+      restricted: parsed.restricted === true,
+      allowedModels: Array.isArray(parsed.allowedModels) ? parsed.allowedModels.filter((m): m is string => typeof m === "string") : [],
+      rpmLimit: typeof parsed.rpmLimit === "number" ? parsed.rpmLimit : undefined,
+      enabled: true,
+      createdAt: "",
+      totalRequests: 0,
+    };
+  } catch {
+    return null;
   }
 }
 

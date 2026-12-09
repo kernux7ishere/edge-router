@@ -655,11 +655,11 @@ export async function dispatchWithCascade(
               const json = await response.json();
               const processed = postProcessEmulatedResponse(json, request);
 
-              if (principal && ctx) {
+              if (principal) {
                 const usage = extractTokenUsage(processed);
-                ctx.waitUntil(
-                  recordUsage(env, principal, candidate.provider, usage.prompt, usage.completion, ...pricedArgs(adminCfg, candidate.provider)),
-                );
+                const record = recordUsage(env, principal, candidate.provider, usage.prompt, usage.completion, ...pricedArgs(adminCfg, candidate.provider));
+                if (ctx) ctx.waitUntil(record);
+                else await record;
               }
 
               recordLatency();
@@ -687,17 +687,23 @@ export async function dispatchWithCascade(
           // body here is required for usage/caching anyway, so the full read is
           // the first token.
           if (responseIsStream) recordLatency();
-          if (principal && ctx && !wantedStream && !responseIsStream) {
+          // Usage must be recorded for every served answer, with or without
+          // an `executionCtx` (a runtime without one used to skip the write
+          // entirely — a virtual key's usage stayed null forever).
+          if (principal && !wantedStream && !responseIsStream) {
             const cloned = response.clone();
-            ctx.waitUntil(
-              (async () => {
-                try {
-                  const body = await cloned.json();
-                  const usage = extractTokenUsage(body);
-                  await recordUsage(env, principal!, candidate.provider, usage.prompt, usage.completion, ...pricedArgs(adminCfg, candidate.provider));
-                } catch {}
-              })()
-            );
+            const record = (async () => {
+              try {
+                const body = await cloned.json();
+                const usage = extractTokenUsage(body);
+                await recordUsage(env, principal!, candidate.provider, usage.prompt, usage.completion, ...pricedArgs(adminCfg, candidate.provider));
+              } catch {
+                // A body that cannot be read is still one served request.
+                await recordUsage(env, principal!, candidate.provider, 0, 0, ...pricedArgs(adminCfg, candidate.provider)).catch(() => {});
+              }
+            })();
+            if (ctx) ctx.waitUntil(record);
+            else await record;
           }
           if (ctx && !wantedStream && !responseIsStream && isRequestCacheable(request)) {
             ctx.waitUntil(cacheResponse(request, response.clone(), env, rawBody));

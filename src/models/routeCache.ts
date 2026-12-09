@@ -302,9 +302,8 @@ async function membershipsFor(
       const list = out.get(id);
       if (!list) out.set(id, [kind]);
       else if (!list.includes(kind)) list.push(kind);
-      // An entry that lives in `all` is a chat model: reachable through
-      // /v1/chat/completions whether or not the derived `chat` list exists.
-      if (kind === "all" && !list?.includes("chat")) list?.push("chat");
+      // `all` is a container, not a capability: membership in it says nothing
+      // about which endpoints a model serves.`
     }
   }
   return out;
@@ -320,12 +319,19 @@ function annotateFragment(fragment: string, memberOf: string[] | undefined): str
     return fragment;
   }
   if (typeof value.kind !== "number") return fragment;
+  // `kinds` is derived from the model's OWN bitmask, faithfully: a decision
+  // model (32) is a decision model, not a chat model (the CLEF brief and
+  // P2-R1 define multi-kind as "chat bit plus another bit", i.e. an override
+  // such as chat|decision = 33). Real list membership adds the kinds the store
+  // actually files the model under, minus `all`/`chat`, which are containers
+  // and would otherwise make every embedding claim chat.
   const kinds = new Set(kindsOf(value.kind));
   for (const kind of memberOf ?? []) {
+    if (kind === "all" || kind === "chat") continue;
     const name = LIST_KIND_NAME[kind];
     if (name) kinds.add(name);
   }
-  if (kinds.size === 0) return fragment;
+  // The raw bitmask travels with the entry so the contract is checkable.
   return JSON.stringify({ ...value, kinds: Array.from(kinds) });
 }
 
@@ -350,6 +356,9 @@ function buildListBody(entries: CompiledEntry[], memberships: Map<string, string
     const derived = capabilitiesFor(value.id as string);
     const own = (value.capabilities ?? {}) as Record<string, unknown>;
     value.capabilities = { ...derived, ...own };
+    // The raw bitmask: `kind` is what routes by (decision = 32, embedding = 2),
+    // `kinds` names it, and `kind_bits & 1` is what "chat-capable" means.
+    if (typeof value.kind === "number") value.kind_bits = value.kind;
     return JSON.stringify(value);
   });
   return `{"object":"list","data":[${data.join(",")}]}`;
