@@ -22,7 +22,9 @@ import {
   type ListEndpoint,
 } from "./compile";
 import type { DictKv } from "./dict";
-import { KIND } from "./types";
+import { CAPS, KIND } from "./types";
+import { classifyModel } from "./classify";
+import type { ModelCapabilities } from "@/config/modelRegistry";
 
 export interface CachedRoute {
   route: CompiledRoute;
@@ -202,12 +204,11 @@ export async function buildModelsBody(
   ctx?: { waitUntil(p: Promise<unknown>): void },
   now: number = Date.now(),
 ): Promise<string> {
-  const fragments = (await getModelList(kv, endpoint, ctx, now)).trim();
-  if (fragments === "" || fragments === "[]") return `{"object":"list","data":[]}`;
-  // The stored value is an array of fragment objects: splice it in verbatim
-  // (no API-boundary re-serialize), after adding the derived `kinds` field a
-  // client needs to see multi-capability models from a single list.
-  return withKinds(`{"object":"list","data":${fragments}}`);
+  const entries = await kindEntries(kv, endpoint, ctx, now);
+  if (entries.length === 0) return `{"object":"list","data":[]}`;
+  // Entries are model *objects* on the wire (the OpenAI contract); `kinds`
+  // carries endpoint names, including every kind list the model appears in.
+  return buildListBody(entries, await membershipsFor(kv, ctx, now));
 }
 
 /**
@@ -227,68 +228,144 @@ export function kindsOf(bitmask: number): string[] {
   return out;
 }
 
-/**
- * Adds `"kinds":[…]"` to every entry that carries a numeric `kind` and does not
- * already have it.
- *
- * The stored list is an array of *strings*, each a serialized fragment, so
- * `"kind":` never appears at the array level. Both shapes are handled: the
- * stored (string) entries are rewritten in place, and a body that already holds
- * plain objects (the legacy catalog) is left untouched. Only the fragment text
- * is edited — the payload is never parsed and re-serialized.
- */
-function withKinds(body: string): string {
-  try {
-    return withKindsUnsafe(body);
-  } catch {
-    // Never break a list on a diagnostic field: answer it as stored.
-    return body;
-  }
+/** One stored fragment of a list, as `{id, fragment}`. */
+interface CompiledEntry {
+  id: string;
+  fragment: string;
 }
 
-function withKindsUnsafe(body: string): string {
-  // The stored entries are JSON *strings*, so `"kind"` is escaped (`\"kind\"`)
-  // in the serialized body: parse before deciding anything.
-  let entries: unknown;
+async function kindEntries(
+  kv: DictKv | undefined,
+  kind: ListEndpoint,
+  ctx?: { waitUntil(p: Promise<unknown>): void },
+  now: number = Date.now(),
+): Promise<CompiledEntry[]> {
+  let parsed: unknown;
   try {
-    entries = JSON.parse(body);
+    parsed = JSON.parse(await getModelList(kv, kind, ctx, now));
   } catch {
-    return body;
+    return [];
   }
-  let list: unknown[];
-  let wrapList = false;
-  if (Array.isArray(entries)) list = entries;
-  else if (entries && typeof entries === "object" && Array.isArray((entries as { data?: unknown }).data)) {
-    list = (entries as { data: unknown[] }).data;
-    wrapList = true;
-  } else return body;
-  let changed = false;
-  // Each entry keeps the shape it arrived in: a stored string stays a string,
-  // and a plain object (older/mock stores) stays an object.
-  const annotateObject = (value: Record<string, unknown>): Record<string, unknown> | null => {
-    if (typeof value.kind !== "number" || Array.isArray(value.kinds)) return null;
-    const kinds = kindsOf(value.kind);
-    return kinds.length === 0 ? null : { ...value, kinds };
-  };
-  const out = list.map((entry) => {
-    if (typeof entry === "string") {
-      if (!entry.includes('"kind":') || entry.includes('"kinds":')) return entry;
-      const match = /"kind":\s*(\d+)/.exec(entry);
-      if (!match) return entry;
-      const kinds = kindsOf(Number(match[1]));
-      if (kinds.length === 0) return entry;
-      changed = true;
-      return entry.replace(/"kind":\s*\d+/, (field) => `${field},"kinds":${JSON.stringify(kinds)}`);
+  if (!Array.isArray(parsed)) return [];
+  const out: CompiledEntry[] = [];
+  for (const entry of parsed) {
+    if (typeof entry !== "string") continue;
+    const match = /"id":\s*"((?:[^"\\]|\\.)*)"/.exec(entry);
+    let id = entry;
+    if (match) {
+      try {
+        id = JSON.parse(`"${match[1]}"`) as string;
+      } catch {
+        id = match[1];
+      }
     }
-    if (entry && typeof entry === "object") {
-      const annotated = annotateObject(entry as Record<string, unknown>);
-      if (annotated) changed = true;
-      return annotated ?? entry;
+    out.push({ id, fragment: entry });
+  }
+  return out;
+}
+
+/** Every kind whose list is part of the store (`chat` is derived from `all`). */
+const LIST_KINDS_WITH_LISTS: ListEndpoint[] = [
+  "all",
+  "chat",
+  "embedding",
+  "image",
+  "stt",
+  "tts",
+  "decision",
+  "rerank",
+];
+
+/** The API name of a kind list ("embedding" list → "embeddings"). */
+const LIST_KIND_NAME: Record<string, string> = {
+  embedding: "embeddings",
+  image: "images",
+  stt: "transcriptions",
+  tts: "speech",
+  decision: "decisions",
+  rerank: "rerank",
+};
+
+/**
+ * Which kind lists each model appears in, read from the compiled store itself
+ * (`all` plus every per-kind list). A model whose own `kind` bitmask names one
+ * kind can still serve several endpoints, and this is what shows it.
+ */
+async function membershipsFor(
+  kv: DictKv | undefined,
+  ctx?: { waitUntil(p: Promise<unknown>): void },
+  now: number = Date.now(),
+): Promise<Map<string, string[]>> {
+  const out = new Map<string, string[]>();
+  for (const kind of LIST_KINDS_WITH_LISTS) {
+    for (const { id } of await kindEntries(kv, kind, ctx, now)) {
+      const list = out.get(id);
+      if (!list) out.set(id, [kind]);
+      else if (!list.includes(kind)) list.push(kind);
     }
-    return entry;
+  }
+  return out;
+}
+
+/** A stored fragment with `kinds` added (own bitmask ∪ lists it appears in). */
+function annotateFragment(fragment: string, memberOf: string[] | undefined): string {
+  if (!fragment.includes('"kind":')) return fragment;
+  let value: Record<string, unknown>;
+  try {
+    value = JSON.parse(fragment) as Record<string, unknown>;
+  } catch {
+    return fragment;
+  }
+  if (typeof value.kind !== "number") return fragment;
+  const kinds = new Set(kindsOf(value.kind));
+  for (const kind of memberOf ?? []) {
+    const name = LIST_KIND_NAME[kind];
+    if (name) kinds.add(name);
+  }
+  if (kinds.size === 0) return fragment;
+  return JSON.stringify({ ...value, kinds: Array.from(kinds) });
+}
+
+/**
+ * `{"object":"list","data":[…]}` with **object** entries (the OpenAI models
+ * contract) and each entry's `kinds` + `capabilities`.
+ *
+ * The store's fragments predate the `kind`/`caps` fields, so an entry's
+ * capabilities are derived from the classifier when the fragment does not
+ * carry them: that is what shows a chat model that also streams, calls tools
+ * and reads images. The compiled flags win when present.
+ */
+function buildListBody(entries: CompiledEntry[], memberships: Map<string, string[]>): string {
+  const data = entries.map(({ id, fragment }) => {
+    const text = annotateFragment(fragment, memberships.get(id));
+    let value: Record<string, unknown>;
+    try {
+      value = JSON.parse(text) as Record<string, unknown>;
+    } catch {
+      return text;
+    }
+    const derived = capabilitiesFor(value.id as string);
+    const own = (value.capabilities ?? {}) as Record<string, unknown>;
+    value.capabilities = { ...derived, ...own };
+    return JSON.stringify(value);
   });
-  if (!changed) return body;
-  return wrapList ? JSON.stringify({ ...(entries as object), data: out }) : JSON.stringify(out);
+  return `{"object":"list","data":[${data.join(",")}]}`;
+}
+
+/** Classified capabilities of a model id (memoised: the store is static). */
+const capabilityCache = new Map<string, ModelCapabilities>();
+function capabilitiesFor(id: string): ModelCapabilities {
+  const cached = capabilityCache.get(id);
+  if (cached) return cached;
+  const meta = classifyModel({ name: id, providerIds: id.includes("/") ? [id.split("/")[0]] : [] });
+  const capabilities: ModelCapabilities = {
+    streaming: true,
+    tools: (meta.caps & CAPS.TOOLS) !== 0,
+    vision: (meta.caps & CAPS.VISION) !== 0,
+  };
+  if (capabilityCache.size > 5000) capabilityCache.clear();
+  capabilityCache.set(id, capabilities);
+  return capabilities;
 }
 
 /** Merged `/v1/models` body for one or more kinds (ids deduplicated). */
@@ -302,29 +379,18 @@ export async function buildModelsBodyForKinds(
   const seen = new Map<string, string>();
   const freq = new Map<string, number>();
   // Frequency-ordered merge: a model present in every requested list comes
-  // first, so the endpoint's per-list cap (see `getModelList`) never keeps a
-  // shared model out while a kind-unique one survives.
+  // first, so the endpoint's per-list cap never keeps a shared model out.
   for (const kind of kinds) {
-    const list = await getModelList(kv, kind, ctx, now);
-    let entries: unknown;
-    try {
-      entries = JSON.parse(list);
-    } catch {
-      continue;
-    }
-    if (!Array.isArray(entries)) continue;
-    for (const frag of entries) {
-      if (typeof frag !== "string") continue;
-      const id = frag.includes('"id":"') ? frag.slice(frag.indexOf('"id":"') + 6).split('"')[0] : frag;
-      seen.set(id, frag);
+    for (const { id, fragment } of await kindEntries(kv, kind, ctx, now)) {
+      seen.set(id, fragment);
       freq.set(id, (freq.get(id) ?? 0) + 1);
     }
   }
-  const data = Array.from(seen.keys())
-    .sort((a, b) => (freq.get(b) ?? 0) - (freq.get(a) ?? 0) || a.localeCompare(b))
-    .map((id) => seen.get(id)!)
-    .join(",");
-  return `{"object":"list","data":[${data}]}`;
+  const order = Array.from(seen.keys()).sort(
+    (a, b) => (freq.get(b) ?? 0) - (freq.get(a) ?? 0) || a.localeCompare(b),
+  );
+  const memberships = await membershipsFor(kv, ctx, now);
+  return buildListBody(order.map((id) => ({ id, fragment: seen.get(id)! })), memberships);
 }
 
 // --- per-principal model lists (P1-R1) ---------------------------------------

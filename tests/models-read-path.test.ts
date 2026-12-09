@@ -114,9 +114,9 @@ describe("Add Model → compiled routes", () => {
     const body = (await models.json()) as { object: string; data: unknown[] };
     expect(body.object).toBe("list");
     // Every merged fragment is a serialized model entry (spliced verbatim).
-    const ids = body.data.map((frag) => JSON.parse(String(frag)).id);
+    const ids = (body.data as any[]).map((entry) => entry.id);
     expect(ids).toEqual(expect.arrayContaining(["deepseek-v4.1-flash", "river/deepseek-ai/DeepSeek-V4.1-Flash"]));
-    expect(body.data.every((frag) => typeof JSON.parse(String(frag)).kind === "number")).toBe(true);
+    expect((body.data as any[]).every((entry) => typeof entry.kind === "number")).toBe(true);
     expect(models.headers.get("x-edgerouter-models")).toBe("routes");
   });
 
@@ -195,7 +195,7 @@ describe("Add Model → compiled routes", () => {
     expect(raw).toContain("bge-reranker");
     const chat = await app.request("/v1/models?kind=chat", { headers: auth }, env);
     const chatBody = (await chat.json()) as { data: unknown[] };
-    expect(chatBody.data.map((frag) => JSON.parse(String(frag)).id)).toEqual(["m"]);
+    expect((chatBody.data as any[]).map((entry) => entry.id)).toEqual(["m"]);
   });
 });
 
@@ -345,12 +345,56 @@ describe("read path routing", () => {
 });
 
 describe("buildModelsBody", () => {
-  it("wraps the stored fragments without re-serializing them", async () => {
+  it("decodes the stored fragments into object entries", async () => {
     resetRouteCaches();
     const { kv, data } = createMockEnv();
     data.set("model:list:all", JSON.stringify(['{"id":"a"}', '{"id":"b"}']));
-    // Lists store already-serialized fragments; the body splices them verbatim.
+    // Lists store serialized fragments; the wire body carries objects.
     const body = await buildModelsBody(kv, "all");
-    expect(JSON.parse(body)).toEqual({ object: "list", data: [JSON.stringify({ id: "a" }), JSON.stringify({ id: "b" })] });
+    const parsed = JSON.parse(body) as { object: string; data: Array<{ id: string; capabilities?: unknown }> };
+    expect(parsed.object).toBe("list");
+    expect(parsed.data.map((entry) => entry.id)).toEqual(["a", "b"]);
+    // Capabilities are filled in from the classifier (the store may lack them).
+    expect(parsed.data[0].capabilities).toMatchObject({ streaming: true });
+  });
+});
+
+describe("/v1/models wire contract", () => {
+  it("answers object entries with kinds and capabilities from the compiled store", async () => {
+    const { env, data } = createMockEnv();
+    invalidateCache();
+    resetRouteCaches();
+    const frag = (id: string, kind: number) => JSON.stringify({ id, object: "model", kind, caps: 0 });
+    data.set("model:list:all", JSON.stringify([frag("llama-3.3-70b-versatile", 1), frag("bge-m3", 2)]));
+    data.set("model:list:chat", JSON.stringify([frag("llama-3.3-70b-versatile", 1)]));
+    data.set("model:list:embedding", JSON.stringify([frag("bge-m3", 2)]));
+    data.set("model:synced", "1");
+    const res = await app.request("/v1/models?kind=chat", { headers: auth }, env);
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as { data: unknown[] };
+    // Strict OpenAI clients require objects, not serialized strings.
+    expect(typeof body.data[0]).toBe("object");
+    const entry = body.data[0] as any;
+    expect(entry.id).toBe("llama-3.3-70b-versatile");
+    expect(entry.object).toBe("model");
+    expect(entry.kinds).toEqual(["chat"]);
+    // Capabilities are present even though the stored fragment has none.
+    expect(entry.capabilities).toMatchObject({ streaming: true });
+    expect(typeof entry.capabilities.tools).toBe("boolean");
+  });
+
+  it("a model that serves several endpoints reports every kind", async () => {
+    const { env, data } = createMockEnv();
+    invalidateCache();
+    resetRouteCaches();
+    // The union bitmask (chat|decision) plus list membership (embeddings).
+    const multi = JSON.stringify({ id: "multi-model", object: "model", kind: 33, caps: 0 });
+    data.set("model:list:all", JSON.stringify([multi]));
+    data.set("model:list:chat", JSON.stringify([multi]));
+    data.set("model:list:decision", JSON.stringify([multi]));
+    data.set("model:list:embedding", JSON.stringify([multi]));
+    data.set("model:synced", "1");
+    const body = (await (await app.request("/v1/models?kind=chat", { headers: auth }, env)).json()) as { data: any[] };
+    expect(body.data[0].kinds.sort()).toEqual(["chat", "decisions", "embeddings"]);
   });
 });

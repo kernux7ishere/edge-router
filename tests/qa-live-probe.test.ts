@@ -157,8 +157,8 @@ describe("live probe reproduction — ?kind= lists", () => {
     invalidateCache();
     const res = await app.request("/v1/models?kind=images", { headers: master }, env);
     expect(res.status).toBe(200);
-    const body = (await res.json()) as { data: string[] };
-    expect(body.data.map((entry) => JSON.parse(entry).id)).toEqual(["flux-x"]);
+    const body = (await res.json()) as { data: Array<{ id: string }> };
+    expect(body.data.map((entry) => entry.id)).toEqual(["flux-x"]);
   });
 });
 
@@ -211,12 +211,11 @@ describe("live probe reproduction — model entries carry kinds", () => {
     invalidateCache();
     const res = await app.request("/v1/models?kind=chat", { headers: master }, env);
     expect(res.status).toBe(200);
-    const body = (await res.json()) as { data: string[] };
-    const entries = body.data.map((entry) => JSON.parse(entry));
-    const model = entries.find((entry) => entry.id === "clef-omni");
+    const body = (await res.json()) as { data: Array<{ id: string; kinds?: string[] }> };
+    const model = body.data.find((entry) => entry.id === "clef-omni");
     // The stored fragments are JSON strings, so the escaped form must be
     // handled — this is what a plain `includes('"kind":')` got wrong.
-    expect(model.kinds).toEqual(["chat", "decisions"]);
+    expect(model?.kinds).toEqual(expect.arrayContaining(["chat", "decisions"]));
     void kv;
   });
 });
