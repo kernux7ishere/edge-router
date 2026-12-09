@@ -148,6 +148,8 @@ export interface EnvBindings {
   };
   OMNI_CACHE?: KVNamespace;
   OMNI_KEYS?: KVNamespace;
+  /** Dedicated D1 database for usage accounting (falls back to `DB`, then KV). */
+  USAGE_DB?: D1Database;
   DB?: D1Database;
 
   // Environment variables

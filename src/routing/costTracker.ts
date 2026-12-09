@@ -5,6 +5,15 @@ import { normalizeProviderId } from "@/config/providerAliases";
 import { meterSseUsage, type StreamUsageSummary } from "@/routing/streamUsage";
 import { withRateLimit } from "@/routing/rateLimiter";
 import { getMany } from "@/models/kvBatch";
+import {
+  getUsageDb,
+  readAllUsageSummariesD1,
+  readUsagePeriodD1,
+  readUsageSummaryD1,
+  readVirtualKeyCountersD1,
+  resetUsageD1State,
+  upsertUsageD1,
+} from "@/routing/usageD1";
 
 /**
  * Cost tracking and budget enforcement using Cloudflare KV.
@@ -47,17 +56,12 @@ function legacyUsagePrefixes(scope: string, periodType: "day" | "month", period:
   const canonical = usageBaseKey(scope, periodType, period);
   // Layouts seen in the live store and in earlier builds:
   //   usage:<scope>:<periodType>:<period>[:<isolate>]   ← canonical (current)
-  //   usage:<scope>:<period>:<periodType>               ← e.g. usage:master:month:2026-12 (exact key)
-  //   usage:<scope>:<period>:<periodType>:<isolate>     ← same, sharded
-  //   usage:<scope>:<period>:<periodType>:…             ← prefix form
-  // Each returned entry is a PREFIX; an exact key is also matched by its own
-  // prefix, so the caller must list under it and include the bare key itself.
-  const variants = [
-    canonical + ":", // canonical shards (the reader adds the bare key too)
-    `usage:${scope}:${period}:${periodType}:`,
-    `usage:${scope}:${period}:${periodType}`,
-  ];
-  return Array.from(new Set(variants)).filter((prefix) => prefix !== canonical + ":");
+  //   usage:<scope>:<period>:<periodType>[:<isolate>]   ← legacy (exact + sharded)
+  // One prefix (`usage:<scope>:<period>:<periodType>`) matches BOTH the bare
+  // key and every `:<isolate>` child in KV `list`, avoiding a duplicate
+  // `kv.list` call per period (Workers Free caps KV lists at 1,000/day).
+  const legacy = `usage:${scope}:${period}:${periodType}`;
+  return legacy === canonical ? [] : [legacy];
 }
 
 /**
@@ -122,30 +126,38 @@ async function readUsageTotal(
   // Every key under every known layout. A binding without `list` (tests, old
   // runtimes) simply sees the canonical key.
   const names = new Set<string>();
-  for (const prefix of prefixes) {
-    const base = prefix.replace(/:$/, "");
-    names.add(base);
-    // Shard names the writer recorded in a stable pointer (reliable `get`),
-    // because `list` can lag across colos.
-    try {
-      const pointer = await kv.get(shardPointerKey(base));
-      if (pointer) {
+  const bases = prefixes.map((prefix) => prefix.replace(/:$/, ""));
+  for (const base of bases) names.add(base);
+
+  // Batch all shard-pointer reads into one `getMany` call and run `kv.list`
+  // calls in parallel to minimize latency and subrequests.
+  const pointerKeys = bases.map((base) => shardPointerKey(base));
+  const [pointerValues, listedPages] = await Promise.all([
+    getMany(kv as never, pointerKeys).catch(() => new Map<string, string | null>()),
+    Promise.all(
+      prefixes.map((prefix) =>
+        kv.list({ prefix, pagination: undefined } as never).catch(() => ({ keys: [] })),
+      ),
+    ),
+  ]);
+
+  for (let i = 0; i < prefixes.length; i++) {
+    const base = bases[i];
+    const pointer = pointerValues.get(pointerKeys[i]);
+    if (pointer) {
+      try {
         const parsed = JSON.parse(pointer) as unknown;
         for (const name of Array.isArray(parsed) ? parsed : []) {
-          if (typeof name === "string" && name.startsWith(prefix.replace(/:$/, ""))) names.add(name);
+          if (typeof name === "string" && name.startsWith(base)) names.add(name);
         }
+      } catch {
+        // Corrupt pointer: fall back to the list result.
       }
-    } catch {
-      // No pointer: fall back to the list result.
     }
-    try {
-      const listed = await kv.list({ prefix, pagination: undefined } as never);
-      for (const key of listed.keys ?? []) {
-        const name = typeof key === "string" ? key : key.name;
-        if (name.startsWith(prefix) || name === prefix.replace(/:$/, "")) names.add(name);
-      }
-    } catch {
-      // No `list` support: the canonical key alone.
+    const prefix = prefixes[i];
+    for (const key of listedPages[i]?.keys ?? []) {
+      const name = typeof key === "string" ? key : key.name;
+      if (name.startsWith(prefix) || name === base) names.add(name);
     }
   }
 
@@ -322,15 +334,15 @@ export function estimateMaxRequestCost(
 
 /**
  * Minimum time between two KV writes for the same (scope, periodType) on this
- * isolate (KV Free allows 1000 writes/day). Usage below the window stays in a
- * per-isolate pending delta and is folded into the next write.
+ * isolate (KV Free allows 1,000 writes/day). When `USAGE_DB` (D1) is bound,
+ * usage bypasses KV completely and writes atomically to D1 instead.
  *
- * The delta is written on the request that produced it. A bucket rollover
- * (`day` → `month` change) flushes the old bucket *before* switching state, so
- * crossing midnight/month end never drops it; `flushPendingUsage` exposes the
- * same flush to callers that own a storage/lifecycle path.
+ * On the KV fallback path, the first write of an isolate lands immediately and
+ * subsequent updates inside the 60 s window accumulate in memory (visible
+ * immediately via `pendingFor` / `withPending`) and flush after 60 s, on
+ * bucket rollover, or via `flushPendingUsage`.
  */
-export const USAGE_WRITE_WINDOW_MS = 30_000;
+export const USAGE_WRITE_WINDOW_MS = 60_000;
 
 interface PendingUsage {
   promptTokens: number;
@@ -380,11 +392,45 @@ const usageThrottle = new Map<string, ThrottleState>();
  * stored shards and this isolate adds only the slice it cannot yet see.
  */
 const ownUsage = new Map<string, UsageRecord>();
+/**
+ * Per-KV cache of this isolate's own shard records and already-registered
+ * shard pointers. Because a shard belongs exclusively to this isolate, keeping
+ * its cumulative record in memory avoids a redundant `kv.get(shard)` and
+ * `kv.get(pointer)` on every single chat request (saving 4 KV reads + 4
+ * subrequests per request).
+ */
+const shardRecordsByKv = new WeakMap<object, Map<string, UsageRecord>>();
+const knownShardRecordMaps = new Set<Map<string, UsageRecord>>();
+const notedPointersByKv = new WeakMap<object, Set<string>>();
+const knownNotedPointerSets = new Set<Set<string>>();
+
+function shardRecordMapFor(kv: KVNamespace): Map<string, UsageRecord> {
+  let map = shardRecordsByKv.get(kv as unknown as object);
+  if (!map) {
+    map = new Map();
+    shardRecordsByKv.set(kv as unknown as object, map);
+    knownShardRecordMaps.add(map);
+  }
+  return map;
+}
+
+function notedPointerSetFor(kv: KVNamespace): Set<string> {
+  let set = notedPointersByKv.get(kv as unknown as object);
+  if (!set) {
+    set = new Set();
+    notedPointersByKv.set(kv as unknown as object, set);
+    knownNotedPointerSets.add(set);
+  }
+  return set;
+}
 
 /** Test helper: drops the per-isolate write throttle (and any pending usage). */
 export function resetUsageThrottle(): void {
   usageThrottle.clear();
   ownUsage.clear();
+  for (const map of knownShardRecordMaps) map.clear();
+  for (const set of knownNotedPointerSets) set.clear();
+  resetUsageD1State();
 }
 
 /**
@@ -416,39 +462,55 @@ async function flushUsage(
   delta: PendingUsage
 ): Promise<void> {
   // The shard belongs to this isolate only, so its read-modify-write cannot
-  // race another isolate (P1-C3).
-  const raw = await kv.get(key);
-  let record: UsageRecord = emptyUsage();
-  if (raw) {
-    try {
-      record = { ...emptyUsage(), ...(JSON.parse(raw) as Partial<UsageRecord>) };
-    } catch {
-      // Corrupt record: account this delta on a fresh one instead of losing it.
+  // race another isolate (P1-C3). Once initialized in memory for this KV
+  // binding, skip the redundant `kv.get(key)` on subsequent writes.
+  const shardMap = shardRecordMapFor(kv);
+  let baseRecord = shardMap.get(key);
+  if (!baseRecord) {
+    const raw = await kv.get(key);
+    baseRecord = emptyUsage();
+    if (raw) {
+      try {
+        baseRecord = { ...emptyUsage(), ...(JSON.parse(raw) as Partial<UsageRecord>) };
+      } catch {
+        // Corrupt record: account this delta on a fresh one instead of losing it.
+      }
     }
   }
-  record.promptTokens += delta.promptTokens;
-  record.completionTokens += delta.completionTokens;
-  record.totalTokens += delta.promptTokens + delta.completionTokens;
-  record.estimatedCostUsd += delta.estimatedCostUsd;
-  record.requestCount += delta.requestCount;
-  record.lastUpdated = Date.now();
+  const record: UsageRecord = {
+    promptTokens: baseRecord.promptTokens + delta.promptTokens,
+    completionTokens: baseRecord.completionTokens + delta.completionTokens,
+    totalTokens: baseRecord.totalTokens + delta.promptTokens + delta.completionTokens,
+    estimatedCostUsd: baseRecord.estimatedCostUsd + delta.estimatedCostUsd,
+    requestCount: baseRecord.requestCount + delta.requestCount,
+    lastUpdated: Date.now(),
+  };
   // KV rejects an `expirationTtl` above the platform bound; the monthly value
   // used to be 400 days (34.5M seconds), which made EVERY monthly usage write
   // throw — and the caller swallowed the error, so the count silently never
   // moved (the live symptom). Keep well inside a safe bound.
   const ttl = periodType === "day" ? 35 * 86400 : 90 * 86400;
+  const serialized = JSON.stringify(record);
   try {
-    await kv.put(key, JSON.stringify(record), { expirationTtl: ttl });
-    // `kv.list` is eventually consistent (worse than `get`), so a reader on
-    // another colo may not discover this shard. A stable pointer key names it,
-    // and `get` of a known key is reliable: the reader unions the pointer with
-    // whatever `list` returns.
-    await noteShardPointer(kv, key, periodType);
+    await kv.put(key, serialized, { expirationTtl: ttl });
   } catch (err) {
-    // A rejected TTL must not lose the record: write it without one.
-    usageErrors.set(`${key}`, { at: Date.now(), message: err instanceof Error ? `${err.name}: ${err.message}` : String(err) });
-    await kv.put(key, JSON.stringify(record));
+    const msg = err instanceof Error ? `${err.name}: ${err.message}` : String(err);
+    usageErrors.set(`${key}`, { at: Date.now(), message: msg });
+    // Only retry without TTL when KV specifically rejected the TTL argument;
+    // retrying on a 429 / daily write quota error would just burn another write.
+    if (/ttl|expir/i.test(msg)) {
+      await kv.put(key, serialized);
+    } else {
+      throw err;
+    }
   }
+  shardMap.set(key, record);
+  // `kv.list` is eventually consistent (worse than `get`), so a reader on
+  // another colo may not discover this shard. A stable pointer key names it,
+  // and `get` of a known key is reliable: the reader unions the pointer with
+  // whatever `list` returns. Best-effort outside the shard write try/catch so
+  // a pointer failure never causes a duplicate shard write without TTL.
+  await noteShardPointer(kv, key, periodType).catch(() => {});
 }
 
 /**
@@ -461,10 +523,27 @@ export async function inspectUsage(
   env: EnvBindings,
   principalId: string,
 ): Promise<Record<string, unknown>> {
-  const kv = env.OMNI_CACHE;
-  if (!kv) return { error: "OMNI_CACHE is not bound" };
+  const db = getUsageDb(env);
   const periods = getCurrentPeriods();
-  const out: Record<string, unknown> = {};
+  if (db) {
+    const summary = await readUsageSummaryD1(db, principalId, periods);
+    return {
+      backend: "d1",
+      day: {
+        period: periods.day,
+        total: summary.daily ?? emptyUsage(),
+        lastWriteError: lastUsageError(principalId, "day"),
+      },
+      month: {
+        period: periods.month,
+        total: summary.monthly ?? emptyUsage(),
+        lastWriteError: lastUsageError(principalId, "month"),
+      },
+    };
+  }
+  const kv = env.OMNI_CACHE;
+  if (!kv) return { backend: "none", error: "Neither USAGE_DB (D1) nor OMNI_CACHE (KV) is bound" };
+  const out: Record<string, unknown> = { backend: "kv" };
   for (const periodType of ["day", "month"] as const) {
     const period = periods[periodType];
     const detail: UsageReadDetail = { prefixes: [], keys: [], perKey: [] };
@@ -500,6 +579,10 @@ const SHARD_POINTER_MAX = 200;
 async function noteShardPointer(kv: KVNamespace, shardKey: string, periodType: string): Promise<void> {
   const base = shardKey.includes(":") ? shardKey.slice(0, shardKey.lastIndexOf(":")) : shardKey;
   const pointerKey = shardPointerKey(base);
+  const noted = notedPointerSetFor(kv);
+  const memoKey = `${pointerKey}\0${shardKey}`;
+  if (noted.has(memoKey)) return;
+
   let names: string[] = [];
   try {
     const raw = await kv.get(pointerKey);
@@ -510,12 +593,16 @@ async function noteShardPointer(kv: KVNamespace, shardKey: string, periodType: s
   } catch {
     names = [];
   }
-  if (names.includes(shardKey)) return;
+  if (names.includes(shardKey)) {
+    noted.add(memoKey);
+    return;
+  }
   names.push(shardKey);
   if (names.length > SHARD_POINTER_MAX) names = names.slice(-SHARD_POINTER_MAX);
   await kv.put(pointerKey, JSON.stringify(names), {
     expirationTtl: periodType === "day" ? 35 * 86400 : 90 * 86400,
   });
+  noted.add(memoKey);
 }
 
 /**
@@ -585,14 +672,40 @@ async function addUsage(
   delta: PendingUsage,
   bucketKey?: string,
 ): Promise<void> {
+  const scope = bucketKey ?? (principal.kind === "virtual" ? principal.id : "master");
+  const now = Date.now();
+  const periods = getCurrentPeriods();
+
+  // Preferred backend: Cloudflare D1 (100,000 rows written/day Free tier,
+  // atomic UPSERT across isolates, zero KV writes).
+  const db = getUsageDb(env);
+  if (db) {
+    const virtualKeyId = principal.kind === "virtual" ? principal.id : undefined;
+    try {
+      await upsertUsageD1(db, scope, periods, delta, virtualKeyId, now);
+      return;
+    } catch (err) {
+      recordUsageError(scope, "day", err);
+      recordUsageError(scope, "month", err);
+      // Queue the delta in memory so a subsequent flush retries without loss.
+      for (const [periodType, period] of Object.entries(periods)) {
+        const throttleKey = `${scope}:${periodType}`;
+        let state = usageThrottle.get(throttleKey);
+        if (!state || state.bucket !== period) {
+          state = { bucket: period, lastWrite: 0, pending: emptyPending() };
+          usageThrottle.set(throttleKey, state);
+        }
+        addPending(state.pending, delta);
+      }
+      return;
+    }
+  }
+
   const kv = env.OMNI_CACHE;
   if (!kv) return;
-  const scope = bucketKey ?? (principal.kind === "virtual" ? principal.id : "master");
   // Per-key counters shown by `GET /api/admin/virtual-keys`: batched into one
   // KV write per window (see `flushVirtualKeyCounters`).
   if (principal.kind === "virtual") addVirtualKeyUse(principal.id);
-  const now = Date.now();
-  const periods = getCurrentPeriods();
 
   const writes: Array<Promise<void>> = [];
   for (const [periodType, period] of Object.entries(periods)) {
@@ -612,13 +725,15 @@ async function addUsage(
     }
     addPending(state.pending, delta);
 
-    // Every request is written through immediately: usage must be visible as
-    // soon as the request answers. (It used to debounce 30 s per isolate, so a
-    // read straight after a chat saw the old count — the live "usage not
-    // recorded" symptom. The shard-per-isolate write keeps concurrent isolates
-    // from overwriting each other, so write volume is not a correctness issue;
-    // a failed write is retried from the pending delta.)
-    writes.push(writePending(kv, scope, periodType, state));
+    // KV Free allows only 1,000 writes/day: write immediately on the isolate's
+    // first request (`lastWrite === 0`), then batch subsequent requests for
+    // `USAGE_WRITE_WINDOW_MS` (60 s). Unflushed deltas remain immediately
+    // visible via `pendingFor` / `withPending` and flush on rollover or
+    // `flushPendingUsage`.
+    const shouldWriteNow = state.lastWrite === 0 || now - state.lastWrite >= USAGE_WRITE_WINDOW_MS;
+    if (shouldWriteNow) {
+      writes.push(writePending(kv, scope, periodType, state));
+    }
   }
   // The returned promise covers every KV write this call started: callers
   // `await` it (or hand it to `ctx.waitUntil`), so an isolate freeze after the
@@ -655,6 +770,8 @@ function addVirtualKeyUse(keyId: string): void {
  * same key never overwrite each other's counts.
  */
 export async function flushVirtualKeyCounters(env: EnvBindings, force = false): Promise<void> {
+  // When D1 is bound, virtual-key counters are upserted atomically in D1 (zero KV writes).
+  if (getUsageDb(env)) return;
   const kv = env.OMNI_CACHE;
   if (!kv || virtualKeyCounterPending.size === 0) return;
   const now = Date.now();
@@ -697,6 +814,19 @@ export async function loadVirtualKeyCounters(
   resets: Record<string, { requestsCount?: number }> = {},
 ): Promise<Record<string, { requestsCount: number; lastUsedAt?: string }>> {
   const out: Record<string, { requestsCount: number; lastUsedAt?: string }> = {};
+  const db = getUsageDb(env);
+  if (db) {
+    const rows = await readVirtualKeyCountersD1(db).catch(() => ({} as Record<string, { total: number; lastUsedAt: number }>));
+    for (const [keyId, storedValue] of Object.entries(rows)) {
+      const count = Math.max(0, (storedValue?.total ?? 0) - (resets[keyId]?.requestsCount ?? 0));
+      const lastUsedMs = storedValue?.lastUsedAt ?? 0;
+      out[keyId] = {
+        requestsCount: count,
+        lastUsedAt: lastUsedMs > 0 ? new Date(lastUsedMs).toISOString() : undefined,
+      };
+    }
+    return out;
+  }
   const kv = env.OMNI_CACHE;
   const emptyBlob: VirtualKeyCounterBlob = { keys: {} };
   const blob = kv ? await readVirtualKeyCounterBlob(kv).catch(() => emptyBlob) : emptyBlob;
@@ -854,6 +984,40 @@ async function readStoredCost(kv: KVNamespace, key: string): Promise<number> {
  * the next flush (nothing is dropped). Also flushes the per-key counters.
  */
 export async function flushPendingUsage(env: EnvBindings): Promise<void> {
+  const db = getUsageDb(env);
+  if (db) {
+    // Retry any D1 deltas that were queued after a transient D1 failure.
+    const byScope = new Map<string, { day?: ThrottleState; month?: ThrottleState }>();
+    for (const [throttleKey, state] of usageThrottle) {
+      if (!hasPending(state.pending)) continue;
+      const sep = throttleKey.lastIndexOf(":");
+      if (sep === -1) continue;
+      const scope = throttleKey.slice(0, sep);
+      const periodType = throttleKey.slice(sep + 1) as "day" | "month";
+      const entry = byScope.get(scope) ?? {};
+      entry[periodType] = state;
+      byScope.set(scope, entry);
+    }
+    for (const [scope, pair] of byScope) {
+      const ref = pair.day ?? pair.month;
+      if (!ref || !hasPending(ref.pending)) continue;
+      const delta = ref.pending;
+      if (pair.day) pair.day.pending = emptyPending();
+      if (pair.month) pair.month.pending = emptyPending();
+      const periods = {
+        day: pair.day?.bucket ?? periodFor("day"),
+        month: pair.month?.bucket ?? periodFor("month"),
+      };
+      try {
+        await upsertUsageD1(db, scope, periods, delta, scope !== "master" ? scope : undefined);
+      } catch (err) {
+        recordUsageError(scope, "day", err);
+        if (pair.day) addPending(pair.day.pending, delta);
+        if (pair.month) addPending(pair.month.pending, delta);
+      }
+    }
+    return;
+  }
   const kv = env.OMNI_CACHE;
   if (!kv) return;
   const jobs: Array<Promise<void>> = [];
@@ -942,15 +1106,23 @@ export async function reserveBudget(
   const daily = isPositiveLimit(budget.dailyLimitUsd) ? budget.dailyLimitUsd : undefined;
   const monthly = isPositiveLimit(budget.monthlyLimitUsd) ? budget.monthlyLimitUsd : undefined;
   if (!daily && !monthly) return noop();
+  const db = getUsageDb(env);
   const kv = env.OMNI_CACHE;
-  if (!kv) return noop();
+  if (!db && !kv) return noop();
 
   const periods = getCurrentPeriods();
   const scope = bucketKey ?? (principal.kind === "virtual" ? principal.id : "master");
   const reservation = Number.isFinite(reserveUsd) && reserveUsd > 0 ? reserveUsd : 0;
 
+  const readStoredScope = async (targetScope: string, periodType: "day" | "month"): Promise<number> => {
+    if (db) {
+      return (await readUsagePeriodD1(db, targetScope, periodType, periods[periodType]))?.estimatedCostUsd ?? 0;
+    }
+    return (await readUsageTotal(kv!, targetScope, periodType, periods[periodType])).estimatedCostUsd;
+  };
+
   const exceeds = async (periodType: "day" | "month", limit: number): Promise<boolean> => {
-    const stored = (await readUsageTotal(kv, scope, periodType, periods[periodType])).estimatedCostUsd;
+    const stored = await readStoredScope(scope, periodType);
     const pending = pendingFor(scope, periodType, periods[periodType]);
     // `recordUsage` with an explicit bucket key adds its delta there (a custom
     // provider's usage bucket, P1-A7): the comparing principal must see it too.
@@ -961,8 +1133,8 @@ export async function reserveBudget(
       (key): key is string => Boolean(key) && key !== scope,
     );
     const extraCost = (
-      await Promise.all(extraBuckets.map((bucket) => readUsageTotal(kv, bucket, periodType, periods[periodType])))
-    ).reduce((sum, record) => sum + record.estimatedCostUsd, 0);
+      await Promise.all(extraBuckets.map((bucket) => readStoredScope(bucket, periodType)))
+    ).reduce((sum, cost) => sum + cost, 0);
     const extraPending = extraBuckets.reduce(
       (sum, bucket) => sum + pendingFor(bucket, periodType, periods[periodType]).estimatedCostUsd,
       0,
@@ -1053,47 +1225,83 @@ export async function enforceBudgetAndRateLimit<R>(
   }
 }
 
+function mergeUsageWithPending(
+  principalId: string,
+  stored: UsageRecord | null,
+  periodType: "day" | "month",
+  period: string,
+): UsageRecord | null {
+  const hasStored = Boolean(
+    stored && (stored.requestCount > 0 || stored.totalTokens > 0 || stored.estimatedCostUsd > 0),
+  );
+  const pending = pendingFor(principalId, periodType, period);
+  if (!hasPending(pending)) return hasStored ? stored : null;
+  const base = hasStored && stored ? stored : emptyUsage();
+  return {
+    promptTokens: base.promptTokens + pending.promptTokens,
+    completionTokens: base.completionTokens + pending.completionTokens,
+    totalTokens: base.totalTokens + pending.promptTokens + pending.completionTokens,
+    estimatedCostUsd: base.estimatedCostUsd + pending.estimatedCostUsd,
+    requestCount: base.requestCount + pending.requestCount,
+    lastUpdated: Math.max(base.lastUpdated, Date.now()),
+  };
+}
+
 export async function getUsageSummary(
   env: EnvBindings,
   principalId: string
 ): Promise<{ daily: UsageRecord | null; monthly: UsageRecord | null }> {
+  const periods = getCurrentPeriods();
+  const db = getUsageDb(env);
+  if (db) {
+    const { daily, monthly } = await readUsageSummaryD1(db, principalId, periods);
+    return {
+      daily: mergeUsageWithPending(principalId, daily, "day", periods.day),
+      monthly: mergeUsageWithPending(principalId, monthly, "month", periods.month),
+    };
+  }
   const kv = env.OMNI_CACHE;
   if (!kv) return { daily: null, monthly: null };
 
-  const periods = getCurrentPeriods();
   const [dailyRecord, monthlyRecord] = await Promise.all([
     readUsageTotal(kv, principalId, "day", periods.day),
     readUsageTotal(kv, principalId, "month", periods.month),
   ]);
-  const dailyRaw = dailyRecord.requestCount > 0 || dailyRecord.totalTokens > 0 ? JSON.stringify(dailyRecord) : null;
-  const monthlyRaw =
-    monthlyRecord.requestCount > 0 || monthlyRecord.totalTokens > 0 ? JSON.stringify(monthlyRecord) : null;
-
-  const withPending = (raw: string | null, periodType: "day" | "month"): UsageRecord | null => {
-    let record: UsageRecord | null = null;
-    if (raw) {
-      try {
-        record = { ...emptyUsage(), ...(JSON.parse(raw) as Partial<UsageRecord>) };
-      } catch {
-        record = null;
-      }
-    }
-    const pending = pendingFor(principalId, periodType, periods[periodType]);
-    if (!hasPending(pending)) return record;
-    // Show what the budget check will see, not the stale stored copy.
-    const base = record ?? emptyUsage();
-    return {
-      promptTokens: base.promptTokens + pending.promptTokens,
-      completionTokens: base.completionTokens + pending.completionTokens,
-      totalTokens: base.totalTokens + pending.promptTokens + pending.completionTokens,
-      estimatedCostUsd: base.estimatedCostUsd + pending.estimatedCostUsd,
-      requestCount: base.requestCount + pending.requestCount,
-      lastUpdated: Math.max(base.lastUpdated, Date.now()),
-    };
-  };
 
   return {
-    daily: withPending(dailyRaw, "day"),
-    monthly: withPending(monthlyRaw, "month"),
+    daily: mergeUsageWithPending(principalId, dailyRecord, "day", periods.day),
+    monthly: mergeUsageWithPending(principalId, monthlyRecord, "month", periods.month),
   };
+}
+
+/**
+ * Fetches daily + monthly summaries for every requested principal. When D1 is
+ * bound this executes ONE single SQL query for the entire usage dashboard
+ * instead of N per-key queries.
+ */
+export async function getAllUsageSummaries(
+  env: EnvBindings,
+  principalIds: string[],
+): Promise<Map<string, { daily: UsageRecord | null; monthly: UsageRecord | null }>> {
+  const periods = getCurrentPeriods();
+  const db = getUsageDb(env);
+  if (db) {
+    const all = await readAllUsageSummariesD1(db, periods);
+    const out = new Map<string, { daily: UsageRecord | null; monthly: UsageRecord | null }>();
+    for (const id of principalIds) {
+      const row = all.get(id);
+      out.set(id, {
+        daily: mergeUsageWithPending(id, row?.daily ?? null, "day", periods.day),
+        monthly: mergeUsageWithPending(id, row?.monthly ?? null, "month", periods.month),
+      });
+    }
+    return out;
+  }
+  const out = new Map<string, { daily: UsageRecord | null; monthly: UsageRecord | null }>();
+  await Promise.all(
+    principalIds.map(async (id) => {
+      out.set(id, await getUsageSummary(env, id));
+    }),
+  );
+  return out;
 }

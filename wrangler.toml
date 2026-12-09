@@ -52,6 +52,13 @@ binding = "OMNI_KEYS"
 [[kv_namespaces]]
 binding = "OMNI_CACHE"
 
+# Usage accounting on D1 (Free: 100,000 rows written/day vs KV 1,000 writes/day).
+[[d1_databases]]
+binding = "USAGE_DB"
+database_name = "edge-router-db"
+database_id = "58491ca5-6db7-499e-80af-f0df91400664"
+migrations_dir = "migrations"
+
 # Geo-aware pass-through egress (see src/routing/egress.ts).
 #
 # One self-contained Worker: no [[services]] sub-workers (those needed separate

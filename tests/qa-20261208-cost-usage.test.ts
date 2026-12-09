@@ -203,8 +203,8 @@ describe("P1-C2 usage throttle rollover", () => {
     await recordUsage(env, master, "deepseek", 10, 0);
     await flushPendingUsage(env);
     await recordUsage(env, master, "deepseek", 10, 0);
-    // Every request is written through immediately (no debounce window).
-    expect(usageOf(store, "usage:master:day:2026-12-08")!.promptTokens).toBe(20);
+    // Pending delta is folded immediately into the summary and flushed on rollover.
+    expect((await getUsageSummary(env, "master")).daily!.promptTokens).toBe(20);
 
     // Midnight UTC: the new day starts and the old pending delta must not be lost.
     vi.setSystemTime(new Date("2026-12-09T00:00:01Z"));
@@ -309,9 +309,9 @@ describe("P1-A1 budget validation and clamping", () => {
     await recordUsage(env, master, "deepseek", 1_000_000, 0);
     const { daily } = await getUsageSummary(env, "master");
     expect(daily!.estimatedCostUsd).toBeGreaterThanOrEqual(0.14);
-    // Wait out the throttle window: the pending delta is written, then the
-    // next call's delta is pending again — the limit is counted either way.
-    vi.setSystemTime(Date.now() + 31_000);
+    // Wait out the 60s KV throttle window: the pending delta is written, then
+    // the next call's delta is pending again — the limit is counted either way.
+    vi.setSystemTime(Date.now() + USAGE_WRITE_WINDOW_MS + 1_000);
     await recordUsage(env, master, "deepseek", 1_000_000, 0);
     const { daily: after } = await getUsageSummary(env, "master");
     expect(after!.estimatedCostUsd).toBeGreaterThanOrEqual(0.28);
@@ -320,13 +320,20 @@ describe("P1-A1 budget validation and clamping", () => {
   });
 });
 
-describe("usage is visible immediately (no flush delay)", () => {
-  it("a second request in the same window is written, not held for 30 s", async () => {
+describe("KV usage batching stays immediately visible via summary and lands on flush", () => {
+  it("batches repeat requests inside the 60s window and persists them on flush", async () => {
     const { store, kv } = cacheKv();
     const env = makeEnv(kv);
     await recordUsage(env, master, "groq", 5, 2);
     await recordUsage(env, master, "groq", 5, 2);
-    // Both deltas are on disk right away: a reader sees 2 requests, not 1.
+    // Summary sees both immediately (without waiting for the window).
+    expect((await getUsageSummary(env, "master")).daily).toMatchObject({
+      requestCount: 2,
+      promptTokens: 10,
+      completionTokens: 4,
+    });
+    // Flush lands the batched delta to KV (as GET /api/admin/usage does).
+    await flushPendingUsage(env);
     const day = usageOf(store, "usage:master:day:2026-12-08");
     expect(day).toMatchObject({ requestCount: 2, promptTokens: 10, completionTokens: 4 });
   });

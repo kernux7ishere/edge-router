@@ -107,7 +107,9 @@ describe("recordUsage write throttle", () => {
     await flushPendingUsage(env);
     // 2 usage rows per scope (4) + ONE shared per-key counter write for the
     // virtual key (`vkcounters:v1`, P2 requestsCount/lastUsedAt).
-    const usagePuts = puts.filter((entry) => !entry.key.startsWith("vkcounters:"));
+    const usagePuts = puts.filter(
+      (entry) => !entry.key.startsWith("vkcounters:") && !entry.key.startsWith("usageptr:"),
+    );
     const counterPuts = puts.filter((entry) => entry.key === "vkcounters:v1");
     expect(usagePuts).toHaveLength(4);
     expect(counterPuts).toHaveLength(1);

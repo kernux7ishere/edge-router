@@ -2,6 +2,7 @@ import { Hono } from "hono";
 import { PROVIDER_REGISTRY, getProviderConfig, registerCustomProvider } from "@/config/providers";
 import {
   getAdminConfig,
+  getAdminConfigShared,
   mutateAdminConfig,
   deleteCombo,
   getAdminConfigFresh,
@@ -51,6 +52,7 @@ import { getProviderCredentials, markKeyRateLimited, selectActiveCredential } fr
 import {
   flushVirtualKeyCounters,
   flushPendingUsage,
+  getAllUsageSummaries,
   getUsageSummary,
   inspectUsage,
   loadVirtualKeyCounters,
@@ -3627,10 +3629,9 @@ adminRouter.patch("/settings", async (c) => {
 // ---------------------------------------------------------------------------
 adminRouter.get("/usage", async (c) => {
   // Land any pending delta of THIS isolate before reading (the same rule
-  // /virtual-keys already follows). Writes are synchronous now, so this is a
-  // no-op in the common case, but it makes the read correct by construction.
+  // /virtual-keys already follows).
   await flushPendingUsage(c.env).catch(() => {});
-  const cfg = await getAdminConfig(c.env);
+  const cfg = await getAdminConfigShared(c.env);
   // Query by principal id, exactly as `GET /usage/:keyId` does: a virtual
   // key's usage is stored under its id (the key itself), so any other form
   // (a masked preview, a name) would always read back null.
@@ -3638,12 +3639,18 @@ adminRouter.get("/usage", async (c) => {
     { id: "master", name: "Master Token" },
     ...Object.entries(cfg.virtualKeys || {}).map(([id, vk]) => ({ id: vk.id || id, name: vk.name || id })),
   ];
+  // When D1 is bound, read all principals in ONE SQL query instead of N queries;
+  // fall back to per-principal settled reads on error or KV backend.
+  let batched: Map<string, { daily: any; monthly: any }> | null = null;
+  if (c.env.USAGE_DB ?? c.env.DB) {
+    batched = await getAllUsageSummaries(c.env, principals.map((p) => p.id)).catch(() => null);
+  }
   // One unreadable key must not blank the whole usage page: every key is
   // settled on its own and carries its own `error` (P2).
   const summaries = await Promise.all(
     principals.map(async (p) => {
       try {
-        const usage = await getUsageSummary(c.env, p.id);
+        const usage = batched?.get(p.id) ?? (await getUsageSummary(c.env, p.id));
         return {
           id: p.id,
           name: p.name,
