@@ -657,9 +657,7 @@ export async function dispatchWithCascade(
 
               if (principal) {
                 const usage = extractTokenUsage(processed);
-                const record = recordUsage(env, principal, candidate.provider, usage.prompt, usage.completion, ...pricedArgs(adminCfg, candidate.provider));
-                if (ctx) ctx.waitUntil(record);
-                else await record;
+                await recordUsage(env, principal, candidate.provider, usage.prompt, usage.completion, ...pricedArgs(adminCfg, candidate.provider));
               }
 
               recordLatency();
@@ -702,8 +700,10 @@ export async function dispatchWithCascade(
                 await recordUsage(env, principal!, candidate.provider, 0, 0, ...pricedArgs(adminCfg, candidate.provider)).catch(() => {});
               }
             })();
-            if (ctx) ctx.waitUntil(record);
-            else await record;
+            // Awaited, not deferred: usage must be on disk before the response
+            // returns, otherwise a read from another colo can still see the
+            // previous count (the live "not recorded in-window" symptom).
+            await record;
           }
           if (ctx && !wantedStream && !responseIsStream && isRequestCacheable(request)) {
             ctx.waitUntil(cacheResponse(request, response.clone(), env, rawBody));

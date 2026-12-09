@@ -309,30 +309,37 @@ async function membershipsFor(
   return out;
 }
 
-/** A stored fragment with `kinds` added (own bitmask ∪ lists it appears in). */
+/**
+ * A stored fragment with `kinds` (and, when the store carries it, `kind_bits`)
+ * added.
+ *
+ * `kinds` is derived faithfully: from the model's OWN `kind` bitmask when the
+ * fragment has one (a decision model is a decision model, not a chat model —
+ * see the CLEF brief and P2-R1, where multi-kind means "chat bit plus another"),
+ * and otherwise from the kind lists the store actually files it under. `all` and
+ * `chat` are containers and never contribute. Only `?kind=` requests are served
+ * from a single list, so membership is what a client can verify.
+ */
 function annotateFragment(fragment: string, memberOf: string[] | undefined): string {
-  if (!fragment.includes('"kind":')) return fragment;
   let value: Record<string, unknown>;
   try {
     value = JSON.parse(fragment) as Record<string, unknown>;
   } catch {
     return fragment;
   }
-  if (typeof value.kind !== "number") return fragment;
-  // `kinds` is derived from the model's OWN bitmask, faithfully: a decision
-  // model (32) is a decision model, not a chat model (the CLEF brief and
-  // P2-R1 define multi-kind as "chat bit plus another bit", i.e. an override
-  // such as chat|decision = 33). Real list membership adds the kinds the store
-  // actually files the model under, minus `all`/`chat`, which are containers
-  // and would otherwise make every embedding claim chat.
-  const kinds = new Set(kindsOf(value.kind));
+  const named = new Set<string>();
+  if (typeof value.kind === "number") {
+    for (const k of kindsOf(value.kind)) named.add(k);
+  }
   for (const kind of memberOf ?? []) {
     if (kind === "all" || kind === "chat") continue;
     const name = LIST_KIND_NAME[kind];
-    if (name) kinds.add(name);
+    if (name) named.add(name);
   }
-  // The raw bitmask travels with the entry so the contract is checkable.
-  return JSON.stringify({ ...value, kinds: Array.from(kinds) });
+  const out: Record<string, unknown> = { ...value };
+  if (named.size > 0) out.kinds = Array.from(named);
+  if (typeof value.kind === "number") out.kind_bits = value.kind;
+  return JSON.stringify(out);
 }
 
 /**

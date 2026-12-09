@@ -3029,6 +3029,18 @@ class ComboConflict extends Error {
   }
 }
 
+/** Combo ids straight from the stored admin config (authoritative, no cache). */
+async function readStoredComboIds(env: EnvBindings): Promise<Set<string>> {
+  try {
+    const raw = await env.OMNI_KEYS?.get("admin:config");
+    if (!raw) return new Set();
+    const parsed = JSON.parse(raw) as { combos?: Record<string, unknown> };
+    return new Set(Object.keys(parsed.combos ?? {}));
+  } catch {
+    return new Set();
+  }
+}
+
 adminRouter.post("/combos", async (c) => {
   const parsed = await readBodyStrict(c);
   if (!parsed.ok) return parsed.response;
@@ -3078,10 +3090,16 @@ adminRouter.post("/combos", async (c) => {
   // first. Each start replays the check, so a retry cannot bypass it either.
   // Written from inside the mutation; the closure keeps its declared type.
   const conflictRef: { current: { name?: string } | null } = { current: null };
+  // Read the STORED document (not the isolate cache) before the mutation: the
+  // cache can lag a create made moments ago on another colo, and that lag is
+  // what turned a second create into a 200. The in-mutation check below still
+  // runs, and the mutation's own retry loop re-reads, so a key that appears
+  // mid-flight is caught too.
+  const storedIds = await readStoredComboIds(c.env);
   const cfg = await mutateAdminConfig(
     c.env,
     (cfg) => {
-    const existing = cfg.combos[id];
+    const existing = cfg.combos[id] ?? (storedIds.has(id) ? { name: id } : undefined);
     if (existing && body.overwrite !== true) {
       // Abort the mutation: throwing is the only way out of the callback. The
       // outer handler turns it into the 409 below.
@@ -3115,12 +3133,24 @@ adminRouter.post("/combos", async (c) => {
           type: "conflict",
           code: "combo_exists",
           id,
+          existingId: id,
+          overwriteAccepted: body.overwrite === true,
         },
       },
       409,
     );
   }
-  return c.json({ ok: true, combo: cfg.combos[id] });
+  return c.json(
+    {
+      ok: true,
+      combo: cfg.combos[id],
+      // Proof of what this call created: the slug it stored and the total.
+      id,
+      comboCount: Object.keys(cfg.combos).length,
+    },
+    200,
+    { "Cache-Control": "no-store" },
+  );
 });
 
 adminRouter.delete("/combos/:id", async (c) => {
