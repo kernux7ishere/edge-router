@@ -214,7 +214,8 @@ export async function buildModelsBody(
 /**
  * Endpoint names for a `kind` bitmask, in API terms ("chat", "embeddings", …)
  * so a client can tell that a model answers several endpoints. A decision
- * model also answers chat (bitmask union), which is reported as both.
+ * model's native kind is decision alone: it answers `/v1/decisions`, not chat.
+ * Only an explicit `chat|decision` override (a multi-kind model) reports both.
  */
 export function kindsOf(bitmask: number): string[] {
   const out: string[] = [];
@@ -265,8 +266,7 @@ async function kindEntries(
 }
 
 /** Every kind whose list is part of the store (`chat` is derived from `all`). */
-const LIST_KINDS_WITH_LISTS: ListEndpoint[] = [
-  "all",
+const LIST_KINDS_WITH_LISTS: ListEndpoint[] = [  "all",
   "chat",
   "embedding",
   "image",
@@ -317,8 +317,11 @@ async function membershipsFor(
  * fragment has one (a decision model is a decision model, not a chat model —
  * see the CLEF brief and P2-R1, where multi-kind means "chat bit plus another"),
  * and otherwise from the kind lists the store actually files it under. `all` and
- * `chat` are containers and never contribute. Only `?kind=` requests are served
- * from a single list, so membership is what a client can verify.
+ * `chat` are containers and never contribute — except for a fragment with NO
+ * `kind` at all, whose only evidence is where the store filed it: a
+ * label-less entry the store keeps in `chat` says `["chat"]`, never `[]`. Only
+ * `?kind=` requests are served from a single list, so membership is what a
+ * client can verify.
  */
 function annotateFragment(fragment: string, memberOf: string[] | undefined): string {
   let value: Record<string, unknown>;
@@ -328,12 +331,16 @@ function annotateFragment(fragment: string, memberOf: string[] | undefined): str
     return fragment;
   }
   const named = new Set<string>();
-  if (typeof value.kind === "number") {
-    for (const k of kindsOf(value.kind)) named.add(k);
+  const hasKind = typeof value.kind === "number" && value.kind !== 0;
+  if (hasKind) {
+    for (const k of kindsOf(value.kind as number)) named.add(k);
   }
   for (const kind of memberOf ?? []) {
-    if (kind === "all" || kind === "chat") continue;
-    const name = LIST_KIND_NAME[kind];
+    if (kind === "all") continue;
+    // A fragment without its own kind: `chat` is the only container that is
+    // also a list, so it is the only one that can speak for it.
+    if (kind === "chat" && hasKind) continue;
+    const name = LIST_KIND_NAME[kind] ?? (kind === "chat" ? "chat" : undefined);
     if (name) named.add(name);
   }
   const out: Record<string, unknown> = { ...value };
