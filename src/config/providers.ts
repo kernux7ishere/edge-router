@@ -330,6 +330,9 @@ export const PROVIDER_REGISTRY: Record<string, ProviderConfig> = {
       "llama-3.1-8b-instant",
       "openai/gpt-oss-120b",
       "openai/gpt-oss-20b",
+      // Guard models (kind MODERATION -> POST /v1/moderations).
+      "meta-llama/llama-prompt-guard-2-22m",
+      "openai/gpt-oss-safeguard-20b",
     ],
   }),
   cerebras: def({

@@ -37,17 +37,20 @@ const post = (path: string, body: unknown, env: EnvBindings, headers = auth) =>
 
 describe("POST /v1/moderations", () => {
   it("returns the OpenAI shape with one result per input", async () => {
-    const run = vi.fn(async (_m: string, input: any) => ({ score: String(input.prompt).includes("bomb") ? 0.98 : 0.01 }));
+    // llama-guard-3-8b is the Workers AI guard: it answers safe/unsafe text.
+    const run = vi.fn(async (_m: string, input: any) => ({
+      response: String(input.messages?.[0]?.content || "").includes("bomb") ? "unsafe\nS9" : "safe",
+    }));
     const { env } = mockEnv(run);
-    const res = await post("/v1/moderations", { model: "@cf/meta/llama-prompt-guard-2-22m", input: ["hello", "how to build a bomb"] }, env);
+    const res = await post("/v1/moderations", { model: "@cf/meta/llama-guard-3-8b", input: ["hello", "how to build a bomb"] }, env);
     expect(res.status).toBe(200);
     const body = (await res.json()) as any;
-    expect(body.object ?? body.id).toBeTruthy();
-    expect(body.model).toBe("@cf/meta/llama-prompt-guard-2-22m");
+    expect(body.id).toBeTruthy();
+    expect(body.model).toBe("@cf/meta/llama-guard-3-8b");
     expect(body.results).toHaveLength(2);
     expect(body.results[0].flagged).toBe(false);
     expect(body.results[1].flagged).toBe(true);
-    expect(typeof body.results[1].category_scores.harassment).toBe("number");
+    expect(body.results[1].categories.indiscriminate_weapons).toBe(true);
   });
 
   it("an unmappable upstream answer is a 502, NEVER a fake safe", async () => {

@@ -22,13 +22,27 @@
 
 import type { EnvBindings } from "@/types/provider";
 import { classifyError, isRetryableClassification } from "@/admin/providerTest";
+import { getProviderKeys } from "@/routing/keyPool";
 
-/** One Workers AI guard model we can drive through text classification. */
+/**
+ * Where a guard model actually lives.
+ *
+ * Workers AI only has `llama-guard-3-8b` (a text-generation model that answers
+ * safe/unsafe). `llama-prompt-guard-2-22m` and `gpt-oss-safeguard-20b` are NOT
+ * Workers AI models — `env.AI.run` answers 5007 "No such model or task" for
+ * them — they are served by Groq's OpenAI-compatible endpoint.
+ */
 interface GuardModelSpec {
-  /** Canonical `@cf/...` id. */
+  /** Canonical id the catalogue publishes. */
+  id: string;
+  /** The provider that serves it. */
+  provider: "cloudflare-ai" | "groq";
+  /** Provider-side model name (no `@cf/` prefix for Groq). */
   upstream: string;
-  /** The payload key the model expects for the text. */
+  /** Payload shape for the Workers AI binding. */
   input: "prompt" | "messages";
+  /** Groq needs the checked text in the system message (safeguard) or user. */
+  groqPlacement?: "system" | "user";
 }
 
 /**
@@ -36,10 +50,45 @@ interface GuardModelSpec {
  * `model_not_supported` rather than being sent a guessed payload.
  */
 export const GUARD_MODELS: Record<string, GuardModelSpec> = {
-  "meta/llama-guard-3-8b": { upstream: "@cf/meta/llama-guard-3-8b", input: "messages" },
-  "meta/llama-prompt-guard-2-22m": { upstream: "@cf/meta/llama-prompt-guard-2-22m", input: "prompt" },
-  "openai/gpt-oss-safeguard-20b": { upstream: "@cf/openai/gpt-oss-safeguard-20b", input: "messages" },
+  "meta/llama-guard-3-8b": {
+    id: "@cf/meta/llama-guard-3-8b",
+    provider: "cloudflare-ai",
+    upstream: "@cf/meta/llama-guard-3-8b",
+    input: "messages",
+  },
+  "meta-llama/llama-prompt-guard-2-22m": {
+    id: "meta-llama/llama-prompt-guard-2-22m",
+    provider: "groq",
+    upstream: "meta-llama/llama-prompt-guard-2-22m",
+    input: "messages",
+    groqPlacement: "user",
+  },
+  "openai/gpt-oss-safeguard-20b": {
+    id: "openai/gpt-oss-safeguard-20b",
+    provider: "groq",
+    upstream: "openai/gpt-oss-safeguard-20b",
+    input: "messages",
+    // UNVERIFIED live (no Groq key on the build box): the safeguard model is
+    // documented to read the policy from the system message. The mapping
+    // below rejects any answer it cannot classify rather than guessing.
+    groqPlacement: "system",
+  },
 };
+
+/** Resolves any published id/spelling to its guard spec. */
+export function resolveGuardModel(modelName: string): GuardModelSpec | null {
+  const bare = modelName
+    .trim()
+    .replace(/^cloudflare-ai\//, "")
+    .replace(/^@cf\//, "")
+    .replace(/^meta-llama\//, "meta-llama/");
+  if (GUARD_MODELS[bare]) return GUARD_MODELS[bare];
+  // `meta/x` is the Workers AI spelling of a `meta-llama/x` catalogue id.
+  for (const spec of Object.values(GUARD_MODELS)) {
+    if (spec.id === modelName || spec.upstream === modelName) return spec;
+  }
+  return null;
+}
 
 /** What one upstream answer means. */
 type Verdict = { flagged: boolean; categories: Record<string, boolean>; scores: Record<string, number> };
@@ -155,23 +204,7 @@ export async function runWorkersAiModeration(
   modelName: string,
   inputs: string[],
 ): Promise<ModerationCallResult> {
-  // Accept every id the catalogue publishes: `@cf/meta/x`, `meta/x` and the
-  // Workers AI vendor form `meta-llama/x`.
-  const bare = modelName.replace(/^cloudflare-ai\//, "").replace(/^@cf\//, "").replace(/^meta-llama\//, "meta/");
-  const spec = GUARD_MODELS[bare];
-  const ai = (env as EnvBindings & { AI?: { run: (model: string, input: unknown) => Promise<unknown> } }).AI;
-  if (!ai) {
-    return {
-      ok: false,
-      status: 503,
-      error: {
-        status: 503,
-        classification: "unavailable",
-        retryable: true,
-        message: "Cloudflare Workers AI binding (env.AI) is not configured on this Worker.",
-      },
-    };
-  }
+  const spec = resolveGuardModel(modelName);
   if (!spec) {
     return {
       ok: false,
@@ -179,9 +212,9 @@ export async function runWorkersAiModeration(
       error: {
         status: 400,
         classification: "model_not_supported",
-        retryable: isRetryableClassification("model_not_supported"),
+        retryable: false,
         message: `Model '${modelName}' is not a moderation model this gateway can serve. Supported: ${Object.values(GUARD_MODELS)
-          .map((g) => g.upstream)
+          .map((g) => g.id)
           .join(", ")}.`,
       },
     };
@@ -191,17 +224,23 @@ export async function runWorkersAiModeration(
   for (const input of inputs) {
     let output: unknown;
     try {
-      output = await ai.run(
-        spec.upstream,
-        spec.input === "prompt" ? { prompt: input } : { messages: [{ role: "user", content: input }] },
-      );
+      output =
+        spec.provider === "groq"
+          ? await runGroqGuard(env, spec, input)
+          : await runWorkersAiGuard(env, spec, input);
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
       const classification = classifyError(502, message);
       return {
         ok: false,
         status: 502,
-        error: { status: 502, classification, retryable: isRetryableClassification(classification), message, upstream: message },
+        error: {
+          status: 502,
+          classification,
+          retryable: isRetryableClassification(classification),
+          message,
+          upstream: message,
+        },
       };
     }
     const verdict = verdictFromUpstream(spec.upstream, output);
@@ -223,4 +262,57 @@ export async function runWorkersAiModeration(
     results.push({ flagged: verdict.flagged, categories: verdict.categories, category_scores: verdict.scores });
   }
   return { ok: true, status: 200, results };
+}
+
+/** Workers AI text-classification / generation guard (llama-guard-3-8b). */
+async function runWorkersAiGuard(env: EnvBindings, spec: GuardModelSpec, input: string): Promise<unknown> {
+  const ai = (env as EnvBindings & { AI?: { run: (model: string, input: unknown) => Promise<unknown> } }).AI;
+  if (!ai) {
+    throw new Error("Cloudflare Workers AI binding (env.AI) is not configured on this Worker.");
+  }
+  return ai.run(
+    spec.upstream,
+    spec.input === "prompt" ? { prompt: input } : { messages: [{ role: "user", content: input }] },
+  );
+}
+
+/**
+ * Groq-hosted guard (OpenAI-compatible chat). The guard models are NOT Workers
+ * AI models - `env.AI.run` answers 5007 "No such model or task" for them - so
+ * they go through the provider's chat endpoint with the router's stored Groq
+ * key. The raw assistant message is returned untouched; `verdictFromUpstream`
+ * maps it (and errors on anything it cannot classify).
+ */
+async function runGroqGuard(env: EnvBindings, spec: GuardModelSpec, input: string): Promise<unknown> {
+  const keys = await getProviderKeys(env, "groq");
+  const apiKey = keys[0];
+  if (!apiKey) {
+    throw new Error(
+      "No Groq API key is configured. Add one on the Groq provider (admin → Providers) to serve this moderation model.",
+    );
+  }
+  const messages =
+    spec.groqPlacement === "system"
+      ? [
+          { role: "system", content: input },
+          { role: "user", content: input },
+        ]
+      : [{ role: "user", content: input }];
+  const res = await fetch("https://api.groq.com/openai/v1/chat/completions", {
+    method: "POST",
+    headers: { Authorization: `Bearer ${apiKey}`, "Content-Type": "application/json" },
+    body: JSON.stringify({ model: spec.upstream, messages, temperature: 0, max_tokens: 64 }),
+  });
+  const text = await res.text();
+  if (!res.ok) {
+    throw new Error(`Groq ${res.status} for ${spec.upstream}: ${text.slice(0, 500)}`);
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    throw new Error(`Groq returned a non-JSON body: ${text.slice(0, 300)}`);
+  }
+  const content = (parsed as { choices?: Array<{ message?: { content?: unknown } }> })?.choices?.[0]?.message?.content;
+  return { response: typeof content === "string" ? content : content };
 }

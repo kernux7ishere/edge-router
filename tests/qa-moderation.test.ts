@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { classifyModel, kindFromRegex } from "@/models/classify";
 import { KIND } from "@/models/types";
-import { verdictFromUpstream, GUARD_MODELS } from "@/adapters/moderation";
+import { verdictFromUpstream, GUARD_MODELS, resolveGuardModel } from "@/adapters/moderation";
 
 describe("guard models are moderation, not unclassified", () => {
   it.each(["llama-guard-3-8b", "@cf/meta/llama-prompt-guard-2-22m", "gpt-oss-safeguard-20b", "meta/llama-guard-3-8b"])(
@@ -43,9 +43,23 @@ describe("upstream answer mapping", () => {
     expect(verdictFromUpstream("@cf/openai/gpt-oss-safeguard-20b", { banned: 0.9 })).toBeNull();
   });
 
-  it("only models with a known upstream shape are dispatchable", () => {
-    expect(Object.keys(GUARD_MODELS)).toEqual(
-      expect.arrayContaining(["meta/llama-guard-3-8b", "meta/llama-prompt-guard-2-22m", "openai/gpt-oss-safeguard-20b"]),
-    );
+  it("every guard model declares the provider that actually hosts it", () => {
+    expect(GUARD_MODELS["meta/llama-guard-3-8b"].provider).toBe("cloudflare-ai");
+    // The 5007 pair are Groq models, not Workers AI ones.
+    expect(GUARD_MODELS["meta-llama/llama-prompt-guard-2-22m"]).toMatchObject({ provider: "groq", upstream: "meta-llama/llama-prompt-guard-2-22m" });
+    expect(GUARD_MODELS["openai/gpt-oss-safeguard-20b"]).toMatchObject({ provider: "groq", upstream: "openai/gpt-oss-safeguard-20b" });
+  });
+
+  it("accepts every catalogue spelling of a guard id", () => {
+    for (const id of [
+      "@cf/meta/llama-guard-3-8b",
+      "meta/llama-guard-3-8b",
+      "meta-llama/llama-prompt-guard-2-22m",
+      "openai/gpt-oss-safeguard-20b",
+      "cloudflare-ai/@cf/meta/llama-guard-3-8b",
+    ]) {
+      expect(resolveGuardModel(id), id).not.toBeNull();
+    }
+    expect(resolveGuardModel("llama-3.3-70b-versatile")).toBeNull();
   });
 });
