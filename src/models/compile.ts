@@ -342,10 +342,13 @@ export async function listEntriesFromStore(kv: DictKv): Promise<Record<ListEndpo
     const union = kindsForTarget(kind || KIND.CHAT);
     const frag = fragForRoute(name, { k: union, c: 0, x: 0, t: [], g: name });
     entries.set(name, frag);
-    out.all.push(frag);
+    // File by KIND, not by list name: `all` holds the default (chat + media)
+    // kinds only, while decision/rerank are reachable solely through their own
+    // list. Treating `all` as "every model" put a decision model into the
+    // derived `all` (and therefore into chat) with no metadata behind it.
     for (const endpoint of LIST_ENDPOINTS) {
-      // `all` is filled once above; `chat` is derived from it at the end.
-      if (endpoint === "all" || endpoint === "chat") continue;
+      // `chat` is derived from `all` at the end (it is never stored).
+      if (endpoint === "chat") continue;
       if ((union & LIST_BITS[endpoint]) !== 0) out[endpoint].push(frag);
     }
   };
@@ -356,18 +359,31 @@ export async function listEntriesFromStore(kv: DictKv): Promise<Record<ListEndpo
     if (value) add(key, value.kind);
   }
 
-  // Older stores: the route key itself is the authority.
+  // Older stores: the route key itself is the authority. A route whose model
+  // is already classified keeps that kind (a partial sync must not re-file a
+  // decision route as chat); only an unknown route defaults to chat.
   const routes = await (kv as unknown as KVNamespace).list({ prefix: ROUTE_PREFIX, limit: 1000 });
+  const knownKind = (name: string): number | null => {
+    const slash = name.indexOf("/");
+    const upstream = slash > 0 ? name.slice(slash + 1) : name;
+    for (const key of [name, upstream, canonicalId(upstream, [])]) {
+      const tuple = meta[key];
+      const value = tuple ? fromTuple(tuple) : null;
+      if (value) return value.kind;
+    }
+    return null;
+  };
   for (const item of routes.keys ?? []) {
     const name = typeof item === "string" ? item : item.name;
     const bare = name.slice(ROUTE_PREFIX.length);
-    if (bare) add(bare, KIND.CHAT);
+    if (!bare || entries.has(bare)) continue;
+    add(bare, knownKind(bare) ?? KIND.CHAT);
   }
 
   const sortFrags = (a: string, b: string) => collator.compare(entryId(a), entryId(b));
   for (const endpoint of LIST_ENDPOINTS) out[endpoint].sort(sortFrags);
   // `chat` is the chat-kind subset of `all` (derived, like the store's).
-  out.chat = out.all.filter((frag) => (fragmentKind(frag) & KIND.CHAT) !== 0);
+  out.chat = out.all.filter((frag) => (fragmentKindWithClass(frag) & KIND.CHAT) !== 0);
   return out;
 }
 
@@ -555,6 +571,15 @@ export async function patchLists(
       if ((route.k & LIST_BITS[endpoint]) !== 0) byId.set(name, fragForRoute(name, route));
       else byId.delete(name);
     }
+    // A route shared by several endpoints is rewritten in every list, and a
+    // decision-only route rebuilt as `chat|decision` (a multi-kind override)
+    // must not leave its old decision fragment behind: every list a stale copy
+    // sits in takes the same new fragment.
+    const fresh = new Map(routes.map(([name, route]) => [name, fragForRoute(name, route)]));
+    for (const [id, frag] of byId) {
+      const next = fresh.get(id);
+      if (next && next !== frag) byId.set(id, next);
+    }
     const next = Array.from(byId.entries())
       .sort((a, b) => collator.compare(a[0], b[0]))
       .map(([, frag]) => frag);
@@ -593,11 +618,11 @@ function chatFragments(allList: string): string[] {
   // the derived list always has one shape.
   return entries
     .map((entry) => (typeof entry === "string" ? entry : JSON.stringify(entry)))
-    .filter((frag) => (fragmentKind(frag) & KIND.CHAT) !== 0);
+    .filter((frag) => (fragmentKindWithClass(frag) & KIND.CHAT) !== 0);
 }
 
 /** The `kind` field of a stored fragment (0 when absent). */
-function fragmentKind(frag: string): number {
+export function fragmentKind(frag: string): number {
   const marker = '"kind":';
   const at = frag.indexOf(marker);
   if (at < 0) return 0;
@@ -605,6 +630,58 @@ function fragmentKind(frag: string): number {
   const raw = frag.slice(at + marker.length, end < 0 ? undefined : end).replace(/[}\s]/g, "");
   const value = Number(raw);
   return Number.isFinite(value) ? value : 0;
+}
+
+/**
+ * The kind of a fragment for list derivation: its own `kind`, or — when the
+ * fragment predates the field — the kind implied by its id as classified now
+ * (a label-less decision id must never fall into `all`/`chat` as a chat model).
+ */
+function fragmentKindWithClass(frag: string): number {
+  const stored = fragmentKind(frag);
+  if (stored !== 0) return stored;
+  const id = entryId(frag);
+  if (!id) return KIND.CHAT;
+  return classifyModel({ name: id, providerIds: id.includes("/") ? [id.split("/")[0]] : [] }).kind || KIND.CHAT;
+}
+
+/**
+ * Diagnostic: the id set of every kind list, plus the pairwise overlap between
+ * `chat` and each other list. This is what "multi-kind overlap 0" is about — a
+ * decision model is in `decision` only, so `chat ∩ decision` is empty unless a
+ * model's kind is the multi-kind override `chat|decision`.
+ *
+ * Pure over the stored list values (`model:list:*` as read, or the result of
+ * `listEntriesFromStore`); `chat` is derived exactly like the read path does.
+ */
+export function listDiagnostics(values: Partial<Record<ListEndpoint, string | null>>): {
+  ids: Record<ListEndpoint, string[]>;
+  chatOverlap: Record<Exclude<ListEndpoint, "all" | "chat">, string[]>;
+} {
+  const ids = {} as Record<ListEndpoint, string[]>;
+  for (const endpoint of LIST_ENDPOINTS) {
+    const raw =
+      endpoint === "chat"
+        ? deriveChatList(normalizeStoredList(values.all))
+        : normalizeStoredList(values[endpoint]);
+    const out: string[] = [];
+    try {
+      const parsed: unknown = JSON.parse(raw);
+      if (Array.isArray(parsed)) {
+        for (const frag of parsed) if (typeof frag === "string") out.push(entryId(frag));
+      }
+    } catch {
+      // An unreadable list is an empty one, as on the read path.
+    }
+    ids[endpoint] = out.sort((a, b) => collator.compare(a, b));
+  }
+  const chatSet = new Set(ids.chat);
+  const chatOverlap = {} as Record<Exclude<ListEndpoint, "all" | "chat">, string[]>;
+  for (const endpoint of LIST_ENDPOINTS) {
+    if (endpoint === "all" || endpoint === "chat") continue;
+    chatOverlap[endpoint] = ids[endpoint].filter((id) => chatSet.has(id));
+  }
+  return { ids, chatOverlap };
 }
 
 /** What one target of a compile pass resolves to (kind/ctx per target, R6). */

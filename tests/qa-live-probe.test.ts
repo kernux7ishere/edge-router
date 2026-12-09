@@ -199,10 +199,11 @@ describe("live probe reproduction — routed pass-through", () => {
 });
 
 describe("live probe reproduction — model entries carry kinds", () => {
-  it("a compiled list entry shows every endpoint it answers", async () => {
+  it("a multi-kind (chat|decision override) entry reports both endpoints", async () => {
     const { env, data } = createMockEnv();
     const kv = { get: env.OMNI_KEYS!.get as any, put: async (k: string, v: string) => void data.set(k, v) } as DictKv;
-    // chat|decision: one model answering two endpoints.
+    // chat|decision: one model answering two endpoints (an explicit override —
+    // a plain decision model is decision-only, see qa-multi-kind-contract).
     data.set("model:list:all", JSON.stringify([
       JSON.stringify({ id: "clef-omni", object: "model", kind: 33, caps: 0 }),
       JSON.stringify({ id: "flux-1-schnell", object: "model", kind: 4, caps: 0 }),
@@ -217,5 +218,26 @@ describe("live probe reproduction — model entries carry kinds", () => {
     // handled — this is what a plain `includes('"kind":')` got wrong.
     expect(model?.kinds).toEqual(expect.arrayContaining(["chat", "decisions"]));
     void kv;
+  });
+
+  it("a decision-only clef-omni is listed as decisions, never chat", async () => {
+    const { env, data } = createMockEnv();
+    data.set("model:list:all", JSON.stringify([
+      JSON.stringify({ id: "llama-3.3-70b-versatile", object: "model", kind: 1, caps: 0 }),
+    ]));
+    data.set("model:list:decision", JSON.stringify([
+      JSON.stringify({ id: "clef-omni", object: "model", kind: 32, caps: 0 }),
+    ]));
+    data.set("model:synced", "1");
+    invalidateCache();
+    const chat = (await (await app.request("/v1/models?kind=chat", { headers: master }, env)).json()) as {
+      data: Array<{ id: string; kinds?: string[] }>;
+    };
+    expect(chat.data.map((entry) => entry.id)).not.toContain("clef-omni");
+    const decision = (await (await app.request("/v1/models?kind=decision", { headers: master }, env)).json()) as {
+      data: Array<{ id: string; kinds?: string[] }>;
+    };
+    const entry = decision.data.find((e) => e.id === "clef-omni");
+    expect(entry?.kinds).toEqual(["decisions"]);
   });
 });
