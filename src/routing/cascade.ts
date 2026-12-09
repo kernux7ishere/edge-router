@@ -274,10 +274,14 @@ function pricedArgs(adminCfg: AdminConfig, providerId: string): [
   string | undefined,
 ] {
   const cp = adminCfg.customProviders?.[normalizeProviderId(providerId)];
+  // Price a custom provider from its stored rates, but record the usage under
+  // the CALLER (no bucketKey): the row used to move to `usage:<provider>:…`,
+  // so the principal's own usage never saw the request at all (live: a chat
+  // through a custom provider left the master's day count empty).
   if (!cp) return [null, undefined];
   return [
     { costPerMillionInput: cp.costPerMillionInput, costPerMillionOutput: cp.costPerMillionOutput },
-    cp.id,
+    undefined,
   ];
 }
 
