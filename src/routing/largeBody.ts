@@ -72,11 +72,11 @@ export interface LargeBody {
    */
   detectGatewayFieldOnStream(): boolean;
   /**
-   * Drains a still-streaming body and returns true when a gateway-only field
-   * appears anywhere in it (P2-R5: the head/tail windows miss a mid-body field
-   * in a multi-MB payload).
+   * Drains a still-streaming body (optionally capped at `maxBytes` so multi-MB
+   * streaming payloads are never buffered into RAM) and returns true when a
+   * gateway-only field appears in the scanned bytes.
    */
-  scanWholeBodyForGatewayFields(): Promise<boolean>;
+  scanWholeBodyForGatewayFields(maxBytes?: number): Promise<boolean>;
 }
 
 export type PreparedChatBody =
@@ -224,6 +224,19 @@ function findStreamFlag(text: string): boolean | undefined {
 
 function hasGatewayFields(text: string): boolean {
   return GATEWAY_ONLY_FIELDS.some((field) => text.includes(`"${field}"`));
+}
+
+/** Scans chunks sequentially with a small carry window to avoid multi-MB copies. */
+function scanChunksForGatewayFields(chunks: Uint8Array[]): boolean {
+  const decoder = new TextDecoder();
+  let carry = "";
+  for (const chunk of chunks) {
+    const text = carry + decoder.decode(chunk, { stream: true });
+    if (hasGatewayFields(text)) return true;
+    carry = text.length > FIELD_WINDOW_BYTES ? text.slice(-FIELD_WINDOW_BYTES) : text;
+  }
+  const tail = carry + decoder.decode();
+  return hasGatewayFields(tail);
 }
 
 function concatBytes(chunks: Uint8Array[], maxBytes?: number): Uint8Array {
@@ -400,7 +413,7 @@ function buildLargeBody(params: {
     makeBody(model?: string) {
       const replacement =
         model != null && params.span != null && model !== params.span.value
-          ? textEncoder.encode(model)
+          ? textEncoder.encode(JSON.stringify(model).slice(1, -1))
           : null;
       const splice: Splice | null =
         replacement && params.span
@@ -439,17 +452,39 @@ function buildLargeBody(params: {
       // A still-streaming body is forwarded chunk by chunk; the head/tail
       // windows checked at prepare time are the best bound available without
       // buffering the payload (the fast path is only used when none matched).
-      if (params.streaming && reader) return false;
-      return hasGatewayFields(textDecoder.decode(concatBytes(chunks)));
+      if (streaming && reader) return false;
+      return scanChunksForGatewayFields(chunks);
     },
 
-    /** Drains the request and scans the whole payload for gateway fields. */
-    async scanWholeBodyForGatewayFields(): Promise<boolean> {
-      if (params.streaming && reader) {
-        // Read the rest now; the scan happens below on the complete body.
-        await this.readAllText();
+    /**
+     * Drains up to `maxBytes` (or the whole stream when omitted) and scans
+     * the buffered chunks for gateway-only fields without copying the whole
+     * payload into one contiguous buffer.
+     */
+    async scanWholeBodyForGatewayFields(maxBytes?: number): Promise<boolean> {
+      if (streaming && reader) {
+        if (maxBytes != null && totalBytes > maxBytes) {
+          return scanChunksForGatewayFields(chunks);
+        }
+        while (streaming && reader) {
+          if (maxBytes != null && totalBytes > maxBytes) break;
+          const { done, value } = await reader.read();
+          if (done) {
+            const active = reader;
+            reader = null;
+            streaming = false;
+            try {
+              active.releaseLock();
+            } catch {}
+            break;
+          }
+          if (value?.byteLength) {
+            chunks.push(value);
+            totalBytes += value.byteLength;
+          }
+        }
       }
-      return hasGatewayFields(textDecoder.decode(concatBytes(chunks)));
+      return scanChunksForGatewayFields(chunks);
     },
 
     async cancel(): Promise<void> {

@@ -19,7 +19,7 @@
  */
 
 import { forbidden, type AuthPrincipal } from "@/admin/auth";
-import type { AdminConfig } from "@/admin/store";
+import { egressSettingFor, type AdminConfig } from "@/admin/store";
 import { parseCredentialPayload, applyHeaderHooks } from "@/adapters/openai-compatible";
 import {
   GEMINI_OPENAI_COMPAT_BASE_URL,
@@ -32,10 +32,16 @@ import { proxiedFetch } from "@/config/upstreamProxy";
 import { isRequestModelAllowed, resolveCandidates } from "@/routing/cascade";
 import { selectCredentialForAttempt } from "@/routing/keyPool";
 import { isProviderAvailable } from "@/routing/circuitBreaker";
+import { egressFetchWithFallback, tagEgressHeaders, type EgressPath } from "@/routing/egress";
 import { resolveRequestProxy } from "@/routing/proxyResolver";
 import { boundedInt, withDeadline } from "@/routing/resilience";
-import { enforceBudgetAndRateLimit, estimateMaxRequestCost, virtualKeyBudget } from "@/routing/costTracker";
-import { withRateLimit } from "@/routing/rateLimiter";
+import {
+  enforceBudgetAndRateLimit,
+  estimateMaxRequestCost,
+  meterStreamResponse,
+  recordUsage,
+  virtualKeyBudget,
+} from "@/routing/costTracker";
 import type { ChatCompletionRequest } from "@/types/openai";
 import type { EnvBindings } from "@/types/provider";
 import type { LargeBody } from "./largeBody";
@@ -112,6 +118,80 @@ function stripProviderPrefix(
 
 function keyStrategyFor(adminCfg: AdminConfig, providerId: string) {
   return adminCfg.providerSettings?.[providerId]?.keyStrategy ?? "priority";
+}
+
+function pricingForProvider(adminCfg: AdminConfig, providerId: string) {
+  const cp = adminCfg.customProviders?.[normalizeProviderId(providerId)];
+  if (!cp) return null;
+  const hasRates = (cp.costPerMillionInput ?? 0) > 0 || (cp.costPerMillionOutput ?? 0) > 0;
+  return hasRates
+    ? { costPerMillionInput: cp.costPerMillionInput, costPerMillionOutput: cp.costPerMillionOutput }
+    : null;
+}
+
+async function meterAndFinalizeResponse(
+  opts: LargeFastPathOptions,
+  providerId: string,
+  modelId: string,
+  response: Response,
+  egress: EgressPath | null,
+): Promise<Response> {
+  const baseForwarded = forwardUpstreamResponse(response);
+  const forwarded = egress ? tagEgressHeaders(baseForwarded, egress, providerId) : baseForwarded;
+  const { env, adminCfg, principal, body } = opts;
+  if (!principal || !response.ok) return forwarded;
+
+  const pricing = pricingForProvider(adminCfg, providerId);
+  const responseIsStream = (forwarded.headers.get("content-type") || "")
+    .toLowerCase()
+    .includes("text/event-stream");
+
+  if (responseIsStream) {
+    return meterStreamResponse(
+      env,
+      principal,
+      providerId,
+      forwarded,
+      opts.ctx,
+      pricing,
+      undefined,
+      modelId,
+    );
+  }
+
+  const cloned = forwarded.clone();
+  const fallbackPromptTokens = Math.ceil((body.knownLength || body.totalBytes) / 4);
+  const usageTask = (async () => {
+    try {
+      const parsed = (await cloned.json()) as { usage?: Record<string, unknown> } | null;
+      const usage = parsed?.usage;
+      const rawPrompt = Number(usage?.prompt_tokens ?? usage?.input_tokens ?? 0);
+      const rawCompletion = Number(usage?.completion_tokens ?? usage?.output_tokens ?? 0);
+      const hasObserved =
+        (Number.isFinite(rawPrompt) && rawPrompt > 0) ||
+        (Number.isFinite(rawCompletion) && rawCompletion > 0);
+      const promptTokens =
+        hasObserved && Number.isFinite(rawPrompt) && rawPrompt > 0
+          ? Math.floor(rawPrompt)
+          : fallbackPromptTokens;
+      const completionTokens =
+        hasObserved && Number.isFinite(rawCompletion) && rawCompletion > 0
+          ? Math.floor(rawCompletion)
+          : 0;
+      await recordUsage(env, principal, providerId, promptTokens, completionTokens, pricing, undefined, modelId);
+    } catch {
+      await recordUsage(env, principal, providerId, fallbackPromptTokens, 0, pricing, undefined, modelId).catch(
+        () => {},
+      );
+    }
+  })();
+
+  if (opts.ctx) {
+    opts.ctx.waitUntil(usageTask);
+  } else {
+    await usageTask;
+  }
+  return forwarded;
 }
 
 async function forwardToHeavyFallback(
@@ -196,12 +276,10 @@ export async function tryLargeBodyFastPath(
       ? estimateMaxRequestCost(candidates[0].provider, estimateTokens, 0)
       : 0;
     const guarded = await enforceBudgetAndRateLimit(env, principal, virtualKeyBudget(virtual), {
+      ctx: opts.ctx,
       quotaSharingOverride: adminCfg.gatewaySettings?.enableQuotaSharing,
       reserveUsd,
-      dispatch: () =>
-        withRateLimit(env, principal, adminCfg.gatewaySettings?.enableQuotaSharing, () =>
-          dispatchFastPath(opts),
-        ),
+      dispatch: () => dispatchFastPath(opts),
     });
     return guarded;
   }
@@ -216,12 +294,25 @@ export async function tryLargeBodyFastPath(
 async function dispatchFastPath(opts: LargeFastPathOptions): Promise<Response | null> {
   const { env, adminCfg, principal, body } = opts;
 
-  // P2-R5: a gateway-only field can sit between the head and tail windows; a
-  // buffered body is scanned in full before it is forwarded.
-  // The head/tail windows miss a field between them: drain the body and scan
-  // it in full before anything is forwarded (P2-R5).
-  const hasGatewayFieldsInBody =
-    body.hasGatewayFields || body.detectGatewayFieldOnStream() || (await body.scanWholeBodyForGatewayFields());
+  // P2-R5: scan for gateway-only fields without buffering multi-MB streaming
+  // bodies into RAM. Bodies that are already buffered or <= 512 KB can be
+  // scanned in full cheaply; true multi-MB streaming bodies rely on the
+  // bounded head/tail windows (plus request headers) to preserve zero-buffer
+  // streaming.
+  const isMultiMbStreaming =
+    body.streaming &&
+    (body.knownLength > NORMAL_FALLBACK_LIMIT_BYTES || body.totalBytes > NORMAL_FALLBACK_LIMIT_BYTES);
+  const hasGatewayHeader =
+    Boolean(opts.requestHeaders.get("x-edgerouter-routing-strategy")) ||
+    Boolean(opts.requestHeaders.get("x-edgerouter-enable-search"));
+  let hasGatewayFieldsInBody = body.hasGatewayFields || hasGatewayHeader;
+  if (!hasGatewayFieldsInBody && !isMultiMbStreaming) {
+    if (!body.streaming) {
+      hasGatewayFieldsInBody = body.detectGatewayFieldOnStream();
+    } else {
+      hasGatewayFieldsInBody = await body.scanWholeBodyForGatewayFields(NORMAL_FALLBACK_LIMIT_BYTES);
+    }
+  }
   if (hasGatewayFieldsInBody) {
     // The body is now fully buffered, so the normal parser (which handles these
     // fields exactly) can take it when it is small enough; otherwise reject.
@@ -354,53 +445,60 @@ async function dispatchFastPath(opts: LargeFastPathOptions): Promise<Response | 
     endpoint = base.endsWith("/chat/completions") ? base : `${base}/chat/completions`;
   }
 
-  const headers: Record<string, string> = {
-    "Content-Type": "application/json",
-    ...(provider?.headers || {}),
-    Accept: body.stream ? "text/event-stream" : "application/json",
-  };
-  if (token) headers.Authorization = `Bearer ${token}`;
-  if (providerId === "openrouter") headers["X-Title"] = "EdgeRouter";
-  applyHeaderHooks(headerHooks, headers, cred, providerId);
-
-  const { relayUrl, upstreamProxyUrl } = resolveRequestProxy(adminCfg, providerId, credential);
   const timeoutMs = boundedInt(env.CASCADE_TIMEOUT_MS, 45000, 5000, 120000);
+  const egressSetting = egressSettingFor(adminCfg, providerId);
   // P2-R3: a refused/limited key rotates to the next one (and a tripped
   // provider is skipped before any request), like the regular cascade.
   if (!(await isProviderAvailable(env, providerId))) {
     return rejectLargeBody(opts, `Provider '${providerId}' is temporarily unavailable.`);
   }
   const tried = new Set<string>();
-  let last: Response | null = null;
+  let last: { response: Response; egress: EgressPath | null } | null = null;
   for (let attempt = 0; attempt < 4; attempt++) {
     const current =
       attempt === 0
         ? credential
         : await selectCredentialForAttempt(env, providerId, targetModel, tried, keyStrategyFor(adminCfg, providerId));
     if (!current) break;
-    if (attempt > 0) {
-      tried.add(credential.apiKey);
-      const nextToken = parseCredentialPayload(current.apiKey).token;
-      if (nextToken) headers.Authorization = `Bearer ${nextToken}`;
-    }
-    const response = await withDeadline(
-      (signal) =>
-        proxiedFetch(
-          endpoint,
-          { method: "POST", headers, body: body.makeBody(targetModel), signal },
-          relayUrl,
-          upstreamProxyUrl,
-        ),
-      timeoutMs,
-    );
+    tried.add(current.apiKey);
+
+    const attemptCred = attempt === 0 ? cred : parseCredentialPayload(current.apiKey);
+    const attemptToken = attemptCred.token;
+    const headers: Record<string, string> = {
+      "Content-Type": "application/json",
+      ...(provider?.headers || {}),
+      Accept: body.stream ? "text/event-stream" : "application/json",
+    };
+    if (attemptToken) headers.Authorization = `Bearer ${attemptToken}`;
+    if (providerId === "openrouter") headers["X-Title"] = "EdgeRouter";
+    applyHeaderHooks(headerHooks, headers, attemptCred, providerId);
+
+    const { relayUrl, upstreamProxyUrl } = resolveRequestProxy(adminCfg, providerId, current);
+    let egress: EgressPath | null = null;
+    const response = await withDeadline(async (signal) => {
+      const init: RequestInit = {
+        method: "POST",
+        headers,
+        body: body.makeBody(targetModel),
+        signal,
+      };
+      if (relayUrl || upstreamProxyUrl) {
+        return proxiedFetch(endpoint, init, relayUrl, upstreamProxyUrl);
+      }
+      const res = await egressFetchWithFallback(env, providerId, endpoint, init, fetch, egressSetting);
+      egress = res.egress;
+      return res.response;
+    }, timeoutMs);
+
     if ((response.status === 401 || response.status === 403 || response.status === 429) && !response.bodyUsed) {
       // Key-scoped failure: the next key of this provider may work.
-      last = response;
-      tried.add(current.apiKey);
+      last = { response, egress };
       continue;
     }
-    return forwardUpstreamResponse(response);
+    return meterAndFinalizeResponse(opts, providerId, candidate.model, response, egress);
   }
-  if (last) return forwardUpstreamResponse(last);
+  if (last) {
+    return meterAndFinalizeResponse(opts, providerId, candidate.model, last.response, last.egress);
+  }
   return rejectLargeBody(opts, `No key is available for provider '${providerId}'.`);
 }

@@ -27,6 +27,7 @@
  * (and failed with `[code: 10143]` when they were missing).
  */
 
+import { redactSecrets, validateSafeOutboundUrl } from "@/config/urlSafety";
 import type { EnvBindings } from "@/types/provider";
 
 /** How one provider reaches its upstream. */
@@ -38,6 +39,8 @@ export type EgressPath = `do-${string}` | "direct";
 export interface EgressSetting {
   mode?: EgressMode;
   region?: string;
+  /** Optional DO shard count (>1 distributes across `<provider>-<region>-<n>`). Defaults to 1. */
+  shardCount?: number;
 }
 
 /**
@@ -89,9 +92,16 @@ export function resolveEgress(providerId: string, setting?: EgressSetting): {
   return { mode, region };
 }
 
+const shardCounters = new Map<string, number>();
+
 /** DO namespace names are per-target so two targets never share a location. */
-function egressDoName(providerId: string, regionHint: string): string {
-  return `${providerId}-${regionHint}`;
+export function egressDoName(providerId: string, regionHint: string, shardCount = 1): string {
+  const count = Number.isFinite(shardCount) ? Math.floor(shardCount) : 1;
+  if (count <= 1) return `${providerId}-${regionHint}`;
+  const base = `${providerId}-${regionHint}`;
+  const next = shardCounters.get(base) ?? 0;
+  shardCounters.set(base, (next + 1) % count);
+  return `${base}-${next}`;
 }
 
 /** Horizontal diagnostic header set on every upstream response. */
@@ -124,7 +134,7 @@ export async function egressFetch(
   const egress = env?.EGRESS ?? env?.ctx?.exports?.EgressDO;
   const route = resolveEgress(providerId, setting);
   if (route.mode === "do" && egress) {
-    const stub = egress.getByName(egressDoName(providerId, route.region), {
+    const stub = egress.getByName(egressDoName(providerId, route.region, setting?.shardCount), {
       locationHint: route.region,
     });
     return { response: await stub.fetch(targetUrl, init), egress: `do-${route.region}` };
@@ -166,7 +176,8 @@ export async function egressFetchWithFallback(
     return await egressFetch(env, providerId, targetUrl, init, directFetch, setting);
   } catch (err) {
     if (!env?.EGRESS && !env?.ctx?.exports?.EgressDO) throw err;
-    console.error(`[egress] ${providerId} Durable Object failed, falling back to direct:`, err);
+    const detail = redactSecrets(err instanceof Error ? err.message : String(err));
+    console.error(`[egress] ${providerId} Durable Object failed, falling back to direct: ${detail}`);
     return { response: await directFetch(targetUrl, init), egress: "direct" };
   }
 }
@@ -183,6 +194,19 @@ export class EgressDO implements DurableObject {
   constructor(_state: DurableObjectState, _env: unknown) {}
 
   async fetch(request: Request): Promise<Response> {
+    const check = validateSafeOutboundUrl(request.url, { allowHttp: true });
+    if (!check.ok) {
+      return Response.json(
+        {
+          error: {
+            message: `Egress blocked unsafe target URL: ${check.reason}`,
+            type: "forbidden",
+            code: "unsafe_egress_url",
+          },
+        },
+        { status: 403 },
+      );
+    }
     // The Worker addresses the target by absolute URL; forward verbatim.
     return fetch(request);
   }

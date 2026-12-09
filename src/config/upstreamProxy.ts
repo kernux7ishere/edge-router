@@ -16,6 +16,8 @@
  * An empty proxy leaves the request untouched.
  */
 
+import { isSafeOutboundUrl } from "@/config/urlSafety";
+
 /** Placeholder-based relay template, e.g. `https://relay.example.com/?url={url}`. */
 const TEMPLATE_PLACEHOLDER = /\{url(_raw)?\}/g;
 
@@ -49,15 +51,8 @@ export function isValidProxyUrl(proxyUrl?: string | null): boolean {
   const value = (proxyUrl || "").trim();
   if (!value) return true;
 
-  const candidate = value.includes("{url}")
-    ? value.replace(TEMPLATE_PLACEHOLDER, "https%3A%2F%2Fexample.com")
-    : value;
-  try {
-    const url = new URL(candidate);
-    return url.protocol === "http:" || url.protocol === "https:";
-  } catch {
-    return false;
-  }
+  const candidate = value.replace(TEMPLATE_PLACEHOLDER, "https%3A%2F%2Fexample.com");
+  return isSafeOutboundUrl(candidate, { allowHttp: true });
 }
 
 const BASE64_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
@@ -100,18 +95,17 @@ export function proxiedFetch(
   return fetch(buildProxiedUrl(targetUrl, proxyUrl), { ...init, headers });
 }
 
-const UPSTREAM_PROXY_PROTOCOLS = new Set(["http:", "https:", "socks5:", "socks5h:"]);
-
-/** Validates an upstream proxy URL (`http(s)://` or `socks5(h)://`, auth allowed). */
+/**
+ * Validates an upstream proxy URL (`http(s)://` or `socks5(h)://`, auth allowed)
+ * and blocks SSRF targets (cloud metadata, RFC1918, loopback HTTP).
+ * Localhost SOCKS5 tunnels (`socks5(h)://127.0.0.1:...`) are permitted since
+ * relays commonly dial a local tunnel daemon on the relay host.
+ */
 export function isValidUpstreamProxyUrl(value?: string | null): boolean {
   const candidate = (value || "").trim();
   if (!candidate) return true;
-  try {
-    const url = new URL(candidate);
-    return UPSTREAM_PROXY_PROTOCOLS.has(url.protocol) && Boolean(url.hostname);
-  } catch {
-    return false;
-  }
+  const allowLocalhost = /^socks5h?:\/\//i.test(candidate);
+  return isSafeOutboundUrl(candidate, { allowHttp: true, allowSocks: true, allowLocalhost });
 }
 
 /** Hides proxy credentials before they are returned to the dashboard. */

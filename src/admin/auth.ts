@@ -73,9 +73,77 @@ interface AuthFailureEntry {
 
 const adminAuthFailures = new Map<string, AuthFailureEntry>();
 
-/** Test helper: forget every recorded admin auth failure. */
+/**
+ * Per-isolate negative cache for unknown `sk-*` bearer tokens.
+ * Prevents repeated unauthenticated `Bearer sk-invalid` requests from burning
+ * 5-6 KV reads + a 150ms propagation sleep on every hit.
+ */
+export const UNKNOWN_SK_TTL_MS = 10_000;
+export const UNKNOWN_SK_MAX_ENTRIES = 1_000;
+
+let unknownSkTokensByEnv = new WeakMap<object, Map<string, number>>();
+const fallbackUnknownSkTokens = new Map<string, number>();
+
+function unknownSkCacheFor(env: EnvBindings | undefined): Map<string, number> {
+  const key = (env?.OMNI_KEYS ?? env) as unknown as object | undefined;
+  if (!key || typeof key !== "object") return fallbackUnknownSkTokens;
+  let map = unknownSkTokensByEnv.get(key);
+  if (!map) {
+    map = new Map<string, number>();
+    unknownSkTokensByEnv.set(key, map);
+  }
+  return map;
+}
+
+function recordUnknownSkToken(cache: Map<string, number>, token: string, now: number): void {
+  if (cache.size >= UNKNOWN_SK_MAX_ENTRIES) {
+    for (const [k, exp] of cache) {
+      if (exp <= now) cache.delete(k);
+    }
+    while (cache.size >= UNKNOWN_SK_MAX_ENTRIES) {
+      const oldest = cache.keys().next().value;
+      if (oldest === undefined) break;
+      cache.delete(oldest);
+    }
+  }
+  cache.set(token, now + UNKNOWN_SK_TTL_MS);
+}
+
+/** Clears cached negative lookup for a specific `sk-*` token (or all for `env`). */
+export function clearUnknownSkToken(env: EnvBindings | undefined, token?: string): void {
+  const cache = unknownSkCacheFor(env);
+  if (token) cache.delete(token);
+  else cache.clear();
+}
+
+const textEncoder = new TextEncoder();
+
+/** Constant-time string comparison over UTF-8 bytes (uses `crypto.subtle.timingSafeEqual` when available). */
+function timingSafeEqualStrings(a: string, b: string): boolean {
+  const aBytes = textEncoder.encode(a);
+  const bBytes = textEncoder.encode(b);
+  if (aBytes.byteLength !== bBytes.byteLength) return false;
+  if (aBytes.byteLength === 0) return true;
+  const subtle = (typeof crypto !== "undefined" ? crypto.subtle : undefined) as
+    | (SubtleCrypto & {
+        timingSafeEqual?: (a: ArrayBufferView | ArrayBuffer, b: ArrayBufferView | ArrayBuffer) => boolean;
+      })
+    | undefined;
+  if (typeof subtle?.timingSafeEqual === "function") {
+    return subtle.timingSafeEqual(aBytes, bBytes);
+  }
+  let diff = 0;
+  for (let i = 0; i < aBytes.byteLength; i++) {
+    diff |= aBytes[i] ^ bBytes[i];
+  }
+  return diff === 0;
+}
+
+/** Test helper: forget every recorded admin auth failure and negative token entry. */
 export function resetAdminAuthLimiter(): void {
   adminAuthFailures.clear();
+  unknownSkTokensByEnv = new WeakMap<object, Map<string, number>>();
+  fallbackUnknownSkTokens.clear();
 }
 
 function pruneAuthFailures(entry: AuthFailureEntry, now: number): void {
@@ -147,35 +215,68 @@ export async function resolvePrincipal(
   const master = (cfg.authToken && cfg.authToken.trim()) || c.env.AUTH_TOKEN;
   if (!master) return null;
 
-  if (token && token === master) {
+  if (token && timingSafeEqualStrings(token, master)) {
     return { kind: "master", id: "master" };
   }
 
   // Virtual (client) API keys are self-issued: `sk-` plus legacy `sk-vr-`/`sk-er-`.
   // Matching is prefix-only; the exact key must still exist in the key store.
   if (token.startsWith("sk-")) {
+    const negCache = unknownSkCacheFor(c.env);
     const found = principalForVirtualKey(cfg, token);
-    if (found) return found;
-    // A key created a moment ago can be missing from this isolate's cached
-    // copy (another POP wrote it, or the cache predates the write). Re-read
-    // before answering 401 — a freshly issued key used immediately must work,
-    // and a bad key still ends as 401. `reloadAdminConfigKeys` is throttled and
-    // only returns a genuinely newer stored copy.
-    for (let attempt = 0; attempt < 2; attempt++) {
-      if (attempt > 0) await new Promise<void>((resolve) => setTimeout(resolve, 150));
-      const fresh = await reloadAdminConfigKeys(c.env, { force: attempt > 0 });
-      if (!fresh) break;
-      cfg = fresh;
-      const retried = principalForVirtualKey(cfg, token);
-      if (retried) return retried;
+    if (found) {
+      negCache.delete(token);
+      return found;
     }
-    // The key may be too new for this colo's config document: its per-key
-    // record propagates on its own, so a freshly issued key works on first use
-    // instead of answering 401 for the propagation window.
-    const fast = await lookupNewVirtualKey(c.env, token);
-    if (fast) {
-      return principalForVirtualKey({ virtualKeys: { [token]: fast } } as import("./store").AdminConfig, token);
+
+    const now = Date.now();
+    const negExpires = negCache.get(token);
+    if (negExpires !== undefined) {
+      if (negExpires > now) return null;
+      negCache.delete(token);
     }
+
+    if (c.env?.OMNI_KEYS) {
+      // A key created a moment ago can be missing from this isolate's cached
+      // copy (another POP wrote it, or the cache predates the write). Re-read
+      // before answering 401 — a freshly issued key used immediately must work,
+      // and a bad key still ends as 401. `reloadAdminConfigKeys` is throttled
+      // on attempt 0; if it misses, check the per-key fast record immediately
+      // and then retry once with `force: true` after a brief propagation wait.
+      for (let attempt = 0; attempt < 2; attempt++) {
+        if (attempt > 0) await new Promise<void>((resolve) => setTimeout(resolve, 150));
+        const fresh = await reloadAdminConfigKeys(c.env, { force: attempt > 0 });
+        if (fresh) {
+          cfg = fresh;
+          const retried = principalForVirtualKey(cfg, token);
+          if (retried) {
+            negCache.delete(token);
+            return retried;
+          }
+        }
+        if (attempt === 0) {
+          const fast = await lookupNewVirtualKey(c.env, token);
+          if (fast) {
+            negCache.delete(token);
+            return principalForVirtualKey(
+              { virtualKeys: { [token]: fast } } as import("./store").AdminConfig,
+              token,
+            );
+          }
+        }
+      }
+      // Final per-key fast record check in case it propagated during the wait.
+      const fastAfter = await lookupNewVirtualKey(c.env, token);
+      if (fastAfter) {
+        negCache.delete(token);
+        return principalForVirtualKey(
+          { virtualKeys: { [token]: fastAfter } } as import("./store").AdminConfig,
+          token,
+        );
+      }
+    }
+
+    recordUnknownSkToken(negCache, token, Date.now());
   }
 
   return null;

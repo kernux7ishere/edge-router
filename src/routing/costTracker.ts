@@ -134,11 +134,15 @@ async function readUsageTotal(
   const pointerKeys = bases.map((base) => shardPointerKey(base));
   const [pointerValues, listedPages] = await Promise.all([
     getMany(kv as never, pointerKeys).catch(() => new Map<string, string | null>()),
-    Promise.all(
-      prefixes.map((prefix) =>
-        kv.list({ prefix, pagination: undefined } as never).catch(() => ({ keys: [] })),
-      ),
-    ),
+    typeof kv.list === "function"
+      ? Promise.all(
+          prefixes.map((prefix) =>
+            Promise.resolve()
+              .then(() => kv.list({ prefix, pagination: undefined } as never))
+              .catch(() => ({ keys: [] })),
+          ),
+        )
+      : Promise.resolve(prefixes.map(() => ({ keys: [] }))),
   ]);
 
   for (let i = 0; i < prefixes.length; i++) {

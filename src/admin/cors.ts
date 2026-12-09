@@ -4,10 +4,11 @@ import type { Context } from "hono";
  * CORS headers for the admin API.
  *
  * The dashboard is served from the same Worker, so the only allowed origin is
- * the request's own `Host` (plus the sandboxed `null` origin and requests with
- * no `Origin` header, e.g. curl / the CLI). Any other origin gets **no**
- * `Access-Control-Allow-Origin` header at all — never `*` — so a cross-site
- * page cannot read admin responses with the user's stored token.
+ * the request's own `Host` (plus requests with no `Origin` header, e.g. curl /
+ * the CLI). Sandboxed `Origin: null` (e.g. `<iframe sandbox>`) and any foreign
+ * origin are refused and get **no** `Access-Control-Allow-Origin` header at all
+ * — never `*` — so a cross-site page cannot read admin responses with the
+ * user's stored token.
  *
  * `src/index.ts` mounts the global `cors({ origin: "*" })` middleware for
  * `/v1/*` clients; its path must exclude `/api/admin/*`, otherwise that
@@ -23,7 +24,7 @@ export function adminCorsDecision(input: { origin?: string | null; host?: string
   const origin = (input.origin || "").trim();
   const host = (input.host || "").trim();
   if (!origin) return { allowed: true, origin: "" };
-  if (origin === "null") return { allowed: true, origin };
+  if (origin === "null") return { allowed: false, origin };
   // `origin.includes(host)` would accept https://host.evil.com; compare hosts.
   let originHost = "";
   try {
