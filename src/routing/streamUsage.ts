@@ -21,23 +21,30 @@ export interface StreamUsageSummary {
 type UsageBlock = {
   prompt_tokens?: unknown;
   input_tokens?: unknown;
+  promptTokenCount?: unknown;
   completion_tokens?: unknown;
   output_tokens?: unknown;
+  candidatesTokenCount?: unknown;
   total_tokens?: unknown;
 };
+
+/** Fast pre-filter: every known usage key (`usage`, `usage_metadata`, `usageMetadata`) matches. */
+const USAGE_HINT_RE = /usage/i;
+/** Defensive cap on partial-line carry buffer for malformed non-SSE streams. */
+const MAX_LINE_CARRY_CHARS = 512 * 1024;
 
 function finiteNonNegative(value: unknown): number {
   const n = typeof value === "number" ? value : Number(value);
   return Number.isFinite(n) && n > 0 ? Math.floor(n) : 0;
 }
 
-/** Reads a `usage`-shaped object (OpenAI or Gemini naming). */
+/** Reads a `usage`-shaped object (OpenAI, Anthropic, or Gemini naming). */
 export function parseUsageBlock(usage: unknown): { prompt: number; completion: number } {
   if (!usage || typeof usage !== "object") return { prompt: 0, completion: 0 };
   const u = usage as UsageBlock;
   return {
-    prompt: finiteNonNegative(u.prompt_tokens ?? u.input_tokens),
-    completion: finiteNonNegative(u.completion_tokens ?? u.output_tokens),
+    prompt: finiteNonNegative(u.prompt_tokens ?? u.input_tokens ?? u.promptTokenCount),
+    completion: finiteNonNegative(u.completion_tokens ?? u.output_tokens ?? u.candidatesTokenCount),
   };
 }
 
@@ -91,26 +98,53 @@ export function accumulateStreamChunk(
   return next;
 }
 
-/** Feeds one raw SSE text chunk into the summary (ignores non-`data:` lines). */
-export function accumulateStreamText(
+interface LineScanMeta {
+  sawDone: boolean;
+  sawPerChunkDelta: boolean;
+}
+
+function accumulateStreamLines(
   summary: StreamUsageSummary,
   text: string,
+  meta?: LineScanMeta,
 ): StreamUsageSummary {
   let next = summary;
   for (const rawLine of text.split(/\r?\n/)) {
     const line = rawLine.trim();
     if (!line.startsWith("data:")) continue;
     const payload = line.slice(5).trim();
-    if (!payload || payload === "[DONE]") continue;
+    if (!payload) continue;
+    if (payload === "[DONE]") {
+      if (meta) meta.sawDone = true;
+      continue;
+    }
+    // Skip JSON.parse on lines that cannot contain a usage block (~99% of SSE chunks).
+    if (!USAGE_HINT_RE.test(payload)) continue;
     let parsed: unknown;
     try {
       parsed = JSON.parse(payload);
     } catch {
       continue;
     }
+    if (
+      meta &&
+      parsed &&
+      typeof parsed === "object" &&
+      ("usage_metadata" in parsed || "usageMetadata" in parsed)
+    ) {
+      meta.sawPerChunkDelta = true;
+    }
     next = accumulateStreamChunk(next, parsed);
   }
   return next;
+}
+
+/** Feeds one raw SSE text chunk into the summary (ignores non-`data:` lines). */
+export function accumulateStreamText(
+  summary: StreamUsageSummary,
+  text: string,
+): StreamUsageSummary {
+  return accumulateStreamLines(summary, text);
 }
 
 export interface MeterSseUsageOptions {
@@ -129,14 +163,13 @@ export function meterSseUsage(source: Response, options: MeterSseUsageOptions): 
   const reader = source.body.getReader();
   const decoder = new TextDecoder();
   let summary: StreamUsageSummary = { observed: false, promptTokens: 0, completionTokens: 0 };
-  // A usage event can arrive in the same chunk as the terminating
-  // `data: [DONE]` (or in the chunk before `done`), and read-long polling
-  // hands the client a big chunk before it is pulled again — so the summary is
-  // reported *as soon as* usage is seen, not only when the stream ends (a
-  // stalled/disconnected stream must still be billed for what it delivered).
+  let lineCarry = "";
+  const meta: LineScanMeta = { sawDone: false, sawPerChunkDelta: false };
   let reported = false;
-  const report = () => {
-    if (reported || !summary.observed) return;
+  let finished = false;
+
+  const emitReport = () => {
+    if (reported) return;
     reported = true;
     try {
       options.onEnd(summary);
@@ -144,25 +177,38 @@ export function meterSseUsage(source: Response, options: MeterSseUsageOptions): 
       // Metering must never break the response.
     }
   };
-  let finished = false;
+
+  // Report mid-stream only when we have a complete usage picture:
+  // - `[DONE]` arrived with observed usage (e.g. OpenAI `usage` + `[DONE]` in the same chunk), OR
+  // - a whole-exchange stream (OpenAI / Anthropic `message_delta`) now has BOTH prompt & completion
+  //   tokens (so Anthropic `message_start` with completionTokens === 0 does NOT prematurely lock in
+  //   reporting, and Gemini per-chunk `usage_metadata` streams wait for `[DONE]` or `finish()`).
+  const maybeReportMidStream = () => {
+    if (reported || !summary.observed) return;
+    const isCompleteWholeExchange =
+      !meta.sawPerChunkDelta && summary.promptTokens > 0 && summary.completionTokens > 0;
+    if (meta.sawDone || isCompleteWholeExchange) {
+      emitReport();
+    }
+  };
+
+  const flushTail = () => {
+    const remaining = lineCarry + decoder.decode();
+    lineCarry = "";
+    if (remaining) {
+      summary = accumulateStreamLines(summary, remaining, meta);
+    }
+  };
 
   const finish = () => {
     if (finished) return;
     finished = true;
+    flushTail();
     // Normal end: tell the upstream we are done with it. This is a no-op on an
     // already-closed body; `undefined` (not `reason`) avoids delivering an
     // undefined rejection reason to the source reader.
     void reader.cancel().catch(() => {});
-    report();
-    if (!reported) {
-      // No usage on the stream: still one served request.
-      reported = true;
-      try {
-        options.onEnd(summary);
-      } catch {
-        // Metering must never break the response.
-      }
-    }
+    emitReport();
   };
 
   const body = new ReadableStream<Uint8Array>({
@@ -170,13 +216,23 @@ export function meterSseUsage(source: Response, options: MeterSseUsageOptions): 
       try {
         const { done, value } = await reader.read();
         if (done) {
-          summary = accumulateStreamText(summary, decoder.decode());
           finish();
           controller.close();
           return;
         }
-        summary = accumulateStreamText(summary, decoder.decode(value, { stream: true }));
-        report();
+        const chunkText = lineCarry + decoder.decode(value, { stream: true });
+        const lastNewline = chunkText.lastIndexOf("\n");
+        if (lastNewline === -1) {
+          lineCarry =
+            chunkText.length > MAX_LINE_CARRY_CHARS && !USAGE_HINT_RE.test(chunkText)
+              ? ""
+              : chunkText;
+        } else {
+          const complete = chunkText.slice(0, lastNewline + 1);
+          lineCarry = chunkText.slice(lastNewline + 1);
+          summary = accumulateStreamLines(summary, complete, meta);
+          maybeReportMidStream();
+        }
         controller.enqueue(value);
       } catch (err) {
         finish();

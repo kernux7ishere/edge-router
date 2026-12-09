@@ -27,6 +27,9 @@ import {
 } from "@/decisions/decide";
 import { guardApiRequest } from "@/models/readPath";
 import { recordRequestUsage } from "@/routing/cascade";
+import { checkWorkersAiNeuronBudget, recordWorkersAiNeurons } from "@/routing/neuronGuard";
+
+const TEXT_ENCODER = new TextEncoder();
 
 /** Largest `/v1/decisions` body accepted (bytes); `state` has its own cap. */
 export const MAX_DECISIONS_BODY_BYTES = 256 * 1024;
@@ -96,12 +99,35 @@ async function handleClefOmni(c: DecisionCtx, body: Record<string, unknown>): Pr
     return errorBody(400, checked.error.message, checked.error.code);
   }
   const request = checked.request;
+  // Never blocks clef-omni unless the full 10,000 daily Neuron budget is exhausted.
+  try {
+    const budget = await checkWorkersAiNeuronBudget(c.env, "utility");
+    if (!budget.allowed) {
+      return errorBody(
+        429,
+        `Cloudflare Workers AI daily Neuron limit (${budget.dailyLimit}) exhausted.`,
+        "quota_exceeded",
+        { neurons_used: Math.round(budget.used), neurons_limit: budget.dailyLimit },
+      );
+    }
+  } catch {
+    // Neuron check failure must never block clef-omni.
+  }
   const startedAt = Date.now();
   try {
     const result = await c.env.AI.run(DECISION_MODEL as never, decisionBindingInput(request) as never);
     const promptTokens = decisionInputTokens(result);
+    const ctx = safeCtx(c);
     if (promptTokens > 0) {
-      recordRequestUsage(c.env, c.get("principal"), "cloudflare-ai", promptTokens, 0, safeCtx(c));
+      recordRequestUsage(c.env, c.get("principal"), "cloudflare-ai", promptTokens, 0, ctx);
+    }
+    const neuronWrite = recordWorkersAiNeurons(c.env, DECISION_MODEL, {
+      promptTokens: promptTokens > 0 ? promptTokens : 1,
+      completionTokens: 0,
+      surface: "utility",
+    }).catch(() => {});
+    if (ctx && typeof ctx.waitUntil === "function") {
+      ctx.waitUntil(neuronWrite);
     }
     return decisionEnvelope(request.model, result, startedAt);
   } catch (err: unknown) {
@@ -166,7 +192,7 @@ export async function handleDecisions(c: DecisionCtx): Promise<Response> {
   } catch {
     return errorBody(400, "Invalid request body", "invalid_body");
   }
-  if (new TextEncoder().encode(raw).length > MAX_DECISIONS_BODY_BYTES) {
+  if (TEXT_ENCODER.encode(raw).length > MAX_DECISIONS_BODY_BYTES) {
     return errorBody(413, `Request body exceeds ${MAX_DECISIONS_BODY_BYTES} bytes`, "request_too_large", {
       limit_bytes: MAX_DECISIONS_BODY_BYTES,
     });
@@ -199,8 +225,8 @@ export async function handleDecisions(c: DecisionCtx): Promise<Response> {
     if (body.state !== undefined && body.state !== null) {
       const stateSize =
         typeof body.state === "string"
-          ? new TextEncoder().encode(body.state).length
-          : new TextEncoder().encode(JSON.stringify(body.state)).length;
+          ? TEXT_ENCODER.encode(body.state).length
+          : TEXT_ENCODER.encode(JSON.stringify(body.state)).length;
       if (stateSize > MAX_DECISIONS_STATE_BYTES) {
         return errorBody(413, `Field 'state' exceeds ${MAX_DECISIONS_STATE_BYTES} bytes`, "request_too_large", {
           limit_bytes: MAX_DECISIONS_STATE_BYTES,

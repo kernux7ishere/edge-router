@@ -42,7 +42,7 @@ export async function executeProviderRequest(opts: {
   const { request, env, modelName, customBaseUrl, customProtocol, proxyUrl, upstreamProxyUrl, rawBody, signal, egressSetting } = opts;
 
   if (providerId === "cloudflare-ai") {
-    return executeCloudflareAI(request, env.AI, modelName);
+    return executeCloudflareAI(request, env.AI, modelName, env);
   }
 
   if (providerId === "antigravity") {

@@ -1,4 +1,7 @@
 import type { WebFetchResponse } from "@/types/search";
+import { validateSafeOutboundUrl } from "@/config/urlSafety";
+
+const TEXT_DECODER = new TextDecoder();
 
 export interface JinaReaderOptions {
   apiKey?: string;
@@ -56,7 +59,7 @@ export async function readBoundedText(res: Response, limit: number): Promise<{ t
     merged.set(chunk, offset);
     offset += chunk.byteLength;
   }
-  return { text: new TextDecoder().decode(merged), truncated };
+  return { text: TEXT_DECODER.decode(merged), truncated };
 }
 
 /**
@@ -73,6 +76,10 @@ export async function fetchWithJinaReader(
   const cleanTarget = targetUrl.trim();
   if (!isHttpUrl(cleanTarget)) {
     throw new Error("Jina Reader only fetches absolute http:// or https:// URLs");
+  }
+  const safeCheck = validateSafeOutboundUrl(cleanTarget, { allowHttp: true });
+  if (!safeCheck.ok) {
+    throw new Error(`Jina Reader blocked unsafe target URL: ${safeCheck.reason}`);
   }
   const baseUrl = (options.baseUrl || "https://r.jina.ai").replace(/\/+$/, "");
   const jinaUrl = `${baseUrl}/${cleanTarget}`;
