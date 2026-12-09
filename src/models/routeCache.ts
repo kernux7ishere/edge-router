@@ -491,13 +491,13 @@ export function filterCompiledModelsForPrincipal(
     : Array.isArray(entries)
       ? (entries as unknown[])
       : [];
+  // The fragment text of an entry, whichever shape it arrived in: the stored
+  // lists hold JSON *strings*, the wire body holds objects.
   const text = (entry: unknown): string => {
     if (typeof entry === "string") {
-      // Stored lists hold fragments twice-encoded ("[\"{\\\"id...\"]") only when a
-      // previous pass stringified them; accept both.
-      if (entry.trim().startsWith("{") || entry.trim().startsWith("[")) return entry;
+      if (entry.trim().startsWith("{")) return entry;
       try {
-        const once = JSON.parse(entry);
+        const once: unknown = JSON.parse(entry);
         return typeof once === "string" ? once : JSON.stringify(once);
       } catch {
         return entry;
@@ -545,30 +545,43 @@ export function filterCompiledModelsForPrincipal(
     providersOf.set(key, set);
   }
 
-  const out: string[] = [];
-  for (const { id, description } of options.combos || []) {
-    if (options.allowCombo && !options.allowCombo(id)) continue;
-    out.push(
-      `{"id":${JSON.stringify(id)},"object":"model","created":1710000000,"owned_by":"edgerouter-combos"${description ? `,"description":${JSON.stringify(description)}` : ""}}`,
-    );
-  }
+  // Each kept entry is returned in the shape it arrived in: an object stays an
+  // object, a stored string stays a string. (Re-encoding every entry as a
+  // string is what crashed strict clients and emptied restricted lists.)
+  const kept = new Set<unknown>();
   for (const entry of fragments) {
     const frag = text(entry);
     const info = parseFragment(frag);
     // An unparseable fragment cannot be checked: only an unrestricted caller
     // sees it (fail closed for restricted keys).
     if (!info) {
-      if (!options.restricted) out.push(frag);
+      if (!options.restricted) kept.add(entry);
       continue;
     }
     if (!resolved.get(info.id)) continue;
     const hasSlash = info.id.includes("/");
     if (!hasSlash && options.restricted && (providersOf.get(info.id)?.size || 0) > 1) continue;
-    out.push(frag);
+    kept.add(entry);
   }
-  // Every entry is a JSON string (a serialized model object), exactly like the
-  // stored lists and `buildModelsBody`.
-  return `{"object":"list","data":[${out.map((frag) => JSON.stringify(frag)).join(",")}]}`;
+  // Combos follow the same entry type as the list they are prepended to.
+  const entryIsString = fragments.some((entry) => typeof entry === "string");
+  const comboValues = (options.combos || [])
+    .filter(({ id }) => !options.allowCombo || options.allowCombo(id))
+    .map(({ id, description }) => {
+      const combo = {
+        id,
+        object: "model",
+        created: 1710000000,
+        owned_by: "edgerouter-combos",
+        ...(description ? { description } : {}),
+      };
+      return entryIsString ? JSON.stringify(combo) : combo;
+    });
+  const values = [...comboValues, ...fragments.filter((entry) => kept.has(entry))];
+  // Always a list body (that is this function's output contract), with every
+  // entry in the type it arrived in — never strings for a client that sent
+  // objects.
+  return JSON.stringify({ object: "list", data: values });
 }
 
 /** Returns the ready `/v1/models` body for an endpoint (60 s isolate cache). */

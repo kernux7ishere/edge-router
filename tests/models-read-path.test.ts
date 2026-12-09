@@ -398,3 +398,38 @@ describe("/v1/models wire contract", () => {
     expect(body.data[0].kinds.sort()).toEqual(["chat", "decisions", "embeddings"]);
   });
 });
+
+describe("filterCompiledModelsForPrincipal keeps the wire shape", () => {
+  it("object entries stay objects and the container stays a list body", async () => {
+    const { filterCompiledModelsForPrincipal } = await import("@/models/routeCache");
+    const body = JSON.stringify({
+      object: "list",
+      data: [
+        { id: "groq/llama-3.3-70b-versatile", object: "model", kind: 1, kinds: ["chat"] },
+        { id: "openai/gpt-x", object: "model", kind: 1, kinds: ["chat"] },
+      ],
+    });
+    const out = filterCompiledModelsForPrincipal(body, {
+      restricted: true,
+      allow: (provider) => provider === "groq",
+      allowCombo: () => false,
+      combos: [],
+    });
+    const parsed = JSON.parse(out) as { object: string; data: unknown[] };
+    expect(parsed.object).toBe("list");
+    // Encoded as strings here, a strict client sees a list of strings.
+    expect(parsed.data.every((entry) => typeof entry === "object")).toBe(true);
+    expect((parsed.data as any[]).map((entry) => entry.id)).toEqual(["groq/llama-3.3-70b-versatile"]);
+  });
+
+  it("a stored array keeps its string entries (the answer is still a list body)", async () => {
+    const { filterCompiledModelsForPrincipal } = await import("@/models/routeCache");
+    const stored = JSON.stringify([JSON.stringify({ id: "groq/m", object: "model", kind: 1 })]);
+    const out = filterCompiledModelsForPrincipal(stored, { allow: () => true, combos: [{ id: "c" }] });
+    const parsed = JSON.parse(out) as { object: string; data: unknown[] };
+    expect(parsed.object).toBe("list");
+    expect(typeof parsed.data[0]).toBe("string");
+    expect(JSON.parse(parsed.data[0] as string).id).toBe("c");
+    expect(JSON.parse(parsed.data[1] as string).id).toBe("groq/m");
+  });
+});
