@@ -15,6 +15,21 @@ interface CircuitState {
 const FAILURE_THRESHOLD = 5;
 const TRIP_DURATION_MS = 5 * 60 * 1000;
 const HALF_OPEN_AFTER_MS = 2 * 60 * 1000;
+/** Short per-isolate read cache for healthy/tripped circuit states (saves KV reads). */
+const CIRCUIT_READ_CACHE_MS = 15_000;
+
+const circuitReadCacheByKv = new WeakMap<object, Map<string, { state: CircuitState; ts: number }>>();
+const knownCircuitCaches = new Set<Map<string, { state: CircuitState; ts: number }>>();
+
+function circuitCacheFor(kv: KVNamespace): Map<string, { state: CircuitState; ts: number }> {
+  let map = circuitReadCacheByKv.get(kv as unknown as object);
+  if (!map) {
+    map = new Map();
+    circuitReadCacheByKv.set(kv as unknown as object, map);
+    knownCircuitCaches.add(map);
+  }
+  return map;
+}
 
 function circuitKey(providerId: string): string {
   return `circuit:${providerId}`;
@@ -59,9 +74,10 @@ async function clearExpiredTrip(
   now: number,
 ): Promise<CircuitState> {
   if (!isTripExpired(state, now)) return state;
-  const cleared: CircuitState = { ...state, trippedAt: null, failures: 0 };
+  const cleared: CircuitState = { ...state, trippedAt: null, failures: 0, lastSuccess: state.lastSuccess || now };
+  circuitCacheFor(kv).set(providerId, { state: cleared, ts: now });
   await kv
-    .put(circuitKey(providerId), JSON.stringify({ ...cleared, lastSuccess: cleared.lastSuccess || now }), {
+    .put(circuitKey(providerId), JSON.stringify(cleared), {
       expirationTtl: 3600,
     })
     .catch(() => {});
@@ -73,11 +89,18 @@ export async function isProviderAvailable(env: EnvBindings, providerId: string):
   if (!kv) return true;
 
   try {
-    const raw = await kv.get(circuitKey(providerId));
-    if (!raw) return true;
-
     const now = Date.now();
-    let state = parseState(raw);
+    const cache = circuitCacheFor(kv);
+    const cached = cache.get(providerId);
+    let state: CircuitState;
+    if (cached && now - cached.ts < CIRCUIT_READ_CACHE_MS) {
+      state = cached.state;
+    } else {
+      const raw = await kv.get(circuitKey(providerId));
+      state = parseState(raw);
+      cache.set(providerId, { state, ts: now });
+    }
+
     if (!state.trippedAt) return true;
     if (isTripExpired(state, now)) {
       state = await clearExpiredTrip(kv, providerId, state, now);
@@ -100,6 +123,9 @@ export async function recordProviderFailure(
 ): Promise<void> {
   const kv = env.OMNI_CACHE;
   if (!kv) return;
+  // A real failure immediately invalidates the healthy-success throttle so the
+  // next success is guaranteed to clear any stored failure streak or trip.
+  lastSuccessWrite.delete(providerId);
 
   const update = async () => {
     try {
@@ -123,6 +149,7 @@ export async function recordProviderFailure(
         }
       }
 
+      circuitCacheFor(kv).set(providerId, { state, ts: now });
       await kv.put(circuitKey(providerId), JSON.stringify(state), { expirationTtl: 3600 });
     } catch {}
   };
@@ -140,11 +167,11 @@ const lastSuccessWrite = new Map<string, number>();
  * failure streak actually exists. A healthy provider therefore costs zero
  * writes per request (the Free plan allows 1,000/day for everything, and the
  * circuit is lazily `failures = 0` when no state is stored). Reads are
- * throttled per provider/isolate as well (one every `SUCCESS_WRITE_MIN_MS`).
+ * throttled per provider/isolate as well (one every `SUCCESS_WRITE_MIN_MS`)
+ * whenever this isolate has seen no failures since the last clean check.
  *
- * P1-C5: the throttle only skips *no-op* writes. A stored failure streak or a
- * live trip is always cleared: a recovered provider that stayed "open" in KV
- * kept being skipped for the rest of the trip window even though it answered.
+ * P1-C5: `recordProviderFailure` immediately clears `lastSuccessWrite`, so a
+ * stored failure streak or live trip is always cleared on the next success.
  */
 export async function recordProviderSuccess(
   env: EnvBindings,
@@ -153,11 +180,11 @@ export async function recordProviderSuccess(
 ): Promise<void> {
   const kv = env.OMNI_CACHE;
   if (!kv) return;
-  // The throttle only exists to skip the *read* of a healthy provider. It must
-  // never skip clearing a stored trip: a provider that answered is healthy, so
-  // a cheap read here is fine (one per success, not a write).
   const now = Date.now();
-  const throttled = now - (lastSuccessWrite.get(providerId) ?? 0) < SUCCESS_WRITE_MIN_MS;
+  const cached = circuitCacheFor(kv).get(providerId);
+  const cachedDirty = Boolean(cached && (cached.state.failures > 0 || cached.state.trippedAt !== null));
+  const throttled = !cachedDirty && now - (lastSuccessWrite.get(providerId) ?? 0) < SUCCESS_WRITE_MIN_MS;
+  if (throttled) return;
 
   const update = async () => {
     try {
@@ -166,20 +193,20 @@ export async function recordProviderSuccess(
       // never a no-op, and a provider that answers must stop being skipped.
       const raw = await kv.get(circuitKey(providerId));
       if (!raw) {
-        // No stored state, or already checked recently: nothing to clear.
+        // No stored state: nothing to clear.
+        circuitCacheFor(kv).set(providerId, { state: emptyState(), ts: now });
         lastSuccessWrite.set(providerId, now);
         return;
       }
       const previous = parseState(raw);
       if (!previous.failures && !previous.trippedAt) {
+        circuitCacheFor(kv).set(providerId, { state: previous, ts: now });
         lastSuccessWrite.set(providerId, now);
         return;
       }
-      await kv.put(
-        circuitKey(providerId),
-        JSON.stringify({ failures: 0, trippedAt: null, lastFailure: 0, lastSuccess: now }),
-        { expirationTtl: 3600 },
-      );
+      const healthy: CircuitState = { failures: 0, trippedAt: null, lastFailure: 0, lastSuccess: now };
+      circuitCacheFor(kv).set(providerId, { state: healthy, ts: now });
+      await kv.put(circuitKey(providerId), JSON.stringify(healthy), { expirationTtl: 3600 });
       lastSuccessWrite.set(providerId, now);
     } catch {}
   };
@@ -188,15 +215,17 @@ export async function recordProviderSuccess(
   else await update();
 }
 
-/** Clears the per-isolate success-write throttle (tests / admin reset). */
+/** Clears the per-isolate success-write throttle and read cache (tests / admin reset). */
 export function resetSuccessWriteThrottle(): void {
   lastSuccessWrite.clear();
+  for (const map of knownCircuitCaches) map.clear();
 }
 
 export async function resetCircuit(env: EnvBindings, providerId: string): Promise<void> {
   const kv = env.OMNI_CACHE;
   if (!kv) return;
   lastSuccessWrite.delete(providerId);
+  circuitCacheFor(kv).delete(providerId);
   await kv.delete(circuitKey(providerId)).catch(() => {});
 }
 

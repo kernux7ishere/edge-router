@@ -50,6 +50,7 @@ interface CandidateEntry {
  * ~90-provider catalog scan.
  */
 const candidateCache = new WeakMap<object, Map<string, CandidateEntry>>();
+const registeredCascadeConfigs = new WeakSet<object>();
 
 function computeCandidates(model: string, adminCfg?: AdminConfigView): CandidateEntry {
   // 1. Smart combos
@@ -459,10 +460,11 @@ export async function dispatchWithCascade(
 ): Promise<Response> {
   const adminCfg = preloadedConfig ?? (await getAdminConfigShared(env));
 
-  if (adminCfg.customProviders) {
+  if (adminCfg.customProviders && !registeredCascadeConfigs.has(adminCfg)) {
     for (const [, cp] of ownEntries(adminCfg.customProviders)) {
       if (cp && typeof cp === "object") registerCustomProvider(cp.id, cp as any);
     }
+    registeredCascadeConfigs.add(adminCfg);
   }
 
   if (principal) {

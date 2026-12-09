@@ -1,4 +1,4 @@
-import { getAdminConfig, getAdminConfigShared } from "@/admin/store";
+import { getAdminConfigShared } from "@/admin/store";
 import type { AdminConfig } from "@/admin/store";
 import type { AuthPrincipal } from "@/admin/auth";
 import { executeOpenAICompatible } from "@/adapters/openai-compatible";
@@ -150,7 +150,7 @@ async function describeImageWithVision(
     stream: false,
   };
 
-  const adminCfg = await getAdminConfig(env).catch(() => null);
+  const adminCfg = options.adminConfig ?? (await getAdminConfigShared(env).catch(() => null));
   const res = await executeOpenAICompatible(
     visionReq,
     "gemini",

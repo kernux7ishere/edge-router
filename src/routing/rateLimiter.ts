@@ -22,6 +22,21 @@ interface RateLimitResult {
 const DEFAULT_WINDOW_SEC = 60;
 const DEFAULT_MAX_RPM = 60;
 
+/**
+ * Per-KV short cache of rate-limit keys that already hit their ceiling in the
+ * current window (`key -> resetAtMs`). Prevents an abusive burst from burning
+ * KV reads/subrequests on every rejected request while the window is full.
+ */
+const exceededByKv = new WeakMap<object, Map<string, number>>();
+function exceededCacheFor(kv: KVNamespace): Map<string, number> {
+  let map = exceededByKv.get(kv as unknown as object);
+  if (!map) {
+    map = new Map();
+    exceededByKv.set(kv as unknown as object, map);
+  }
+  return map;
+}
+
 function kvKey(scope: string, id: string, windowStart: number): string {
   return `rl:${scope}:${id}:${windowStart}`;
 }
@@ -36,12 +51,23 @@ async function checkAndIncrement(
   limit: number,
   windowSec: number
 ): Promise<RateLimitResult> {
-  const raw = await kv.get(key);
-  const count = raw ? parseInt(raw, 10) : 0;
+  const now = Date.now();
   const windowStart = currentWindow(windowSec);
   const resetAt = (windowStart + windowSec) * 1000;
+  const exceeded = exceededCacheFor(kv);
+  const blockedUntil = exceeded.get(key);
+  if (blockedUntil !== undefined) {
+    if (now < blockedUntil) {
+      return { allowed: false, remaining: 0, resetAt: blockedUntil, limit };
+    }
+    exceeded.delete(key);
+  }
+
+  const raw = await kv.get(key);
+  const count = raw ? parseInt(raw, 10) : 0;
 
   if (count >= limit) {
+    exceeded.set(key, resetAt);
     return { allowed: false, remaining: 0, resetAt, limit };
   }
 
@@ -49,6 +75,7 @@ async function checkAndIncrement(
   // request writes once: the counter moved (including the first one, which
   // creates the key).
   await kv.put(key, String(count + 1), { expirationTtl: windowSec * 2 });
+  if (count + 1 >= limit) exceeded.set(key, resetAt);
 
   return {
     allowed: true,
@@ -124,7 +151,7 @@ export async function enforceRateLimit(
     return null;
   };
 
-  return checkKey() ?? checkGlobal();
+  return (await checkKey()) ?? (await checkGlobal());
 }
 
 /**
@@ -170,7 +197,9 @@ export async function refundRateLimit(
   const kv = env.OMNI_CACHE;
   if (!kv) return;
 
+  const exceeded = exceededCacheFor(kv);
   const give = async (key: string) => {
+    exceeded.delete(key);
     const raw = await kv.get(key);
     const count = raw ? parseInt(raw, 10) : 0;
     if (!Number.isFinite(count) || count <= 0) return;

@@ -296,7 +296,7 @@ let cache: { data: AdminConfig; ts: number } | null = null;
 let lastKeyReload = 0;
 
 function cloneConfig(cfg: AdminConfig): AdminConfig {
-  return JSON.parse(JSON.stringify(cfg));
+  return structuredClone(cfg);
 }
 
 export function invalidateCache(): void {
@@ -342,7 +342,7 @@ function cloneConfigShallow(cfg: AdminConfig): AdminConfig {
   // `cfg.customProviders[id].models = [...]`, `cfg.proxyPools[id].entries`).
   // Cheap: these maps hold only a handful of entries, unlike the old
   // JSON.parse(JSON.stringify(cfg)) which serialized the entire config.
-  const deep = <T>(value: T): T => (value == null ? value : JSON.parse(JSON.stringify(value)));
+  const deep = <T>(value: T): T => (value == null ? value : structuredClone(value));
   // Legacy default-combo flags from old KV blobs are tolerated on read but are
   // not part of the type any more: drop them from the returned copy.
   const { _deletedDefaultCombos: _d, _keylessCombosMigrated: _k, ...rest } = cfg as AdminConfig & {

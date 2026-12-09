@@ -90,6 +90,16 @@ type Variables = {
 const app = new Hono<{ Bindings: EnvBindings; Variables: Variables }>();
 
 const KEYLESS_PROVIDERS = KEYLESS_PROVIDER_IDS;
+/** Memoize custom-provider registration per AdminConfig object identity. */
+const registeredCustomConfigs = new WeakSet<object>();
+
+function ensureCustomProvidersRegistered(adminCfg: import("./admin/store").AdminConfig | undefined): void {
+  if (!adminCfg?.customProviders || registeredCustomConfigs.has(adminCfg)) return;
+  for (const [, cp] of ownEntries(adminCfg.customProviders)) {
+    if (cp && typeof cp === "object") registerCustomProvider(cp.id, cp as any);
+  }
+  registeredCustomConfigs.add(adminCfg);
+}
 
 function safeExecutionCtx(c: any): ExecutionContext | undefined {
   try {
@@ -391,23 +401,22 @@ app.get("/v1/models", async (c) => {
     // written before the derivation existed fell through to the legacy
     // catalog, which answers a different set and shape.
     const synced = await readSynced(kv);
-    let stored: string | null = null;
+    let body: string | null = null;
     if (synced) {
-      stored = await kv.get(`model:list:${kinds[0]}`);
-      if (stored === null && kinds[0] === "chat") {
-        const all = await kv.get("model:list:all");
-        if (all !== null) {
-          const { deriveChatList } = await import("./models/compile");
-          const { normalizeStoredList } = await import("./models/routeCache");
-          stored = deriveChatList(normalizeStoredList(all));
+      // Single cached read via `buildModelsBodyForKinds` (60 s isolate cache +
+      // SWR) instead of reading `model:list:*` twice on every `/v1/models` call.
+      const candidate = await buildModelsBodyForKinds(kv, kinds, ctxWaiter);
+      if (candidate !== '{"object":"list","data":[]}') {
+        body = candidate;
+      } else {
+        // Confirm whether the list key exists (empty list) vs genuinely missing.
+        const raw = await kv.get(`model:list:${kinds[0]}`);
+        if (raw !== null || (kinds[0] === "chat" && (await kv.get("model:list:all")) !== null)) {
+          body = candidate;
         }
       }
     }
-    if (stored !== null) {
-      // Singular/plural aliases (`?kind=embedding` vs `embeddings`) resolve to
-      // the same list; singletons merge several lists (frequency order so the
-      // shared models survive the per-list cap).
-      let body = await buildModelsBodyForKinds(kv, kinds, ctxWaiter);
+    if (body !== null) {
       const viewer = c.get("principal") as import("./admin/auth").AuthPrincipal | null | undefined;
       // Only a restricted virtual key sees a filtered list: the master token is
       // unrestricted (the legacy branch below lists every configured model).
@@ -507,9 +516,10 @@ app.get("/v1/models", async (c) => {
   //
   // The check runs before the per-key filter: a restricted key should still see
   // the models it is allowed to use, and only the routability is global.
-  const providerIds = Array.from(new Set(listAllAvailableModels(adminCfg).map((m) => m.providerId)));
+  const allAvailableModels = listAllAvailableModels(adminCfg);
+  const providerIds = Array.from(new Set(allAvailableModels.map((m) => m.providerId)));
   const usable = await resolveUsableProviders(c.env, adminCfg.providerStates, providerIds);
-  const visibleModels = listAllAvailableModels(adminCfg)
+  const visibleModels = allAvailableModels
     .filter((m) => !principal || isModelAllowed(principal, m.modelId, m.providerId))
     .filter((m) => usable.has(m.providerId));
 
@@ -581,11 +591,7 @@ app.post("/v1/chat/completions", async (c) => {
   try {
     const principal = c.get("principal") as import("./admin/auth").AuthPrincipal | null | undefined;
     const adminCfg = c.get("adminConfig") ?? (await getAdminConfigShared(c.env));
-    if (adminCfg.customProviders) {
-      for (const [, cp] of ownEntries(adminCfg.customProviders)) {
-        if (cp && typeof cp === "object") registerCustomProvider(cp.id, cp as any);
-      }
-    }
+    ensureCustomProvidersRegistered(adminCfg);
 
     // Large bodies avoid a full JSON.parse/JSON.stringify round-trip. The
     // helper peeks a bounded head/tail and hands the stream back untouched; if
@@ -715,11 +721,7 @@ app.post("/v1/messages", async (c) => {
     const body = (await c.req.json()) as AnthropicMessagesRequest;
     const principal = c.get("principal") as import("./admin/auth").AuthPrincipal | null | undefined;
     const adminCfg = c.get("adminConfig") ?? (await getAdminConfigShared(c.env));
-    if (adminCfg.customProviders) {
-      for (const [, cp] of ownEntries(adminCfg.customProviders)) {
-        if (cp && typeof cp === "object") registerCustomProvider(cp.id, cp as any);
-      }
-    }
+    ensureCustomProvidersRegistered(adminCfg);
     if (principal && body.model && !isRequestModelAllowed(body.model, adminCfg, principal)) {
       return forbidden(body.model);
     }

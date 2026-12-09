@@ -46,6 +46,7 @@ const cooldowns = new Map<string, number>();
 export function resetRouteCaches(): void {
   routeCache.clear();
   pending.clear();
+  negativeMisses.clear();
   listCache.clear();
   listPending.clear();
   cooldowns.clear();
@@ -96,6 +97,7 @@ export async function getRoute(
     else void refresh;
     return cached.route;
   }
+  if (isNegativeCached(name, now)) return null;
   return loadRoute(kv, name, now);
 }
 
@@ -665,7 +667,10 @@ export async function getModelList(
     }
   })();
   listPending.set(endpoint, task);
-  if (cached && ctx) ctx.waitUntil(task);
+  if (cached) {
+    if (ctx) ctx.waitUntil(task);
+    return cached.body;
+  }
   return task;
 }
 

@@ -22,6 +22,7 @@ import type { ChatCompletionRequest } from "@/types/openai";
 
 const DEFAULT_TTL = 3600;
 const HEX_BYTE = Array.from({ length: 256 }, (_, b) => b.toString(16).padStart(2, "0"));
+const textEncoder = new TextEncoder();
 
 /**
  * Fields that change the response bytes. Anything absent is dropped so an
@@ -65,7 +66,7 @@ async function computeCacheKey(request: ChatCompletionRequest, rawBody?: string)
     rawBody !== undefined && rawBody.length > 0
       ? rawBody
       : JSON.stringify(responseCacheFields(request));
-  const hash = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(payload));
+  const hash = await crypto.subtle.digest("SHA-256", textEncoder.encode(payload));
   const bytes = new Uint8Array(hash);
   let hex = "";
   for (let i = 0; i < bytes.length; i++) hex += HEX_BYTE[bytes[i]];

@@ -6,6 +6,21 @@ import { normalizeProviderId } from "@/config/providerAliases";
 const keyRotationIndex: Record<string, number> = {};
 const keyCooldowns: Map<string, number> = new Map();
 const KV_COOLDOWN_PREFIX = "cooldown:";
+/** Short per-KV negative cache for healthy keys (avoids 2 KV reads per request). */
+const HEALTHY_KEY_CACHE_MS = 5_000;
+const healthyCooldownByKv = new WeakMap<object, Map<string, number>>();
+const knownHealthyCooldownMaps = new Set<Map<string, number>>();
+const textEncoder = new TextEncoder();
+
+function healthyCacheFor(kv: KVNamespace): Map<string, number> {
+  let map = healthyCooldownByKv.get(kv as unknown as object);
+  if (!map) {
+    map = new Map();
+    healthyCooldownByKv.set(kv as unknown as object, map);
+    knownHealthyCooldownMaps.add(map);
+  }
+  return map;
+}
 
 // Key cooldowns are stored under a SHA-256 digest of the API key, never under
 // the raw key: KV listings (and anything that dumps the namespace) must not
@@ -80,6 +95,7 @@ export function invalidateCredentialCache(providerId?: string): void {
   return;
   }
   for (const m of knownCredCaches) m.clear();
+  for (const m of knownHealthyCooldownMaps) m.clear();
   keyUsageCounts.clear();
 }
 
@@ -202,14 +218,20 @@ async function isKeyCooledDown(env: EnvBindings, apiKey: string): Promise<boolea
     keyCooldowns.delete(id);
   }
   if (env.OMNI_CACHE) {
-    const kvVal = await env.OMNI_CACHE.get(KV_COOLDOWN_PREFIX + id);
+    const healthy = healthyCacheFor(env.OMNI_CACHE);
+    const cacheKey = KV_COOLDOWN_PREFIX + id;
+    const cleanUntil = healthy.get(cacheKey);
+    if (cleanUntil !== undefined && now < cleanUntil) return false;
+    const kvVal = await env.OMNI_CACHE.get(cacheKey);
     if (kvVal) {
       const kvExpiry = parseInt(kvVal, 10);
       if (!isNaN(kvExpiry) && now < kvExpiry) {
+        healthy.delete(cacheKey);
         keyCooldowns.set(id, kvExpiry);
         return true;
       }
     }
+    healthy.set(cacheKey, now + HEALTHY_KEY_CACHE_MS);
   }
   return false;
 }
@@ -303,6 +325,7 @@ export async function markKeyRateLimited(
   markedKeys.set(apiKey, providerId ? normalizeProviderId(providerId) : "");
   knownCooldownEnvs.add(env);
   if (env.OMNI_CACHE) {
+    healthyCacheFor(env.OMNI_CACHE).delete(KV_COOLDOWN_PREFIX + id);
     await env.OMNI_CACHE.put(KV_COOLDOWN_PREFIX + id, String(expiryMs), { expirationTtl: cooldownSec + 10 });
   }
 }
@@ -324,7 +347,7 @@ const HEX_BYTE = Array.from({ length: 256 }, (_, b) => b.toString(16).padStart(2
 async function keyDigest(apiKey: string): Promise<string> {
   const cached = keyDigestCache.get(apiKey);
   if (cached !== undefined) return cached;
-  const data = new TextEncoder().encode(apiKey);
+  const data = textEncoder.encode(apiKey);
   const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", data));
   let hex = "";
   for (let i = 0; i < 12; i++) hex += HEX_BYTE[digest[i]];
@@ -351,6 +374,7 @@ export async function markKeyModelUnavailable(
   markedModelIds.set(id, providerId ? normalizeProviderId(providerId) : "");
   knownCooldownEnvs.add(env);
   if (env.OMNI_CACHE) {
+    healthyCacheFor(env.OMNI_CACHE).delete(KV_MODEL_BLOCK_PREFIX + id);
     await env.OMNI_CACHE.put(KV_MODEL_BLOCK_PREFIX + id, String(expiryMs), {
       expirationTtl: Math.min(sec + 10, MODEL_BLOCK_MAX_SEC + 10),
     });
@@ -366,12 +390,18 @@ async function isKeyModelBlocked(env: EnvBindings, apiKey: string, model: string
     keyModelBlocks.delete(id);
   }
   if (env.OMNI_CACHE) {
-    const kvVal = await env.OMNI_CACHE.get(KV_MODEL_BLOCK_PREFIX + id);
+    const healthy = healthyCacheFor(env.OMNI_CACHE);
+    const cacheKey = KV_MODEL_BLOCK_PREFIX + id;
+    const cleanUntil = healthy.get(cacheKey);
+    if (cleanUntil !== undefined && now < cleanUntil) return false;
+    const kvVal = await env.OMNI_CACHE.get(cacheKey);
     const expiry = kvVal ? parseInt(kvVal, 10) : NaN;
     if (!isNaN(expiry) && now < expiry) {
+      healthy.delete(cacheKey);
       keyModelBlocks.set(id, expiry);
       return true;
     }
+    healthy.set(cacheKey, now + HEALTHY_KEY_CACHE_MS);
   }
   return false;
 }
@@ -411,6 +441,7 @@ export async function __resetKeyPoolStateForTests(): Promise<void> {
   keyModelBlocks.clear();
   keyDigestCache.clear();
   for (const m of knownCredCaches) m.clear();
+  for (const m of knownHealthyCooldownMaps) m.clear();
   keyUsageCounts.clear();
   markedKeys.clear();
   markedModelIds.clear();

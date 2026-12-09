@@ -48,11 +48,23 @@ export const META_KEY = "model:meta";
 /** Set once a built-in Sync ran; `/v1/models` uses compiled lists only after. */
 export const SYNCED_KEY = "model:synced";
 
-/** Reads the `synced` flag (a compiled list is authoritative only after it). */
+const SYNCED_CACHE_TTL_MS = 60_000;
+const syncedCacheByKv = new WeakMap<object, { synced: boolean; expires: number }>();
+
+/** Reads the `synced` flag (caches `true` for 60 s per KV binding; never caches `false`). */
 export async function readSynced(kv: DictKv): Promise<boolean> {
+  const now = Date.now();
+  const cached = syncedCacheByKv.get(kv as unknown as object);
+  if (cached && cached.synced && cached.expires > now) return true;
   try {
     const raw = await kv.get(SYNCED_KEY);
-    return raw === "1" || raw === "true";
+    const synced = raw === "1" || raw === "true";
+    if (synced) {
+      syncedCacheByKv.set(kv as unknown as object, { synced: true, expires: now + SYNCED_CACHE_TTL_MS });
+    } else {
+      syncedCacheByKv.delete(kv as unknown as object);
+    }
+    return synced;
   } catch {
     return false;
   }
@@ -61,6 +73,14 @@ export async function readSynced(kv: DictKv): Promise<boolean> {
 /** Marks the compiled lists authoritative (called by a full Sync). */
 export async function markSynced(kv: DictKv): Promise<void> {
   await kv.put(SYNCED_KEY, "1");
+  syncedCacheByKv.set(kv as unknown as object, { synced: true, expires: Date.now() + SYNCED_CACHE_TTL_MS });
+}
+
+/** Runs KV put batches with bounded concurrency to cut wall-clock time without spiking memory. */
+async function putManyBounded(kv: DictKv, entries: Array<[string, string]>, concurrency = 8): Promise<void> {
+  for (let i = 0; i < entries.length; i += concurrency) {
+    await Promise.all(entries.slice(i, i + concurrency).map(([key, value]) => kv.put(key, value)));
+  }
 }
 
 export type GroupMap = Record<string, GroupMember[]>;
@@ -570,9 +590,11 @@ export async function patchLists(
   };
 
   const changed: ListEndpoint[] = [];
+  // Precompute serialized route fragments once instead of re-stringifying per endpoint.
+  const fresh = new Map(routes.map(([name, route]) => [name, fragForRoute(name, route)]));
   for (const endpoint of LIST_ENDPOINTS) {
     if (endpoint === "chat") continue;
-    const stored = listValues.get(`${LIST_PREFIX}${endpoint}`) ?? null;
+    const stored = listValues?.get(`${LIST_PREFIX}${endpoint}`) ?? null;
     const touched = routes.some(([, route]) => (route.k & LIST_BITS[endpoint]) !== 0);
     if (!touched && !(deleted.size > 0 && stored !== null)) continue;
 
@@ -582,14 +604,13 @@ export async function patchLists(
       if (!deleted.has(id)) byId.set(id, frag);
     }
     for (const [name, route] of routes) {
-      if ((route.k & LIST_BITS[endpoint]) !== 0) byId.set(name, fragForRoute(name, route));
+      if ((route.k & LIST_BITS[endpoint]) !== 0) byId.set(name, fresh.get(name)!);
       else byId.delete(name);
     }
     // A route shared by several endpoints is rewritten in every list, and a
     // decision-only route rebuilt as `chat|decision` (a multi-kind override)
     // must not leave its old decision fragment behind: every list a stale copy
     // sits in takes the same new fragment.
-    const fresh = new Map(routes.map(([name, route]) => [name, fragForRoute(name, route)]));
     for (const [id, frag] of byId) {
       const next = fresh.get(id);
       if (next && next !== frag) byId.set(id, next);
@@ -991,15 +1012,15 @@ export async function compileTargets(
       routeWrites.push([`${ROUTE_PREFIX}${name}`, json]);
     }
   }
-  if (kv) {
-    for (const [key, value] of routeWrites) await kv.put(key, value);
+  if (kv && routeWrites.length > 0) {
+    await putManyBounded(kv, routeWrites);
     counters.writes += routeWrites.length;
   }
   result.routesWritten = routeWrites.length;
 
   // --- lists (only the endpoints whose fragments changed) ---------------------
   const listValues = kv
-    ? await kv.get(LIST_ENDPOINTS.map((endpoint) => `${LIST_PREFIX}${endpoint}`), "text")
+    ? await getMany(kv, LIST_ENDPOINTS.map((endpoint) => `${LIST_PREFIX}${endpoint}`))
     : new Map<string, string | null>();
   result.listsWritten = await patchLists(kv, listValues, Array.from(currentRoutes.entries()), []);
   counters.writes += result.listsWritten.length;
@@ -1111,12 +1132,22 @@ export async function removeTargets(
     }
   }
 
-  for (const name of deletedRoutes) await kv.put(`${ROUTE_PREFIX}${name}`, "");
-  for (const [key, value] of rebuildWrites) await kv.put(key, value);
+  // Only clear route keys that actually hold a non-empty value in KV (saves
+  // Free-tier KV writes when removing models whose duplicate spelling does not exist).
+  const deleteKeys = Array.from(deletedRoutes).map((name) => `${ROUTE_PREFIX}${name}`);
+  const existingDeletes = deleteKeys.length > 0 ? await getMany(kv, deleteKeys) : new Map<string, string | null>();
+  const clearWrites: Array<[string, string]> = [];
+  for (const key of deleteKeys) {
+    const current = existingDeletes.get(key);
+    if (current !== null && current !== undefined && current !== "") {
+      clearWrites.push([key, ""]);
+    }
+  }
+  await putManyBounded(kv, [...clearWrites, ...rebuildWrites]);
   out.routesDeleted = Array.from(deletedRoutes);
   out.routesRebuilt = rebuildWrites.map(([key]) => key.slice(ROUTE_PREFIX.length));
 
-  const listValues = await kv.get(LIST_ENDPOINTS.map((endpoint) => `${LIST_PREFIX}${endpoint}`), "text");
+  const listValues = await getMany(kv, LIST_ENDPOINTS.map((endpoint) => `${LIST_PREFIX}${endpoint}`));
   out.listsWritten = await patchLists(kv, listValues, [], out.routesDeleted);
   return out;
 }

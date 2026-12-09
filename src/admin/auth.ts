@@ -1,5 +1,5 @@
 import type { Context } from "hono";
-import { getAdminConfig, lookupNewVirtualKey, reloadAdminConfigKeys } from "./store";
+import { getAdminConfigShared, lookupNewVirtualKey, reloadAdminConfigKeys } from "./store";
 import { normalizeProviderId } from "@/config/providerAliases";
 import type { EnvBindings } from "@/types/provider";
 
@@ -143,7 +143,7 @@ export async function resolvePrincipal(
   token: string,
   preloadedConfig?: import("./store").AdminConfig
 ): Promise<AuthPrincipal | null> {
-  let cfg = preloadedConfig ?? (await getAdminConfig(c.env));
+  let cfg = preloadedConfig ?? (await getAdminConfigShared(c.env));
   const master = (cfg.authToken && cfg.authToken.trim()) || c.env.AUTH_TOKEN;
   if (!master) return null;
 

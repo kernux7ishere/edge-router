@@ -1,4 +1,4 @@
-import { getAdminConfig } from "./store";
+import { getAdminConfigShared } from "./store";
 import { resolveRequestProxy } from "@/routing/proxyResolver";
 import { executeProviderRequest } from "@/adapters/dispatch";
 import { resolveGuardModel, runWorkersAiModeration } from "@/adapters/moderation";
@@ -211,7 +211,7 @@ export async function executeDirectProviderTest(
   upstreamProxyUrl?: string
 ): Promise<DirectTestResult> {
   providerId = normalizeProviderId(providerId);
-  const adminCfg = await getAdminConfig(env).catch(() => null);
+  const adminCfg = await getAdminConfigShared(env).catch(() => null);
   const fromPool = resolveRequestProxy(adminCfg || {}, providerId);
   const effectiveProxy = proxyUrl?.trim() || fromPool.relayUrl || adminCfg?.providerProxyUrls?.[providerId] || "";
   const effectiveUpstreamProxy = proxyUrl?.trim() ? upstreamProxyUrl : fromPool.upstreamProxyUrl;
