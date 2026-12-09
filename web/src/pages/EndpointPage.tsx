@@ -195,34 +195,58 @@ export default function EndpointPage() {
   // blocked and needs an explicit confirm to save it anyway.
   const [confirmEmptyAllowlist, setConfirmEmptyAllowlist] = useState(false);
 
-  const loadAll = async () => {
+  /**
+   * Loads the three sources independently: the keys list renders as soon as
+   * `/virtual-keys` answers (~0.5 s live) instead of waiting for the slower
+   * config read. `fresh` bypasses the server's per-isolate cache (`?fresh=1`).
+   */
+  const loadAll = async (options: { fresh?: boolean } = {}) => {
     setLoading(true);
-    // Three independent sources: one failing must not hide the others (a single
-    // `Promise.all` made a config/combos error render "No API keys yet").
-    const [keysRes, cfgRes, combosRes] = await Promise.allSettled([
-      apiFetch<{ keys: ApiKeyItem[] }>("/api/admin/virtual-keys"),
-      apiFetch<AdminConfigResponse>("/api/admin/config"),
-      apiFetch<{ combos: ComboConfig[] }>("/api/admin/combos"),
-    ]);
+    const q = options.fresh ? "?fresh=1" : "";
+    const keysPromise = apiFetch<{ keys: ApiKeyItem[] }>(`/api/admin/virtual-keys${q}`).then((r) => {
+      setKeys(r.keys || []);
+      return r;
+    });
+    const cfgPromise = apiFetch<AdminConfigResponse>("/api/admin/config").then((r) => {
+      setProviders(r.providers || []);
+      return r;
+    });
+    const combosPromise = apiFetch<{ combos: ComboConfig[] }>("/api/admin/combos").then((r) => {
+      setCombos(r.combos || []);
+      return r;
+    });
+
     const errors: { keys?: string; aux?: string } = {};
-    if (keysRes.status === "fulfilled") setKeys(keysRes.value.keys || []);
-    else errors.keys = (keysRes.reason as any)?.message || "Failed to load API keys";
-
-    const auxMessage = cfgRes.status === "rejected" || combosRes.status === "rejected"
-      ? ((cfgRes.status === "rejected" ? cfgRes.reason : (combosRes as PromiseRejectedResult).reason) as any)?.message ||
-        "Failed to load providers and combos"
-      : null;
-    if (cfgRes.status === "fulfilled") setProviders(cfgRes.value.providers || []);
-    if (combosRes.status === "fulfilled") setCombos(combosRes.value.combos || []);
-
+    const [keysRes, cfgRes, combosRes] = await Promise.allSettled([keysPromise, cfgPromise, combosPromise]);
+    if (keysRes.status === "rejected") errors.keys = (keysRes.reason as any)?.message || "Failed to load API keys";
+    const auxMessage =
+      cfgRes.status === "rejected" || combosRes.status === "rejected"
+        ? ((cfgRes.status === "rejected" ? cfgRes.reason : (combosRes as PromiseRejectedResult).reason) as any)?.message ||
+          "Failed to load providers and combos"
+        : null;
     if (errors.keys) notify("error", errors.keys);
     if (auxMessage) {
       errors.aux = auxMessage;
-      // The allowlist picker degrades (no providers/combos) but still works.
       notify("warning", auxMessage);
     }
     setLoadErrors(errors);
     setLoading(false);
+  };
+
+  /**
+   * After a mutation: read fresh (not the cached copy) and, if the change is
+   * not visible yet, retry for a short bounded time instead of trusting one
+   * possibly-stale reload.
+   */
+  const reloadUntil = async (visible: (keys: ApiKeyItem[]) => boolean, timeoutMs = 8_000) => {
+    const started = Date.now();
+    for (;;) {
+      const res = await apiFetch<{ keys: ApiKeyItem[] }>(`/api/admin/virtual-keys?fresh=1`);
+      const keys = res.keys || [];
+      setKeys(keys);
+      if (visible(keys) || Date.now() - started > timeoutMs) return keys;
+      await new Promise((r) => setTimeout(r, 400));
+    }
   };
 
   useEffect(() => {
@@ -389,6 +413,8 @@ export default function EndpointPage() {
         body: JSON.stringify({ enabled }),
       });
       setKeys((prev) => prev.map((k) => (k.id === vk.id ? { ...k, enabled } : k)));
+      // Verify: re-read fresh until the server agrees (or revert on timeout).
+      await reloadUntil((keys) => (keys.find((k) => k.id === vk.id)?.enabled ?? enabled) === enabled);
     } catch (err: any) {
       notify("error", err.message || "Failed to update key");
     }
@@ -408,7 +434,7 @@ export default function EndpointPage() {
       });
       setDeleteTarget(null);
       notify("success", "API key deleted");
-      await loadAll();
+      await reloadUntil((keys) => !keys.some((k) => k.id === deleteTarget.id));
     } catch (err: any) {
       notify("error", err.message || "Failed to delete key");
     } finally {

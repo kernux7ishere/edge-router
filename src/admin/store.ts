@@ -967,6 +967,15 @@ export function egressSettingFor(
   return { mode: ps.egressMode, region: ps.egressRegion };
 }
 
+/**
+ * An isolated copy read from the stored document, bypassing the 5 s isolate
+ * cache. Use it right after a write (and for `?fresh=1`), so the answer cannot
+ * be a pre-write copy.
+ */
+export async function getAdminConfigFresh(env: EnvBindings): Promise<AdminConfig> {
+  return cloneConfigShallow(await loadAdminConfig(env, { force: true }));
+}
+
 export async function saveAdminConfig(env: EnvBindings, cfg: AdminConfig): Promise<void> {
   const kv = env.OMNI_KEYS;
   cfg = takePendingMigration(env, cfg);
@@ -1088,6 +1097,9 @@ export async function deleteCombo(env: EnvBindings, comboId: string): Promise<vo
   await mutateAdminConfig(env, (cfg) => {
     delete cfg.combos[comboId];
   });
+  // The write is the truth; make sure the isolate cannot keep serving a cached
+  // copy of the just-deleted combo (list and the create guard read this cache).
+  invalidateCache();
 }
 
 export async function getAntigravityOAuthCredentials(

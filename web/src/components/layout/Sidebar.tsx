@@ -76,8 +76,17 @@ export default function Sidebar({
     );
   };
 
+  // The mobile drawer (`onClose` is only passed there) sits over dimmed page
+  // content: a translucent panel let that content bleed through and read as
+  // murky gray. It is opaque; the desktop sidebar keeps its material look,
+  // where nothing scrolls underneath it.
   return (
-    <aside className="flex w-72 flex-col border-r border-border-subtle bg-vibrancy backdrop-blur-xl transition-colors duration-300 min-h-full">
+    <aside
+      className={cn(
+        "flex w-72 flex-col border-r border-border-subtle transition-colors duration-300 min-h-full",
+        onClose ? "bg-surface shadow-2xl" : "bg-vibrancy backdrop-blur-xl"
+      )}
+    >
       {/* Brand Header */}
       <div className="px-6 py-4 flex items-start gap-2">
         <button

@@ -68,6 +68,8 @@ async function readUsageTotal(
   scope: string,
   id: string,
   period: string,
+  /** Which period `period` belongs to (day/month), for the local read floor. */
+  periodType?: "day" | "month",
 ): Promise<UsageRecord> {
   const base = usageKey(scope, id, period);
   const record = emptyUsage();
@@ -91,6 +93,18 @@ async function readUsageTotal(
     for (const raw of values.values()) addRecord(record, raw);
   } else {
     for (const raw of (values as unknown as Array<string | null>) ?? []) addRecord(record, raw);
+  }
+  // A request answered by this isolate must be visible here at once, even if
+  // KV has not replicated the shard to this colo's view yet. `max` keeps a
+  // shard already included in the sum from being counted twice.
+  const own = periodType ? ownUsageFor(scope, periodType, period) : null;
+  if (own) {
+    record.promptTokens = Math.max(record.promptTokens, own.promptTokens);
+    record.completionTokens = Math.max(record.completionTokens, own.completionTokens);
+    record.totalTokens = Math.max(record.totalTokens, own.totalTokens);
+    record.estimatedCostUsd = Math.max(record.estimatedCostUsd, own.estimatedCostUsd);
+    record.requestCount = Math.max(record.requestCount, own.requestCount);
+    record.lastUpdated = Math.max(record.lastUpdated, own.lastUpdated);
   }
   return record;
 }
@@ -238,10 +252,22 @@ function hasPending(delta: PendingUsage): boolean {
 // `${scope}:${periodType}` -> pending delta, the period it belongs to and the
 // last successful write time.
 const usageThrottle = new Map<string, ThrottleState>();
+/**
+ * What this isolate itself wrote for each `<scope>:<periodType>@<period>`.
+ *
+ * KV is eventually consistent across colos: a read issued in the isolate that
+ * just wrote can still get an older copy for a while (the live "usage grows
+ * only between verify runs" symptom). The reader adds this local record on top,
+ * so a request answered here is visible here immediately. Writes are additive
+ * shards, so the local copy never double counts: `readUsageTotal` sums the
+ * stored shards and this isolate adds only the slice it cannot yet see.
+ */
+const ownUsage = new Map<string, UsageRecord>();
 
 /** Test helper: drops the per-isolate write throttle (and any pending usage). */
 export function resetUsageThrottle(): void {
   usageThrottle.clear();
+  ownUsage.clear();
 }
 
 /**
@@ -298,6 +324,30 @@ async function flushUsage(
  * the entry first: a failed write puts it back on a fresh bucket so the next
  * flush retries it, even when the period rolled over in between.
  */
+/**
+ * Records what this isolate has written for `<scope>:<periodType>:<bucket>`.
+ * The reader takes the max of the stored sum and this floor, so a delta already
+ * visible in KV is never double counted, while a delta whose write has landed
+ * but whose copy has not replicated still shows immediately.
+ */
+function noteOwnUsage(scope: string, periodType: string, bucket: string, delta: PendingUsage): void {
+  const key = `${scope}:${periodType}:${bucket}`;
+  const base = ownUsage.get(key) ?? emptyUsage();
+  ownUsage.set(key, {
+    promptTokens: base.promptTokens + delta.promptTokens,
+    completionTokens: base.completionTokens + delta.completionTokens,
+    totalTokens: base.totalTokens + delta.promptTokens + delta.completionTokens,
+    estimatedCostUsd: base.estimatedCostUsd + delta.estimatedCostUsd,
+    requestCount: base.requestCount + delta.requestCount,
+    lastUpdated: Date.now(),
+  });
+}
+
+/** This isolate's own written total for a period (empty when none). */
+function ownUsageFor(scope: string, periodType: string, bucket: string): UsageRecord | null {
+  return ownUsage.get(`${scope}:${periodType}:${bucket}`) ?? null;
+}
+
 async function writePending(
   kv: KVNamespace,
   scope: string,
@@ -310,6 +360,7 @@ async function writePending(
   const bucket = state.bucket;
   try {
     await flushUsage(kv, usageShardKey(scope, periodType, bucket), periodType, delta);
+    noteOwnUsage(scope, periodType, bucket, delta);
     state.lastWrite = Date.now();
   } catch {
     // Failed write: put the delta back so the next flush retries it.
@@ -783,8 +834,8 @@ export async function getUsageSummary(
 
   const periods = getCurrentPeriods();
   const [dailyRecord, monthlyRecord] = await Promise.all([
-    readUsageTotal(kv, principalId, "day", periods.day),
-    readUsageTotal(kv, principalId, "month", periods.month),
+    readUsageTotal(kv, principalId, "day", periods.day, "day"),
+    readUsageTotal(kv, principalId, "month", periods.month, "month"),
   ]);
   const dailyRaw = dailyRecord.requestCount > 0 || dailyRecord.totalTokens > 0 ? JSON.stringify(dailyRecord) : null;
   const monthlyRaw =

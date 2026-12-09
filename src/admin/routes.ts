@@ -4,6 +4,7 @@ import {
   getAdminConfig,
   mutateAdminConfig,
   deleteCombo,
+  getAdminConfigFresh,
   markVirtualKeyCreated,
   markVirtualKeyRevoked,
   slugifyProviderId,
@@ -44,6 +45,7 @@ import { adminCorsMiddleware } from "./cors";
 import { getProviderCredentials, markKeyRateLimited, selectActiveCredential } from "@/routing/keyPool";
 import {
   flushVirtualKeyCounters,
+  flushPendingUsage,
   getUsageSummary,
   loadVirtualKeyCounters,
 } from "@/routing/costTracker";
@@ -2751,7 +2753,9 @@ function unknownAllowedModels(
 }
 
 adminRouter.get("/virtual-keys", async (c) => {
-  const cfg = await getAdminConfig(c.env);
+  // `?fresh=1` bypasses the 5 s isolate cache: the dashboard asks for it right
+  // after a create/patch/delete so it never renders a pre-write copy.
+  const cfg = c.req.query("fresh") ? await getAdminConfigFresh(c.env) : await getAdminConfig(c.env);
   // Request counters live in their own KV blob (batched from `recordUsage`),
   // not in the config every write would have to rewrite.
   // Land a pending counter delta before reading (idempotent, one write max).
@@ -2973,7 +2977,7 @@ adminRouter.delete("/virtual-keys/:id", async (c) => {
 // Combos
 // ---------------------------------------------------------------------------
 adminRouter.get("/combos", async (c) => {
-  const cfg = await getAdminConfig(c.env);
+  const cfg = c.req.query("fresh") ? await getAdminConfigFresh(c.env) : await getAdminConfig(c.env);
   return c.json({ ok: true, combos: Object.values(cfg.combos || {}) });
 });
 
@@ -3029,18 +3033,6 @@ class ComboConflict extends Error {
   }
 }
 
-/** Combo ids straight from the stored admin config (authoritative, no cache). */
-async function readStoredComboIds(env: EnvBindings): Promise<Set<string>> {
-  try {
-    const raw = await env.OMNI_KEYS?.get("admin:config");
-    if (!raw) return new Set();
-    const parsed = JSON.parse(raw) as { combos?: Record<string, unknown> };
-    return new Set(Object.keys(parsed.combos ?? {}));
-  } catch {
-    return new Set();
-  }
-}
-
 adminRouter.post("/combos", async (c) => {
   const parsed = await readBodyStrict(c);
   if (!parsed.ok) return parsed.response;
@@ -3090,16 +3082,14 @@ adminRouter.post("/combos", async (c) => {
   // first. Each start replays the check, so a retry cannot bypass it either.
   // Written from inside the mutation; the closure keeps its declared type.
   const conflictRef: { current: { name?: string } | null } = { current: null };
-  // Read the STORED document (not the isolate cache) before the mutation: the
-  // cache can lag a create made moments ago on another colo, and that lag is
-  // what turned a second create into a 200. The in-mutation check below still
-  // runs, and the mutation's own retry loop re-reads, so a key that appears
-  // mid-flight is caught too.
-  const storedIds = await readStoredComboIds(c.env);
+  // The ONLY source of truth is the admin config the store maintains — the same
+  // one list and delete use. (Reading `admin:config` from KV directly here made
+  // the guard disagree with them: a key deleted through the store could linger
+  // in a KV copy and produce a 409 for a combo the list did not show.)
   const cfg = await mutateAdminConfig(
     c.env,
     (cfg) => {
-    const existing = cfg.combos[id] ?? (storedIds.has(id) ? { name: id } : undefined);
+    const existing = cfg.combos[id];
     if (existing && body.overwrite !== true) {
       // Abort the mutation: throwing is the only way out of the callback. The
       // outer handler turns it into the 409 below.
@@ -3156,8 +3146,14 @@ adminRouter.post("/combos", async (c) => {
 adminRouter.delete("/combos/:id", async (c) => {
   const id = c.req.param("id");
   await deleteCombo(c.env, id);
-  const cfg = await getAdminConfig(c.env);
-  return c.json({ ok: true, id, combos: Object.values(cfg.combos) });
+  // Answer the effective state from a fresh read (never a pre-delete copy).
+  const cfg = await getAdminConfigFresh(c.env);
+  return c.json({
+    ok: true,
+    id,
+    removed: !cfg.combos[id],
+    combos: Object.values(cfg.combos),
+  });
 });
 
 adminRouter.post("/combos/:id/models", async (c) => {
@@ -3565,6 +3561,10 @@ adminRouter.patch("/settings", async (c) => {
 // Usage & Circuit Breakers
 // ---------------------------------------------------------------------------
 adminRouter.get("/usage", async (c) => {
+  // Land any pending delta of THIS isolate before reading (the same rule
+  // /virtual-keys already follows). Writes are synchronous now, so this is a
+  // no-op in the common case, but it makes the read correct by construction.
+  await flushPendingUsage(c.env).catch(() => {});
   const cfg = await getAdminConfig(c.env);
   // Query by principal id, exactly as `GET /usage/:keyId` does: a virtual
   // key's usage is stored under its id (the key itself), so any other form
@@ -3601,6 +3601,7 @@ adminRouter.get("/usage", async (c) => {
 });
 
 adminRouter.get("/usage/:keyId", async (c) => {
+  await flushPendingUsage(c.env).catch(() => {});
   const keyId = c.req.param("keyId");
   const usage = await getUsageSummary(c.env, keyId);
   return c.json({ keyId, ...usage });
