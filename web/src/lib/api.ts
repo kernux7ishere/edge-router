@@ -467,6 +467,37 @@ export interface AntigravityStatusResponse {
   accounts: AntigravityAccount[];
 }
 
+/**
+ * Persisted per-model test results (localStorage), so the Providers list badge
+ * survives a reload. Keyed by `provider/model`; each entry carries when it was
+ * taken so the UI can show its age and mark it stale after a resync.
+ */
+const MODEL_TEST_CACHE_KEY = "edgerouter.modelTests.v1";
+export type StoredModelTest = ModelTestResult & { savedAt: number };
+
+export function loadStoredModelTests(): Record<string, StoredModelTest> {
+  if (typeof localStorage === "undefined") return {};
+  try {
+    const raw = localStorage.getItem(MODEL_TEST_CACHE_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw) as unknown;
+    return parsed && typeof parsed === "object" ? (parsed as Record<string, StoredModelTest>) : {};
+  } catch {
+    return {};
+  }
+}
+
+export function saveStoredModelTest(result: ModelTestResult): void {
+  if (typeof localStorage === "undefined") return;
+  try {
+    const all = loadStoredModelTests();
+    all[`${result.provider}/${result.model}`] = { ...result, savedAt: Date.now() };
+    localStorage.setItem(MODEL_TEST_CACHE_KEY, JSON.stringify(all));
+  } catch {
+    // Storage full/blocked: the in-memory state still shows this session.
+  }
+}
+
 export interface ModelTestResult {
   provider: string;
   model: string;
@@ -477,6 +508,12 @@ export interface ModelTestResult {
   empty?: boolean;
   error?: string;
   classification: string;
+  /** Whether retrying the same request could succeed. */
+  retryable?: boolean;
+  /** Raw upstream body of the failure. */
+  upstream?: string;
+  /** When the test ran (ms since epoch). */
+  testedAt?: number;
 }
 
 export interface UsageRecord {

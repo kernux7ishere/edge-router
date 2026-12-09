@@ -7,6 +7,7 @@ import { markKeyModelUnavailable, markKeyRateLimited, selectCredentialForAttempt
 import { resolveRequestProxy } from "./proxyResolver";
 import { classifyUpstreamFailure } from "./errorScope";
 import { egressSettingFor, getAdminConfigShared, isVirtualKeyRevoked } from "@/admin/store";
+import { classifyError, isRetryableClassification } from "@/admin/providerTest";
 import { getProviderConfig, isBuiltInProvider, registerCustomProvider, PROVIDER_REGISTRY } from "@/config/providers";
 import { normalizeProviderId } from "@/config/providerAliases";
 import { applyRoutingStrategy, recordCandidateSuccess, type TargetCandidate } from "./strategies";
@@ -857,11 +858,23 @@ export async function dispatchWithCascade(
     );
   }
   console.warn("Cascade exhausted:", JSON.stringify(attempts));
+  // Same taxonomy as the model test (`classifyError`): the client sees one
+  // classification for the upstream failure, whatever surface it came from.
+  // `type` stays for backward compatibility.
+  const last = attempts[attempts.length - 1];
+  const classification = classifyError(last?.status ?? 502, last?.message ?? "");
+  const upstream = attempts
+    .map((a) => `${a.provider}/${a.model}: ${a.status} ${a.message}`)
+    .join("\n")
+    .slice(0, 2000);
   return Response.json(
     {
       error: {
         message: "All providers failed. Please try again later.",
         type: "cascade_exhausted",
+        classification,
+        retryable: isRetryableClassification(classification),
+        upstream,
         attempts: attempts.map((a) => ({ provider: a.provider, model: a.model, status: a.status })),
       },
     },

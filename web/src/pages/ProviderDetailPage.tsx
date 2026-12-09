@@ -1,6 +1,8 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import {
   apiFetch,
+  loadStoredModelTests,
+  saveStoredModelTest,
   apiFetchNdjson,
   type AdminConfigResponse,
   type AntigravityAccount,
@@ -23,6 +25,7 @@ import Badge from "@web/components/ui/Badge";
 import Toggle from "@web/components/ui/Toggle";
 import Modal, { ConfirmModal } from "@web/components/ui/Modal";
 import ProviderIcon from "@web/components/ui/ProviderIcon";
+import ErrorDetail from "@web/components/ui/ErrorDetail";
 import OAuthModal from "@web/components/providers/OAuthModal";
 import AddApiKeyModal from "@web/components/providers/AddApiKeyModal";
 import EditConnectionModal, { type EditableConnection } from "@web/components/providers/EditConnectionModal";
@@ -111,7 +114,8 @@ export default function ProviderDetailPage({
   } | null>(null);
   const [testing, setTesting] = useState(false);
   const [testingModelId, setTestingModelId] = useState<string | null>(null);
-  const [testResults, setTestResults] = useState<Record<string, ModelTestResult>>({});
+  // Seeded from localStorage: a test result survives a reload, with its age.
+  const [testResults, setTestResults] = useState<Record<string, ModelTestResult>>(() => loadStoredModelTests());
   const [disableFailedOpen, setDisableFailedOpen] = useState(false);
   const [disablingFailed, setDisablingFailed] = useState(false);
   const [searchConfig, setSearchConfig] = useState<SearchConfigResponse | null>(null);
@@ -195,7 +199,7 @@ export default function ProviderDetailPage({
   useEffect(() => {
     setLoading(true);
     setSyncInfo(null);
-    setTestResults({});
+    setTestResults(loadStoredModelTests());
     setModelSearch("");
     setNewModel("");
     setAddKeyModalOpen(false);
@@ -601,6 +605,7 @@ export default function ProviderDetailPage({
           const result = item.result;
           tested += 1;
           if (result.success) okCount += 1;
+          saveStoredModelTest(result);
           setTestResults((prev) => ({ ...prev, [result.model]: result }));
         }
       };
@@ -2265,21 +2270,20 @@ export default function ProviderDetailPage({
                         <p className="text-[11px] text-text-muted truncate mt-0.5" title={tr.output}>{tr.output}</p>
                       )}
                       {testError && testError.message && (
-                        <div className="mt-1 text-[11px] text-red-500">
-                          {/* Nested JSON errors are unwrapped to `.error.message` and
-                              wrapped (never truncated on one line); the full text
-                              stays available behind "details". */}
-                          <p className="whitespace-pre-wrap break-words">{testError.message}</p>
-                          {testError.hasDetails && (
-                            <details className="mt-0.5">
-                              <summary className="cursor-pointer select-none text-text-muted hover:text-text-main">
-                                {t("providers.errorDetails")}
-                              </summary>
-                              <pre className="mt-1 max-h-48 overflow-auto whitespace-pre-wrap break-all rounded-md bg-surface-2 p-2 text-[10px] text-text-muted custom-scrollbar">
-                                {testError.details}
-                              </pre>
-                            </details>
-                          )}
+                        <div className="mt-1">
+                          {/* One shared error block everywhere: status +
+                              classification + retryable + message + raw JSON. */}
+                          <ErrorDetail
+                            compact
+                            value={{
+                              status: tr?.status,
+                              classification: tr?.classification,
+                              retryable: tr?.retryable,
+                              message: testError.message,
+                              upstream: testError.hasDetails ? testError.details : undefined,
+                              at: tr?.testedAt,
+                            }}
+                          />
                         </div>
                       )}
                     </div>

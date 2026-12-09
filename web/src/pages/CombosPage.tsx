@@ -22,6 +22,7 @@ import Button from "@web/components/ui/Button";
 import Input from "@web/components/ui/Input";
 import Select from "@web/components/ui/Select";
 import Badge from "@web/components/ui/Badge";
+import ErrorDetail from "@web/components/ui/ErrorDetail";
 import Toggle from "@web/components/ui/Toggle";
 import Modal, { ConfirmModal } from "@web/components/ui/Modal";
 import ProviderIcon from "@web/components/ui/ProviderIcon";
@@ -375,7 +376,7 @@ export default function CombosPage() {
                       return (
                         <div
                           key={targetKey(target, idx)}
-                          className="flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg bg-bg border border-border-subtle"
+                          className="flex flex-wrap items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg bg-bg border border-border-subtle"
                         >
                           <div className="flex items-center gap-2 min-w-0">
                             <span className="text-[11px] font-mono text-text-muted w-4 text-center">
@@ -398,6 +399,21 @@ export default function CombosPage() {
                             <Badge variant={tr.success ? "success" : "error"} size="sm">
                               {tr.success ? `${tr.latency_ms}ms` : `${tr.status} ${tr.classification}`}
                             </Badge>
+                          )}
+                          {tr && !tr.success && (
+                            <div className="mt-1.5 w-full">
+                              <ErrorDetail
+                                compact
+                                value={{
+                                  status: tr.status,
+                                  classification: tr.classification,
+                                  retryable: tr.retryable,
+                                  message: tr.error,
+                                  upstream: tr.upstream,
+                                  at: tr.testedAt,
+                                }}
+                              />
+                            </div>
                           )}
                         </div>
                       );

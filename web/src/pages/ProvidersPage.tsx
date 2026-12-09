@@ -11,6 +11,8 @@ import Card from "@web/components/ui/Card";
 import Button from "@web/components/ui/Button";
 import Input from "@web/components/ui/Input";
 import Badge from "@web/components/ui/Badge";
+import ErrorDetail from "@web/components/ui/ErrorDetail";
+import { loadStoredModelTests } from "@web/lib/api";
 import Toggle from "@web/components/ui/Toggle";
 import SegmentedControl from "@web/components/ui/SegmentedControl";
 import ProviderIcon from "@web/components/ui/ProviderIcon";
@@ -89,6 +91,8 @@ export default function ProvidersPage({
   });
   const [search, setSearch] = useState(initialListState.search);
   const [statusFilter, setStatusFilter] = useState<StatusFilter>(initialListState.statusFilter);
+  /** Last non-fatal error (sync, load): rendered with the shared block. */
+  const [syncError, setSyncError] = useState<import("@web/components/ui/ErrorDetail").ErrorDetailValue | null>(null);
   const [categoryFilter, setCategoryFilter] = useState<CategoryFilter>(
     initialListState.categoryFilter
   );
@@ -193,6 +197,16 @@ export default function ProvidersPage({
       }
       await loadAll();
     } catch (err: any) {
+      // Observable, not swallowed: the failure is recorded and rendered with
+      // the shared error block (status + classification + raw body).
+      setSyncError({
+        status: typeof err?.status === "number" ? err.status : undefined,
+        classification: err?.classification,
+        retryable: err?.retryable,
+        message: err?.message || "Route sync failed",
+        upstream: err?.upstream,
+        at: Date.now(),
+      });
       notify("error", err.message || "Route sync failed");
     } finally {
       setSyncingAll(null);
@@ -284,7 +298,21 @@ export default function ProvidersPage({
     ].filter((s) => s.items.length > 0);
   }, [filteredProviders, t, agyStatus]);
 
+  /**
+   * The worst persisted test failure for this provider (most recent), so the
+   * list keeps showing the error the detail page found — the brief's genie-4
+   * case was visible on this list.
+   */
+  const storedTests = useMemo(() => loadStoredModelTests(), [config]);
+  const failureFor = (providerId: string) => {
+    const failures = Object.values(storedTests).filter(
+      (r) => r.provider === providerId && !r.success && r.classification !== "ok",
+    );
+    return failures.sort((a, b) => (b.savedAt || 0) - (a.savedAt || 0))[0] || null;
+  };
+
   const renderProviderCard = (p: ProviderItem) => {
+    const lastFailure = failureFor(p.id);
     const effectiveKeys = getEffectiveKeys(p);
     const isKeyless = isProviderKeyless(p);
     const isConnected = isProviderConnected(p);
@@ -303,6 +331,21 @@ export default function ProvidersPage({
         onClick={() => onSelectProvider(p.id)}
         className={`flex flex-col justify-between gap-4 ${isConnected && !p.enabled ? "opacity-65" : ""} ${isDead ? "ring-1 ring-amber-500/40" : ""}`}
       >
+        {lastFailure && (
+          <div className="mt-1" onClick={(e) => e.stopPropagation()}>
+            <ErrorDetail
+              compact
+              value={{
+                status: lastFailure.status,
+                classification: lastFailure.classification,
+                retryable: lastFailure.retryable,
+                message: `${lastFailure.model}: ${lastFailure.error || ""}`.trim(),
+                upstream: lastFailure.upstream,
+                at: lastFailure.savedAt,
+              }}
+            />
+          </div>
+        )}
         <div className="flex items-start justify-between gap-3">
           <div className="flex items-center gap-3 min-w-0">
             <ProviderIcon providerId={p.id} size={36} version={p.iconUpdatedAt} />
@@ -417,6 +460,12 @@ export default function ProvidersPage({
 
   return (
     <div ref={pageRef} className="flex flex-col gap-6">
+      {syncError && (
+        <ErrorDetail
+          value={syncError}
+          raw={syncError.upstream}
+        />
+      )}
       {config && config.modelSynced === false && Object.keys(config.modelMeta || {}).length > 0 && (
         <div className="flex items-center justify-between gap-3 rounded-xl border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-xs text-amber-700 dark:text-amber-400">
           <div className="flex items-start gap-2">

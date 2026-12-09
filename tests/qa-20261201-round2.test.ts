@@ -43,8 +43,9 @@ describe("QA round 2-6 remaining items", () => {
       expect(
         classifyError(400, '{"message":"The requested model is not accessible via the /chat/completions endpoint"}'),
       ).toBe("model_not_supported");
-      // Unrelated 400s stay generic so a broken request is not mistaken for a plan limit.
-      expect(classifyError(400, '{"error":{"message":"messages: field required"}}')).toBe("other_error");
+      // A caller-fault 400 is invalid_request (never model_not_supported, never
+      // the generic bucket) — the taxonomy the error-codes brief defines.
+      expect(classifyError(400, '{"error":{"message":"messages: field required"}}')).toBe("invalid_request");
       expect(classifyError(404, "model not found")).toBe("model_not_found");
     });
   });

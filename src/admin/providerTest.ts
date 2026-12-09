@@ -13,7 +13,171 @@ export type TestClassification =
   | "quota_exceeded"
   | "payment_required"
   | "timeout"
+  | "unavailable"
+  | "invalid_request"
   | "other_error";
+
+/**
+ * Whether the caller can usefully retry the SAME request. Transient upstream
+ * conditions (timeout, rate limit, outage) are retryable; anything the caller
+ * or the model choice caused (bad input, wrong model, no permission, no
+ * money) is not — retrying it would just fail again.
+ */
+const RETRYABLE: Record<TestClassification, boolean> = {
+  ok: false,
+  timeout: true,
+  unavailable: true,
+  quota_exceeded: true,
+  model_not_supported: false,
+  model_not_found: false,
+  no_access: false,
+  payment_required: false,
+  invalid_request: false,
+  other_error: false,
+};
+
+export function isRetryableClassification(classification: TestClassification): boolean {
+  return RETRYABLE[classification];
+}
+
+/**
+ * THE error taxonomy. Every surface (model test, live chat, decisions,
+ * embeddings, images, resync, probe) classifies through this one function so
+ * the same upstream answer always reads the same code.
+ *
+ * Order matters: the most specific meaning wins. A 400 that names the model
+ * (e.g. "models/genie-4 is only available through the Interactions API") is a
+ * model-support problem, not a generic bad request.
+ */
+export function classifyError(status: number, errText?: string): TestClassification {
+  if (status >= 200 && status < 300) return "ok";
+  const err = (errText || "").toLowerCase();
+
+  // Transient upstream conditions first: they outrank everything.
+  if (
+    status === 408 ||
+    status === 504 ||
+    err.includes("timeout") ||
+    err.includes("timed out") ||
+    err.includes("deadline exceeded") ||
+    err.includes("abort")
+  ) {
+    return "timeout";
+  }
+  if (
+    status === 503 ||
+    status === 502 ||
+    err.includes("overloaded") ||
+    err.includes("service unavailable") ||
+    err.includes("temporarily unavailable") ||
+    err.includes("try again later")
+  ) {
+    return "unavailable";
+  }
+
+  // The provider knows the model but refuses it for this account, plan or API
+  // surface (Gemini "only available through the Interactions API", GitHub
+  // Copilot "requested model is not supported", …).
+  if (
+    err.includes("requested model is not supported") ||
+    err.includes("model is not supported") ||
+    err.includes("not supported for this endpoint") ||
+    err.includes("not accessible via") ||
+    err.includes("not available with this api") ||
+    err.includes("only available through") ||
+    err.includes("not available through") ||
+    /requires the .* api/.test(err) ||
+    err.includes("not supported for your plan") ||
+    err.includes("not supported with your subscription")
+  ) {
+    return "model_not_supported";
+  }
+
+  if (
+    status === 404 ||
+    err.includes("not found") ||
+    err.includes("does not exist") ||
+    err.includes("invalid model") ||
+    err.includes("unknown model")
+  ) {
+    return "model_not_found";
+  }
+
+  if (
+    status === 401 ||
+    status === 403 ||
+    err.includes("unauthorized") ||
+    err.includes("invalid api key") ||
+    err.includes("permission denied") ||
+    err.includes("not authorized") ||
+    err.includes("access denied")
+  ) {
+    return "no_access";
+  }
+
+  if (err.includes("context length") || err.includes("maximum context") || err.includes("too many tokens")) {
+    return "invalid_request";
+  }
+
+  if (
+    status === 429 ||
+    err.includes("quota") ||
+    err.includes("rate limit") ||
+    err.includes("rate-limit") ||
+    err.includes("queue full") ||
+    err.includes("exhausted")
+  ) {
+    return "quota_exceeded";
+  }
+
+  if (
+    status === 402 ||
+    err.includes("billing") ||
+    err.includes("balance") ||
+    err.includes("credit") ||
+    err.includes("payment") ||
+    err.includes("insufficient funds")
+  ) {
+    return "payment_required";
+  }
+
+  // Caller-fault 400s: malformed payload, bad parameters, blocked content.
+  if (status === 400 || status === 413 || status === 422) {
+    return "invalid_request";
+  }
+
+  return "other_error";
+}
+
+/**
+ * The uniform error shape every surface carries (brief: one taxonomy).
+ * `upstream` is the raw upstream body (or a safe excerpt) when one exists.
+ */
+export interface ErrorDetailShape {
+  status: number;
+  classification: TestClassification;
+  message: string;
+  retryable: boolean;
+  upstream?: string;
+}
+
+export function describeError(status: number, message: string, upstream?: string): ErrorDetailShape {
+  const classification = classifyError(status, `${message} ${upstream ?? ""}`);
+  return {
+    status,
+    classification,
+    message,
+    retryable: isRetryableClassification(classification),
+    ...(upstream ? { upstream } : {}),
+  };
+}
+
+/** True for ids that need `max_completion_tokens` (o1/o3/o4…, gpt-5…). */
+export function isReasoningModelId(model: string): boolean {
+  const id = (model || "").toLowerCase().trim();
+  const bare = id.slice(id.indexOf("/") + 1);
+  return /(?:^|[\/])o\d/.test(id) || /(?:^|[\/])o\d/.test(bare) || bare.includes("gpt-5");
+}
 
 export interface DirectTestResult {
   provider: string;
@@ -25,46 +189,12 @@ export interface DirectTestResult {
   empty?: boolean;
   error?: string;
   classification: TestClassification;
-}
-
-export function classifyError(status: number, errText?: string): TestClassification {
-  if (status >= 200 && status < 300) return "ok";
-  const err = (errText || "").toLowerCase();
-  if (status === 408 || status === 504 || err.includes("timeout") || err.includes("abort")) return "timeout";
-  // The provider knows the model but refuses it for this account/plan
-  // (e.g. GitHub Copilot Student: "The requested model is not supported").
-  // Distinct from model_not_found so the badge reads "model not supported"
-  // instead of looking like a broken provider.
-  if (
-    status === 400 &&
-    (err.includes("requested model is not supported") ||
-      err.includes("model is not supported") ||
-      err.includes("not accessible via the /chat/completions endpoint") ||
-      err.includes("not supported for your plan") ||
-      err.includes("not supported with your subscription"))
-  ) {
-    return "model_not_supported";
-  }
-  if (status === 404 || err.includes("not found") || err.includes("does not exist") || err.includes("invalid model")) {
-    return "model_not_found";
-  }
-  if (status === 401 || status === 403 || err.includes("unauthorized") || err.includes("invalid api key") || err.includes("auth")) {
-    return "no_access";
-  }
-  if (status === 429 || err.includes("quota") || err.includes("rate limit") || err.includes("queue full") || err.includes("exhausted")) {
-    return "quota_exceeded";
-  }
-  if (status === 402 || err.includes("billing") || err.includes("balance") || err.includes("credit") || err.includes("payment")) {
-    return "payment_required";
-  }
-  return "other_error";
-}
-
-/** True for ids that need `max_completion_tokens` (o1/o3/o4…, gpt-5…). */
-export function isReasoningModelId(model: string): boolean {
-  const id = (model || "").toLowerCase().trim();
-  const bare = id.slice(id.indexOf("/") + 1);
-  return /(?:^|[\/])o\d/.test(id) || /(?:^|[\/])o\d/.test(bare) || bare.includes("gpt-5");
+  /** Whether retrying the same request could succeed. */
+  retryable?: boolean;
+  /** Raw upstream body of the failure, for the detail block. */
+  upstream?: string;
+  /** When the test ran (ms since epoch), so the UI can show its age. */
+  testedAt?: number;
 }
 
 export async function executeDirectProviderTest(
@@ -131,7 +261,9 @@ export async function executeDirectProviderTest(
           latency_ms: 0,
           success: false,
           error: "Cloudflare Workers AI (env.AI) is not enabled in this environment",
-          classification: "other_error",
+          classification: "unavailable",
+          retryable: true,
+          testedAt: Date.now(),
         };
       }
       resPromise = executeProviderRequest({
@@ -252,10 +384,13 @@ export async function executeDirectProviderTest(
         output: empty ? "(empty response)" : text || "OK",
         empty,
         classification: "ok",
+        retryable: false,
+        testedAt: Date.now(),
       };
     }
 
-    const errText = (await res.text().catch(() => "")).slice(0, 240);
+    // Keep a larger upstream excerpt: the detail block shows the raw body.
+    const errText = (await res.text().catch(() => "")).slice(0, 2000);
     const classification = classifyError(res.status, errText);
     return {
       provider: providerId,
@@ -263,20 +398,26 @@ export async function executeDirectProviderTest(
       status: res.status,
       latency_ms: latency,
       success: false,
-      error: errText,
+      error: errText.slice(0, 240),
       classification,
+      retryable: isRetryableClassification(classification),
+      upstream: errText,
+      testedAt: Date.now(),
     };
   } catch (err: unknown) {
     const msg = err instanceof Error ? err.message : String(err);
-    const classification = msg.includes("Timeout") ? "timeout" : "other_error";
+    const status = msg.includes("Timeout") ? 504 : 500;
+    const classification = classifyError(status, msg);
     return {
       provider: providerId,
       model,
-      status: msg.includes("Timeout") ? 504 : 500,
+      status,
       latency_ms: Date.now() - start,
       success: false,
       error: msg,
       classification,
+      retryable: isRetryableClassification(classification),
+      testedAt: Date.now(),
     };
   } finally {
     for (const t of timers) clearTimeout(t);
