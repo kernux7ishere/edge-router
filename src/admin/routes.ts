@@ -1754,52 +1754,53 @@ adminRouter.post("/providers/:id/models", async (c) => {
     return c.json({ error: { message: "Model name is required", type: "validation" } }, 400);
   }
 
-  const staticModels = new Set([
-    ...(getStaticCatalog(id) || []),
+  const builtInSet = new Set([
+    ...getStaticCatalog(id),
     ...(PROVIDER_REGISTRY[id]?.models || []),
   ]);
-  const modelsToAdd = rawModelsToAdd.filter((m) => !staticModels.has(m));
+  const addedCustom = rawModelsToAdd.filter((m) => !builtInSet.has(m));
+  const rawSet = new Set(rawModelsToAdd);
 
-  const cfg = await mutateAdminConfig(c.env, (cfg) => {
-    if (!cfg.removedModels) cfg.removedModels = {};
-    if (cfg.removedModels[id]) {
-      cfg.removedModels[id] = cfg.removedModels[id].filter((m) => !rawModelsToAdd.includes(m));
+  const cfg = await mutateAdminConfig(c.env, (draft) => {
+    draft.removedModels ??= {};
+    if (draft.removedModels[id]) {
+      draft.removedModels[id] = draft.removedModels[id].filter((m) => !rawSet.has(m));
     }
-    if (modelsToAdd.length > 0) {
-      if (cfg.customProviders[id]) {
-        const list = cfg.customProviders[id].models;
-        for (const model of modelsToAdd) {
-          if (!list.includes(model)) list.push(model);
+    if (addedCustom.length > 0) {
+      if (draft.customProviders[id]) {
+        const existingSet = new Set(draft.customProviders[id].models);
+        for (const m of addedCustom) {
+          if (!existingSet.has(m)) {
+            existingSet.add(m);
+            draft.customProviders[id].models.push(m);
+          }
         }
       } else {
-        cfg.customModels[id] = Array.from(new Set([...(cfg.customModels[id] || []), ...modelsToAdd]));
+        draft.customModels[id] = Array.from(new Set([...(draft.customModels[id] || []), ...addedCustom]));
       }
     }
-    for (const model of rawModelsToAdd) {
-      const mk = id + "/" + model;
-      cfg.modelStates[mk] = { enabled: true };
+    for (const m of rawModelsToAdd) {
+      draft.modelStates[`${id}/${m}`] = { enabled: true };
     }
   });
-  // Write path: classify the new ids and compile their route/group/list rows.
-  // An explicit `kind` (or `caps`) on the request becomes a manual override
-  // for exactly these models, used by the add-model callers that know better
-  // than the heuristics (a pinned Workers AI id, a decision model, …).
-  const added = new Set(rawModelsToAdd);
   const compiled =
     typeof body.kind === "number" || typeof body.caps === "number"
       ? await compileProvider(c.env, cfg, id, {
           useDict: true,
           overrideFor: (modelId) =>
-            added.has(modelId)
-              ? { ...(typeof body.kind === "number" ? { kind: body.kind } : {}), ...(typeof body.caps === "number" ? { caps: body.caps } : {}) }
+            rawSet.has(modelId)
+              ? {
+                  ...(typeof body.kind === "number" ? { kind: body.kind } : {}),
+                  ...(typeof body.caps === "number" ? { caps: body.caps } : {}),
+                }
               : undefined,
         })
       : await compileProvider(c.env, cfg, id, { useDict: true });
   return c.json({
     ok: true,
     id,
-    models: modelsToAdd,
-    ignoredStaticModelsCount: rawModelsToAdd.length - modelsToAdd.length,
+    models: addedCustom,
+    ignoredStaticModelsCount: rawModelsToAdd.length - addedCustom.length,
     customModels: cfg.customModels,
     customProviders: cfg.customProviders,
     compiled: compiled ?? { ok: false },
@@ -3311,6 +3312,15 @@ adminRouter.delete("/combos/:id/models", async (c) => {
   return c.json({ ok: true, id, combo: cfg.combos[id] });
 });
 
+const SLOW_COMBO_TEST_PROVIDERS = new Set(["antigravity", "gemini", "nvidia", "huggingface"]);
+const SLOW_COMBO_TEST_MODEL_RE = /3\.8|r1|o1|o3/;
+const DEFAULT_COMBO_PROBE_TARGETS: ReadonlyArray<{ provider: string; model: string }> = [
+  { provider: "gemini", model: "gemini-3.8-flash" },
+  { provider: "groq", model: "llama-3.3-70b-versatile" },
+  { provider: "cerebras", model: "llama3.3-70b" },
+  { provider: "cloudflare-ai", model: "@cf/meta/llama-3.3-70b-instruct-fp8-fast" },
+];
+
 adminRouter.post("/combos/test", async (c) => {
   const parsed = await readBodyStrict(c, { allowEmpty: true });
   if (!parsed.ok) return parsed.response;
@@ -3318,38 +3328,28 @@ adminRouter.post("/combos/test", async (c) => {
     comboId?: string;
     targets?: Array<{ provider: string; model: string }>;
   };
-  const cfg = await getAdminConfig(c.env);
-  let targets: Array<{ provider: string; model: string }>;
+  const cfg = await getAdminConfigShared(c.env);
 
-  if (body.targets && Array.isArray(body.targets) && body.targets.length > 0) {
-    targets = body.targets;
-  } else if (body.comboId && cfg.combos[body.comboId]) {
-    targets = cfg.combos[body.comboId].targets;
-  } else {
-    targets = [
-      { provider: "gemini", model: "gemini-3.8-flash" },
-      { provider: "groq", model: "llama-3.3-70b-versatile" },
-      { provider: "cerebras", model: "llama3.3-70b" },
-      { provider: "cloudflare-ai", model: "@cf/meta/llama-3.3-70b-instruct-fp8-fast" },
-    ];
-  }
+  const probeTargets =
+    Array.isArray(body.targets) && body.targets.length > 0
+      ? body.targets
+      : body.comboId && cfg.combos[body.comboId]
+        ? cfg.combos[body.comboId].targets
+        : DEFAULT_COMBO_PROBE_TARGETS;
 
-  // P1-S5: `getProviderConfig` only knows custom providers this isolate
-  // registered (chat traffic does that lazily). Hydrate from the config so a
-  // custom-provider step does not 404 depending on which isolate answered.
   for (const custom of Object.values(cfg.customProviders || {})) {
-    if (custom && typeof custom === "object" && custom.baseUrl && !getProviderConfig(normalizeProviderId(custom.id))) {
-      registerCustomProvider(normalizeProviderId(custom.id), custom as any);
-    }
+    if (!custom || typeof custom !== "object" || !custom.baseUrl) continue;
+    const cid = normalizeProviderId(custom.id);
+    if (!getProviderConfig(cid)) registerCustomProvider(cid, custom as any);
   }
 
   const results: Array<Awaited<ReturnType<typeof executeDirectProviderTest>>> = [];
-  for (const target of targets) {
-    const provCfg = getProviderConfig(target.provider);
-    if (!provCfg) {
+  for (const step of probeTargets) {
+    const providerCfg = getProviderConfig(step.provider);
+    if (!providerCfg) {
       results.push({
-        provider: target.provider,
-        model: target.model,
+        provider: step.provider,
+        model: step.model,
         status: 404,
         latency_ms: 0,
         success: false,
@@ -3359,31 +3359,16 @@ adminRouter.post("/combos/test", async (c) => {
       continue;
     }
 
-    const credential = await selectActiveCredential(c.env, target.provider);
-    const apiKey = credential.apiKey;
-    const customBaseUrl = cfg.providerBaseUrls?.[target.provider] || provCfg.baseUrl;
+    const { apiKey } = await selectActiveCredential(c.env, step.provider);
+    const baseUrl = cfg.providerBaseUrls?.[step.provider] || providerCfg.baseUrl;
+    const timeoutMs =
+      SLOW_COMBO_TEST_PROVIDERS.has(step.provider) || SLOW_COMBO_TEST_MODEL_RE.test(step.model)
+        ? 35_000
+        : 20_000;
 
-    const targetTimeoutMs =
-      target.provider === "antigravity" ||
-      target.provider === "gemini" ||
-      target.provider === "nvidia" ||
-      target.provider === "huggingface" ||
-      target.model.includes("3.8") ||
-      target.model.includes("r1") ||
-      target.model.includes("o1") ||
-      target.model.includes("o3")
-        ? 35000
-        : 20000;
-
-    const res = await executeDirectProviderTest(
-      c.env,
-      target.provider,
-      apiKey,
-      target.model,
-      targetTimeoutMs,
-      customBaseUrl
+    results.push(
+      await executeDirectProviderTest(c.env, step.provider, apiKey, step.model, timeoutMs, baseUrl),
     );
-    results.push(res);
   }
 
   return c.json({ ok: true, results });

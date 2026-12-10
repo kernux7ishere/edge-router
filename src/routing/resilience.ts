@@ -1,81 +1,123 @@
-/** Bounded upstream operation, including stream lifetime. Never retry after bytes reach the client. */
+// Deadline enforcement for upstream HTTP requests and SSE response streams.
+
 export class UpstreamTimeout extends Error {
   constructor() {
     super("Upstream deadline exceeded");
+    this.name = "UpstreamTimeout";
   }
 }
 
+function wrapStreamWithDeadline(
+  response: Response,
+  deadlinePromise: Promise<never>,
+  abort: () => void,
+  clearDeadline: () => void,
+): Response {
+  const reader = response.body!.getReader();
+  const guardedBody = new ReadableStream<Uint8Array>({
+    async pull(controller) {
+      try {
+        const chunk = await Promise.race([reader.read(), deadlinePromise]);
+        if (chunk.done) {
+          clearDeadline();
+          reader.releaseLock();
+          controller.close();
+        } else {
+          controller.enqueue(chunk.value);
+        }
+      } catch {
+        clearDeadline();
+        abort();
+        void reader.cancel().catch(() => {});
+        controller.error(new Error("Upstream stream interrupted"));
+      }
+    },
+    cancel() {
+      clearDeadline();
+      abort();
+      return reader.cancel().catch(() => {});
+    },
+  });
+
+  return new Response(guardedBody, { status: response.status, headers: response.headers });
+}
+
+/**
+ * Runs an upstream fetch task under a wall-clock deadline that continues guarding
+ * SSE streams after headers arrive so stalled streams cannot hang the Worker.
+ */
 export async function withDeadline(
   task: (signal: AbortSignal) => Promise<Response>,
-  timeoutMs: number
+  timeoutMs: number,
 ): Promise<Response> {
-  const controller = new AbortController();
-  let timedOut = false;
-  let timer: ReturnType<typeof setTimeout>;
-  const expired = new Promise<never>((_, reject) => {
-    timer = setTimeout(() => {
-      timedOut = true;
-      controller.abort();
+  const ac = new AbortController();
+  let expired = false;
+  let timerId: ReturnType<typeof setTimeout> | undefined;
+
+  const clearDeadline = () => {
+    if (timerId !== undefined) {
+      clearTimeout(timerId);
+      timerId = undefined;
+    }
+  };
+
+  const deadlinePromise = new Promise<never>((_, reject) => {
+    timerId = setTimeout(() => {
+      expired = true;
+      ac.abort();
       reject(new UpstreamTimeout());
     }, timeoutMs);
   });
-  void expired.catch(() => {});
+  // Suppress unhandled rejection when the race settles via the task branch.
+  void deadlinePromise.catch(() => {});
+
   try {
     const response = await Promise.race([
-      task(controller.signal).then(async (response) => {
-        if (timedOut) {
-          await response.body?.cancel().catch(() => {});
+      task(ac.signal).then(async (res) => {
+        if (expired) {
+          await res.body?.cancel().catch(() => {});
           throw new UpstreamTimeout();
         }
-        return response;
+        return res;
       }),
-      expired,
+      deadlinePromise,
     ]);
-    if (!response.body || !response.headers.get("content-type")?.includes("text/event-stream")) {
-      clearTimeout(timer!);
+
+    const isSse = Boolean(response.body && response.headers.get("content-type")?.includes("text/event-stream"));
+    if (!isSse) {
+      clearDeadline();
       return response;
     }
-    const reader = response.body.getReader();
-    const body = new ReadableStream<Uint8Array>({
-      async pull(out) {
-        try {
-          const result = await Promise.race([reader.read(), expired]);
-          if (result.done) {
-            clearTimeout(timer!);
-            reader.releaseLock();
-            out.close();
-          } else {
-            out.enqueue(result.value);
-          }
-        } catch {
-          clearTimeout(timer!);
-          controller.abort();
-          void reader.cancel().catch(() => {});
-          out.error(new Error("Upstream stream interrupted"));
-        }
-      },
-      cancel() {
-        clearTimeout(timer!);
-        controller.abort();
-        return reader.cancel().catch(() => {});
-      },
-    });
-    return new Response(body, { status: response.status, headers: response.headers });
-  } catch (error) {
-    clearTimeout(timer!);
-    controller.abort();
-    throw error;
+
+    return wrapStreamWithDeadline(response, deadlinePromise, () => ac.abort(), clearDeadline);
+  } catch (err) {
+    clearDeadline();
+    ac.abort();
+    throw err;
   }
 }
 
-export function boundedInt(value: string | undefined, fallback: number, min: number, max: number): number {
-  const n = Number(value);
-  return value !== undefined && Number.isFinite(n) ? Math.max(min, Math.min(max, Math.floor(n))) : fallback;
+export function boundedInt(
+  raw: string | undefined,
+  fallback: number,
+  min: number,
+  max: number,
+): number {
+  if (raw === undefined) return fallback;
+  const parsed = Number(raw);
+  if (!Number.isFinite(parsed)) return fallback;
+  return Math.max(min, Math.min(max, Math.floor(parsed)));
 }
 
 export function publicUpstreamError(status = 502): Response {
   return Response.json(
-    { error: { type: "upstream_error", message: "Unable to complete the upstream provider request.", status } },
-    { status }
+    {
+      error: {
+        type: "upstream_error",
+        message: "Unable to complete the upstream provider request.",
+        status,
+      },
+    },
+    { status },
   );
 }

@@ -1,107 +1,103 @@
-/**
- * Provider aliases and URL/model prefix utilities.
- *
- * Single source of truth for normalizing provider aliases (e.g. "agy" -> "antigravity").
- */
+// Provider alias resolution and upstream endpoint/catalog URL helpers.
 
-/** Native Google AI Studio (Gemini) base URL. */
 export const GEMINI_NATIVE_BASE_URL = "https://generativelanguage.googleapis.com/v1beta";
-
-/** OpenAI-compatible Google AI Studio base URL. */
 export const GEMINI_OPENAI_COMPAT_BASE_URL = "https://generativelanguage.googleapis.com/v1beta/openai";
 
-const PROVIDER_ALIASES: Record<string, string> = {
-  ag: "antigravity",
-  agy: "antigravity",
-  "antigravity-cli": "antigravity",
-  gh: "github",
-  kgw: "kilo-gateway",
-  kilogateway: "kilo-gateway",
-  ds: "deepseek",
-  hf: "huggingface",
-  cf: "cloudflare-ai",
-  "kimi-coding": "kimi",
-  kmc: "kimi",
-  samba: "sambanova",
-  "sambanova-ai": "sambanova",
-  "openrouter-free": "openrouter",
-  "openrouter-free-models": "openrouter",
-  "groq-lpu-ultra-fast-inference": "groq",
-  "cerebras-wse-3": "cerebras",
-  "cloudflare-workers-ai-native": "cloudflare-ai",
-};
+const ALIAS_MAP = new Map<string, string>([
+  ["ag", "antigravity"],
+  ["agy", "antigravity"],
+  ["antigravity-cli", "antigravity"],
+  ["gh", "github"],
+  ["kgw", "kilo-gateway"],
+  ["kilogateway", "kilo-gateway"],
+  ["ds", "deepseek"],
+  ["hf", "huggingface"],
+  ["cf", "cloudflare-ai"],
+  ["kimi-coding", "kimi"],
+  ["kmc", "kimi"],
+  ["samba", "sambanova"],
+  ["sambanova-ai", "sambanova"],
+  ["openrouter-free", "openrouter"],
+  ["openrouter-free-models", "openrouter"],
+  ["groq-lpu-ultra-fast-inference", "groq"],
+  ["cerebras-wse-3", "cerebras"],
+  ["cloudflare-workers-ai-native", "cloudflare-ai"],
+]);
 
-/** Converts a provider alias into its canonical ID. */
+const TRAILING_SLASHES_RE = /\/+$/;
+const OPENAI_VERSIONED_RE = /\/openai\/v\d+$/;
+const AI_STUDIO_AQ_KEY_RE = /^aq\./i;
+const ENDPOINT_TAIL_RE = /\/(?:chat\/completions|responses|messages)$/;
+const MODELS_PREFIX_RE = /^models\//;
+
+/** Maps known short/legacy aliases to canonical EdgeRouter provider IDs. */
 export function normalizeProviderId(providerId: string): string {
-  const id = (providerId || "").trim();
-  if (!id) return id;
-  return PROVIDER_ALIASES[id.toLowerCase()] || id;
+  const trimmed = providerId ? providerId.trim() : "";
+  if (!trimmed) return trimmed;
+  return ALIAS_MAP.get(trimmed.toLowerCase()) ?? trimmed;
 }
 
-/** Strips trailing slashes from a URL. */
+/** Removes trailing forward slashes after trimming whitespace. */
 export function stripTrailingSlashes(url: string): string {
-  return (url || "").trim().replace(/\/+$/, "");
+  return url ? url.trim().replace(TRAILING_SLASHES_RE, "") : "";
 }
 
-/** Detects base URLs exposing an OpenAI-compatible surface. */
+/** Returns true when a base URL points at an OpenAI-compatible path suffix. */
 export function isOpenAICompatBaseUrl(baseUrl: string): boolean {
-  const url = stripTrailingSlashes(baseUrl).toLowerCase();
-  if (!url) return false;
-  if (url.endsWith("/openai")) return true;
-  if (/\/openai\/v\d+$/.test(url)) return true;
-  return false;
+  const normalized = stripTrailingSlashes(baseUrl).toLowerCase();
+  if (!normalized) return false;
+  return normalized.endsWith("/openai") || OPENAI_VERSIONED_RE.test(normalized);
 }
 
-/** Detects Google AI Studio AQ.* keys (authenticated via OpenAI-compat Bearer surface). */
+/** Identifies Google AI Studio `AQ.*` keys that require the Bearer OpenAI-compat surface. */
 export function isGoogleAiStudioKey(apiKey: string): boolean {
-  return /^AQ\./i.test((apiKey || "").trim());
+  return apiKey ? AI_STUDIO_AQ_KEY_RE.test(apiKey.trim()) : false;
 }
 
-/**
- * Selects the Gemini API surface from the base URL and API key:
- *   "openai" -> {base}/models with Authorization: Bearer
- *   "native" -> {base}/models with ?key=
- *
- * Google AI Studio "AQ." keys are auth keys that only work on the
- * OpenAI-compatible Bearer surface, even when the configured base URL is the
- * native AI Studio endpoint.
- */
+/** Chooses between Gemini's OpenAI-compatible Bearer surface and its native `?key=` surface. */
 export function resolveGeminiSurface(baseUrl: string, apiKey: string): "openai" | "native" {
-  if (isOpenAICompatBaseUrl(baseUrl)) return "openai";
-  if (isGoogleAiStudioKey(apiKey)) return "openai";
-  return "native";
+  return isOpenAICompatBaseUrl(baseUrl) || isGoogleAiStudioKey(apiKey) ? "openai" : "native";
 }
 
-/** Builds the /models discovery URL from a base URL. */
+/** Derives a provider's `/models` discovery endpoint from its configured base URL. */
 export function buildModelsUrl(baseUrl: string): string {
-  let clean = stripTrailingSlashes(baseUrl);
-  if (!clean) return "";
-  if (/\/models$/.test(clean)) return clean;
-  clean = clean.replace(/\/(chat\/completions|responses|messages)$/, "");
-  return clean + "/models";
+  const trimmed = stripTrailingSlashes(baseUrl);
+  if (!trimmed) return "";
+  if (trimmed.endsWith("/models")) return trimmed;
+  return `${trimmed.replace(ENDPOINT_TAIL_RE, "")}/models`;
 }
 
-/**
- * Extracts model IDs from common /models response shapes:
- *   { data: [{ id }] } | { models: [{ id|name }] } | [{ id }] | { models: { slug: {...} } }
- */
+/** Normalizes heterogeneous `/models` responses into clean, unprefixed model ID strings. */
 export function extractModelIds(payload: unknown): string[] {
-  const p = payload as any;
-  const list = Array.isArray(p)
-    ? p
-    : (p?.data ?? p?.models ?? p?.availableModels ?? p?.available_models ?? p?.candidates);
+  if (!payload || typeof payload !== "object") return [];
 
-  if (Array.isArray(list)) {
-    return list
-      .map((entry: any) =>
-        typeof entry === "string" ? entry : entry?.id || entry?.name || entry?.model
-      )
-      .filter((id: unknown): id is string => typeof id === "string" && id.length > 0)
-      .map((id: string) => id.replace(/^models\//, ""));
+  const container = Array.isArray(payload)
+    ? payload
+    : (() => {
+        const obj = payload as Record<string, unknown>;
+        return obj.data ?? obj.models ?? obj.availableModels ?? obj.available_models ?? obj.candidates;
+      })();
+
+  if (Array.isArray(container)) {
+    const out: string[] = [];
+    for (let i = 0; i < container.length; i++) {
+      const item = container[i];
+      let raw: unknown;
+      if (typeof item === "string") {
+        raw = item;
+      } else if (item && typeof item === "object") {
+        const rec = item as Record<string, unknown>;
+        raw = rec.id || rec.name || rec.model;
+      }
+      if (typeof raw === "string" && raw.length > 0) {
+        out.push(raw.replace(MODELS_PREFIX_RE, ""));
+      }
+    }
+    return out;
   }
 
-  if (list && typeof list === "object") {
-    return Object.keys(list as Record<string, unknown>).filter(Boolean);
+  if (container && typeof container === "object") {
+    return Object.keys(container as Record<string, unknown>).filter((k) => k.length > 0);
   }
 
   return [];

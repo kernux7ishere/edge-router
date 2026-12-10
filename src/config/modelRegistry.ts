@@ -1,27 +1,22 @@
-/**
- * Unified Model Registry (Single Source of Truth)
- *
- * Centralizes model definitions, capabilities, pricing metadata, and static
- * fallback catalogs for all providers supported by EdgeRouter.
- */
+// EdgeRouter model catalog, context-window inference, and availability resolver.
 
 import { PROVIDER_REGISTRY } from "./providers";
 import { normalizeProviderId } from "./providerAliases";
-import type { AdminConfig, AdminConfigView } from "@/admin/store";
+import type { AdminConfigView } from "@/admin/store";
 
-export interface ModelCapabilities {
+export type ModelCapabilities = {
   streaming?: boolean;
   tools?: boolean;
   vision?: boolean;
-}
+};
 
-export interface ModelPricing {
+export type ModelPricing = {
   input_per_million: number;
   output_per_million: number;
   free_tier: boolean;
-}
+};
 
-export interface ModelEntry {
+export type ModelEntry = {
   providerId: string;
   modelId: string;
   source: "upstream" | "static" | "custom";
@@ -30,15 +25,10 @@ export interface ModelEntry {
   context_length?: number;
   capabilities?: ModelCapabilities;
   owned_by?: string;
-}
+};
 
+/** Fallback model rosters per built-in provider when live discovery has not run. */
 export const STATIC_PROVIDER_CATALOGS: Record<string, string[]> = {
-  // Verified against https://developers.cloudflare.com/workers-ai/models/ on
-  // 2026-12-05. Removed entries (llama-3.1-70b-instruct, llama-3-8b-instruct,
-  // qwen2.5-72b-instruct, mistral-7b-instruct-v0.2, gemma-7b-it, gemma-2b-it,
-  // llama-3.1-8b-instruct) answer an AiError from the binding, so they must not
-  // be offered. `melotts` + `whisper` there are deprecated (see the audio
-  // adapter); they keep working until their retirement date.
   "cloudflare-ai": [
     // Text generation
     "@cf/meta/llama-3.3-70b-instruct-fp8-fast",
@@ -49,20 +39,18 @@ export const STATIC_PROVIDER_CATALOGS: Record<string, string[]> = {
     "@cf/openai/gpt-oss-20b",
     "@cf/mistralai/mistral-small-3.1-24b-instruct",
     "@cf/deepseek-ai/deepseek-v4.1-flash-1017",
-    // Decision / safety
+    // Decision & moderation
     "@cf/cloudflare/clef-omni",
     "@cf/cloudflare/clef-flash",
     "@cf/cloudflare/clairic",
-    // Moderators (kind MODERATION, served by POST /v1/moderations). Only
-    // llama-guard-3-8b is a Workers AI model; the other two live on Groq.
     "@cf/meta/llama-guard-3-8b",
-    // Embeddings + rerank
+    // Embeddings & reranking
     "@cf/baai/bge-large-en-v1.5",
     "@cf/baai/bge-small-en-v1.5",
     "@cf/baai/bge-m3",
     "@cf/qwen/qwen3-embedding-0.6b",
     "@cf/baai/bge-reranker-base",
-    // Speech + image
+    // Audio & image
     "@cf/openai/whisper",
     "@cf/openai/whisper-large-v3-turbo",
     "@cf/deepgram/nova-3",
@@ -213,8 +201,18 @@ export const STATIC_PROVIDER_CATALOGS: Record<string, string[]> = {
     "deepseek-v4-pro-max",
     "deepseek-v4-flash",
   ],
-  mistral: ["mistral-large-latest", "mistral-small-latest", "codestral-latest", "mistral-medium-latest"],
-  pollinations: ["openai", "deepseek/deepseek-v4.1-flash", "qwen/qwen3.8-flash", "openai/gpt-oss-20b"],
+  mistral: [
+    "mistral-large-latest",
+    "mistral-small-latest",
+    "codestral-latest",
+    "mistral-medium-latest",
+  ],
+  pollinations: [
+    "openai",
+    "deepseek/deepseek-v4.1-flash",
+    "qwen/qwen3.8-flash",
+    "openai/gpt-oss-20b",
+  ],
   nvidia: [
     "meta/llama-3.3-70b-instruct",
     "nvidia/llama-3.1-nemotron-70b-instruct",
@@ -227,13 +225,9 @@ export const STATIC_PROVIDER_CATALOGS: Record<string, string[]> = {
   ],
 };
 
-/**
- * Model id → real context window (tokens), as reported by the provider's own
- * docs/discovery. `0`/absent means unknown: the UI shows "?" and the write path
- * stores 0 — never the old blanket 128k guess.
- */
+/** Known exact context window sizes (tokens); 0 indicates non-chat / unknown. */
 export const MODEL_CONTEXT: Record<string, number> = {
-  // Workers AI — read from developers.cloudflare.com (2026-12-05).
+  // Cloudflare Workers AI
   "@cf/meta/llama-3.3-70b-instruct-fp8-fast": 24_000,
   "@cf/meta/llama-4-scout-17b-16e-instruct": 131_000,
   "@cf/qwen/qwen2.5-coder-32b-instruct": 32_768,
@@ -248,11 +242,7 @@ export const MODEL_CONTEXT: Record<string, number> = {
   "@cf/meta/llama-guard-3-8b": 131_072,
   "@cf/baai/bge-m3": 60_000,
   "@cf/qwen/qwen3-embedding-0.6b": 8_192,
-  // Antigravity serves the same Gemini/Claude/GPT families under variant names
-  // (`gemini-3.8-flash-high`), matched by prefix in `familyContext()`.
-  // Non-LLM Workers AI surfaces (embedding/rerank/stt/tts/image) are sized by
-  // their input, not a chat context window: 0 = unknown is accurate.
-  // Gemini (AI Studio)
+  // Google AI Studio
   "gemini-3.8-flash": 1_048_576,
   "gemini-3.8-pro": 1_048_576,
   "gemini-2.5-pro": 1_048_576,
@@ -264,8 +254,8 @@ export const MODEL_CONTEXT: Record<string, number> = {
   "gemini-1.5-flash": 1_048_576,
   "gemini-1.5-flash-8b": 1_048_576,
   "text-embedding-004": 2_048,
-  "aqa": 0,
-  // Open-weight families on other providers.
+  aqa: 0,
+  // Open-weight & multi-provider models
   "llama-3.3-70b-versatile": 131_072,
   "llama-3.1-8b-instant": 131_072,
   "llama3.3-70b": 131_072,
@@ -283,334 +273,298 @@ export const MODEL_CONTEXT: Record<string, number> = {
   "kimi-k2.6": 262_144,
 };
 
+const FULL_CAPABILITIES: ModelCapabilities = { streaming: true, tools: true, vision: true };
+
+const FREE_1M_MULTIMODAL: Partial<ModelEntry> = {
+  pricing: { input_per_million: 0, output_per_million: 0, free_tier: true },
+  context_length: 1_048_576,
+  capabilities: FULL_CAPABILITIES,
+};
+
 export const MODEL_METADATA: Record<string, Partial<ModelEntry>> = {
   "qwen-max": {
     pricing: { input_per_million: 0.2, output_per_million: 0.6, free_tier: true },
-    context_length: 32768,
-    capabilities: { streaming: true, tools: true, vision: true },
+    context_length: 32_768,
+    capabilities: FULL_CAPABILITIES,
   },
   "qwen-plus": {
     pricing: { input_per_million: 0.1, output_per_million: 0.3, free_tier: true },
-    context_length: 131072,
-    capabilities: { streaming: true, tools: true, vision: true },
-  },
-  "gemini-2.5-flash": {
-    pricing: { input_per_million: 0, output_per_million: 0, free_tier: true },
-    context_length: 1048576,
-    capabilities: { streaming: true, tools: true, vision: true },
-  },
-  "gemini-2.0-flash": {
-    pricing: { input_per_million: 0, output_per_million: 0, free_tier: true },
-    context_length: 1048576,
-    capabilities: { streaming: true, tools: true, vision: true },
+    context_length: 131_072,
+    capabilities: FULL_CAPABILITIES,
   },
   "gemini-2.5-pro": {
     pricing: { input_per_million: 1.25, output_per_million: 5.0, free_tier: true },
-    context_length: 2097152,
-    capabilities: { streaming: true, tools: true, vision: true },
+    context_length: 2_097_152,
+    capabilities: FULL_CAPABILITIES,
   },
-  "gemini-4-hydrogen": {
-    pricing: { input_per_million: 0, output_per_million: 0, free_tier: true },
-    context_length: 1048576,
-    capabilities: { streaming: true, tools: true, vision: true },
-  },
-  "gemini-4-hydrogen-low": {
-    pricing: { input_per_million: 0, output_per_million: 0, free_tier: true },
-    context_length: 1048576,
-    capabilities: { streaming: true, tools: true, vision: true },
-  },
-  "gemini-4-hydrogen-medium": {
-    pricing: { input_per_million: 0, output_per_million: 0, free_tier: true },
-    context_length: 1048576,
-    capabilities: { streaming: true, tools: true, vision: true },
-  },
-  "gemini-4-hydrogen-high": {
-    pricing: { input_per_million: 0, output_per_million: 0, free_tier: true },
-    context_length: 1048576,
-    capabilities: { streaming: true, tools: true, vision: true },
-  },
-  "gemini-4-hydrogen-xhigh": {
-    pricing: { input_per_million: 0, output_per_million: 0, free_tier: true },
-    context_length: 1048576,
-    capabilities: { streaming: true, tools: true, vision: true },
-  },
-  "gemini-4-hydrogen-tiered-high": {
-    pricing: { input_per_million: 0, output_per_million: 0, free_tier: true },
-    context_length: 1048576,
-    capabilities: { streaming: true, tools: true, vision: true },
-  },
-  "gemini-4-hydrogen-tiered-xhigh": {
-    pricing: { input_per_million: 0, output_per_million: 0, free_tier: true },
-    context_length: 1048576,
-    capabilities: { streaming: true, tools: true, vision: true },
-  },
-  "gemini-4-hydrogen-sonar": {
-    pricing: { input_per_million: 0, output_per_million: 0, free_tier: true },
-    context_length: 1048576,
-    capabilities: { streaming: true, tools: true, vision: true },
-  },
+  "gemini-2.5-flash": FREE_1M_MULTIMODAL,
+  "gemini-2.0-flash": FREE_1M_MULTIMODAL,
+  "gemini-4-hydrogen": FREE_1M_MULTIMODAL,
+  "gemini-4-hydrogen-low": FREE_1M_MULTIMODAL,
+  "gemini-4-hydrogen-medium": FREE_1M_MULTIMODAL,
+  "gemini-4-hydrogen-high": FREE_1M_MULTIMODAL,
+  "gemini-4-hydrogen-xhigh": FREE_1M_MULTIMODAL,
+  "gemini-4-hydrogen-tiered-high": FREE_1M_MULTIMODAL,
+  "gemini-4-hydrogen-tiered-xhigh": FREE_1M_MULTIMODAL,
+  "gemini-4-hydrogen-sonar": FREE_1M_MULTIMODAL,
 };
 
-export function getStaticCatalog(providerId: string): string[] {
-  const norm = normalizeProviderId(providerId);
-  return STATIC_PROVIDER_CATALOGS[norm] || STATIC_PROVIDER_CATALOGS[providerId] || [];
-}
-
-/**
- * Set of every model id a provider can serve (registry models + static catalog).
- * Memoized per provider so hot-path membership checks in `resolveCandidates`
- * avoid rebuilding arrays and doing O(n) `Array.includes` scans.
- *
- * The built-in registry is immutable at runtime (custom providers are stored
- * separately in the admin config), so this cache never needs invalidation.
- */
 const providerModelSetCache = new Map<string, Set<string>>();
 
-export function getProviderModelSet(providerId: string): Set<string> {
-  const norm = normalizeProviderId(providerId);
-  const cached = providerModelSetCache.get(norm);
-  if (cached) return cached;
+export function getStaticCatalog(providerId: string): string[] {
+  const canonical = normalizeProviderId(providerId);
+  return STATIC_PROVIDER_CATALOGS[canonical] ?? STATIC_PROVIDER_CATALOGS[providerId] ?? [];
+}
 
-  const prov = PROVIDER_REGISTRY[norm] || PROVIDER_REGISTRY[providerId];
-  const models = prov?.models?.length ? prov.models : getStaticCatalog(norm);
-  const set = new Set<string>(models);
-  providerModelSetCache.set(norm, set);
+/** Memoized O(1) lookup set of models advertised by a built-in provider. */
+export function getProviderModelSet(providerId: string): Set<string> {
+  const canonical = normalizeProviderId(providerId);
+  const hit = providerModelSetCache.get(canonical);
+  if (hit) return hit;
+
+  const cfg = PROVIDER_REGISTRY[canonical] ?? PROVIDER_REGISTRY[providerId];
+  const roster = cfg?.models?.length ? cfg.models : getStaticCatalog(canonical);
+  const set = new Set<string>(roster);
+  providerModelSetCache.set(canonical, set);
   return set;
 }
 
-/** Context of a provider variant id, by the model family it belongs to. */
-const FAMILY_CONTEXT: Array<[RegExp, number]> = [
-  [/^gemini-4/, 1_048_576],
-  [/^gemini-3\.8-(flash|pro)/, 1_048_576],
-  [/^gemini-3\.\d+-(flash|pro)/, 1_048_576],
+// Single deduplicated prefix-to-window table checked against the bare model slug.
+const CONTEXT_WINDOW_RULES: ReadonlyArray<readonly [RegExp, number]> = [
   [/^gemini-/, 1_048_576],
-  [/^claude-(opus|sonnet|haiku)-/i, 200_000],
-  [/^claude-3/i, 200_000],
-  [/^gpt-oss/, 131_072],
-  [/^qwen/, 262_144],
-];
-
-/** Window of a known model: exact id, then its family, else 0 (unknown). */
-/** Context windows and pricing published by the major providers (per model family). */
-const PROVIDER_CONTEXT: Array<[RegExp, number]> = [
-  // OpenAI (GitHub Models serves the same windows).
+  [/^claude-(?:opus|sonnet|haiku|fable|3)/i, 200_000],
   [/^gpt-6/i, 1_000_000],
-  [/^gpt-5\.\d+-(mini|codex|luna|sol|terra)/i, 400_000],
-  [/^gpt-5\.\d+/i, 400_000],
   [/^gpt-5/i, 400_000],
-  // Anthropic.
-  [/^claude-(opus|sonnet|haiku)-\d/i, 200_000],
-  [/^claude-fable/i, 200_000],
-  // Z.ai.
-  [/^glm-5/i, 128_000],
-  [/^glm-4\.\d+v/i, 128_000],
-  [/^glm-4/i, 128_000],
-  // Moonshot.
-  [/^kimi-k3/i, 262_144],
-  [/^k[3-9]/i, 262_144],
-  [/^kimi-for-coding/i, 262_144],
-  [/^kimi-k2/i, 262_144],
-  [/^kimi-latest/i, 262_144],
-  // Other open-weight families (OpenRouter/Nvidia/SambaNova/Ollama/Pollinations).
+  [/^gpt-oss/i, 131_072],
+  [/^qwen/i, 262_144],
+  [/^glm-[45]/i, 128_000],
+  [/^zai-glm/i, 200_000],
+  [/^(?:kimi-(?:k[23]|for-coding|latest)|k[3-9])/i, 262_144],
   [/^llama-4/i, 1_048_576],
-  [/^llama-(3|2)/i, 131_072],
-  [/^meta-llama/i, 131_072],
-  [/^deepseek-(v4|r1|chat|reasoner|flash)/i, 1_048_576],
+  [/^(?:llama-[23]|meta-llama)/i, 131_072],
+  [/^deepseek-(?:v4|r1|chat|reasoner|flash)/i, 1_048_576],
   [/^minimax/i, 1_048_576],
   [/^nemotron/i, 131_072],
-  [/^mistral-(large|medium)/i, 131_072],
-  [/^mistral-small|^codestral/i, 256_000],
+  [/^mistral-(?:large|medium)/i, 131_072],
+  [/^(?:mistral-small|codestral)/i, 256_000],
   [/^ling-/i, 262_144],
   [/^kat-/i, 131_072],
-  [/^zai-glm/i, 200_000],
-  [/^openai$/i, 131_072], // Pollinations alias of an OpenAI model
+  [/^openai$/i, 131_072],
 ];
 
+const VENDOR_PREFIX_RE = /^[^/]+\//;
+const FREE_SUFFIX_RE = /:free$/;
+const KILO_AUTO_RE = /^kilo-auto\/(?:free|balanced|frontier)/;
+
+const MAX_CONTEXT_CACHE = 512;
+const contextWindowCache = new Map<string, number>();
+
+/** Resolves a model's token context window from exact tables or family patterns (0 = unknown). */
 export function familyContext(modelId: string): number {
-  // Provider-qualified ids (`meta-llama/llama-3.3-70b-instruct:free`,
-  // `deepseek-ai/deepseek-v4-pro`) match on the model segment.
-  const id = modelId.toLowerCase();
-  if (id === "aqa") return 1_048_576; // Google AQA runs on Gemini 1.5
-  // `@cf/<publisher>/<model>` keeps the namespace for exact lookup; ids with a
-  // vendor prefix (`deepseek-ai/deepseek-v4-pro`) match on the model segment.
-  const bare = id.replace(/^@cf\//, "").replace(/^[^/]+\//, "").replace(/:free$/, "");
-  const exact = MODEL_CONTEXT[id] ?? MODEL_CONTEXT[bare];
-  if (exact !== undefined) return exact;
-  for (const [rx, ctx] of FAMILY_CONTEXT) if (rx.test(bare) || rx.test(id)) return ctx;
-  for (const [rx, ctx] of PROVIDER_CONTEXT) if (rx.test(bare)) return ctx;
-  // Router auto-routes pick at runtime; size them as the small-model default.
-  if (/^kilo-auto\/(free|balanced|frontier)/.test(id)) return 131_072;
-  // Google AQA (attributed question answering on Gemini 1.5): no chat window.
-  if (bare === "aqa") return 1_048_576;
-  return 0;
+  const cached = contextWindowCache.get(modelId);
+  if (cached !== undefined) return cached;
+
+  const lower = modelId.toLowerCase();
+  let resolved = 0;
+
+  if (lower === "aqa") {
+    resolved = 1_048_576;
+  } else {
+    const bare = (lower.startsWith("@cf/") ? lower.slice(4) : lower)
+      .replace(VENDOR_PREFIX_RE, "")
+      .replace(FREE_SUFFIX_RE, "");
+
+    const exact = MODEL_CONTEXT[lower] ?? MODEL_CONTEXT[bare];
+    if (exact !== undefined) {
+      resolved = exact;
+    } else if (KILO_AUTO_RE.test(lower)) {
+      resolved = 131_072;
+    } else {
+      for (let i = 0; i < CONTEXT_WINDOW_RULES.length; i++) {
+        const [pattern, windowSize] = CONTEXT_WINDOW_RULES[i];
+        if (pattern.test(bare) || pattern.test(lower)) {
+          resolved = windowSize;
+          break;
+        }
+      }
+    }
+  }
+
+  if (contextWindowCache.size >= MAX_CONTEXT_CACHE) {
+    contextWindowCache.clear();
+  }
+  contextWindowCache.set(modelId, resolved);
+  return resolved;
 }
 
+/** Builds a normalized `ModelEntry` combining static metadata with provider defaults. */
 export function enrichModelMetadata(
   providerId: string,
   modelId: string,
   source: "upstream" | "static" | "custom" = "static",
-  verifiedAt?: string
+  verifiedAt?: string,
 ): ModelEntry {
-  const provCfg = PROVIDER_REGISTRY[normalizeProviderId(providerId)];
-  // Avoid `new RegExp` per call (compiled hundreds of times per catalog build).
+  const provider = PROVIDER_REGISTRY[normalizeProviderId(providerId)];
   const prefix = `${providerId}/`;
-  const cleanId = modelId.startsWith(prefix) ? modelId.slice(prefix.length) : modelId;
-  const meta = MODEL_METADATA[cleanId] || MODEL_METADATA[modelId] || {};
-
-  const pricing: ModelPricing = meta.pricing || {
-    input_per_million: provCfg?.costPerMillionInput ?? 0,
-    output_per_million: provCfg?.costPerMillionOutput ?? 0,
-    free_tier: provCfg?.freeTier ?? true,
-  };
-
-  const capabilities: ModelCapabilities = meta.capabilities || {
-    streaming: provCfg?.supportsStreaming ?? true,
-    tools: provCfg?.supportsTools ?? true,
-    vision: provCfg?.supportsVision ?? false,
-  };
+  const bareId = modelId.startsWith(prefix) ? modelId.slice(prefix.length) : modelId;
+  const override = MODEL_METADATA[bareId] ?? MODEL_METADATA[modelId];
 
   return {
     providerId,
     modelId,
     source,
     verifiedAt,
-    pricing,
-    // `MODEL_CONTEXT` holds the real window when one is known; 0 = unknown
-    // (the old 128k blanket guess made the UI promise a window the model lacks).
-    context_length: meta.context_length ?? familyContext(cleanId),
-    capabilities,
-    owned_by: provCfg?.name || providerId,
+    pricing: override?.pricing ?? {
+      input_per_million: provider?.costPerMillionInput ?? 0,
+      output_per_million: provider?.costPerMillionOutput ?? 0,
+      free_tier: provider?.freeTier ?? true,
+    },
+    context_length: override?.context_length ?? familyContext(bareId),
+    capabilities: override?.capabilities ?? {
+      streaming: provider?.supportsStreaming ?? true,
+      tools: provider?.supportsTools ?? true,
+      vision: provider?.supportsVision ?? false,
+    },
+    owned_by: provider?.name || providerId,
   };
 }
 
 function buildAvailableModels(adminCfg?: AdminConfigView): ModelEntry[] {
-  const entries: ModelEntry[] = [];
+  const result: ModelEntry[] = [];
   const seen = new Set<string>();
 
-  // Precompute removed-model Sets so per-model checks are O(1) instead of
-  // O(n) `Array.includes` scans over each provider's removed list.
-  const removedSets = new Map<string, Set<string>>();
+  const removedByProvider = new Map<string, Set<string>>();
   if (adminCfg?.removedModels) {
-    for (const [pId, list] of Object.entries(adminCfg.removedModels)) {
-      if (list) removedSets.set(pId, new Set(list));
+    for (const [providerId, list] of Object.entries(adminCfg.removedModels)) {
+      if (list?.length) removedByProvider.set(providerId, new Set(list));
     }
   }
 
-  const isProviderEnabled = (pId: string): boolean => {
-    if (!adminCfg?.providerStates) return true;
-    return adminCfg.providerStates[pId]?.enabled !== false;
-  };
+  const providerStates = adminCfg?.providerStates;
+  const modelStates = adminCfg?.modelStates;
+  const customModelsMap = adminCfg?.customModels;
 
-  const isModelEnabled = (pId: string, mId: string): boolean => {
+  const isProviderActive = (providerId: string): boolean =>
+    !providerStates || providerStates[providerId]?.enabled !== false;
+
+  const isModelActive = (providerId: string, modelId: string): boolean => {
     if (!adminCfg) return true;
-    const key = `${pId}/${mId}`;
-    if (adminCfg.modelStates?.[key]?.enabled === false) return false;
-    if (adminCfg.modelStates?.[mId]?.enabled === false) return false;
-    if (removedSets.get(pId)?.has(mId)) return false;
-    return true;
+    if (modelStates?.[`${providerId}/${modelId}`]?.enabled === false) return false;
+    if (modelStates?.[modelId]?.enabled === false) return false;
+    return !removedByProvider.get(providerId)?.has(modelId);
   };
 
-  // 1. Built-in providers (own entries only: object literals inherit
-  //    `constructor`, `toString`, … which are not providers)
-  for (const [pId, prov] of Object.entries(PROVIDER_REGISTRY)) {
-    if (!Object.prototype.hasOwnProperty.call(PROVIDER_REGISTRY, pId)) continue;
-    if (!isProviderEnabled(pId)) continue;
+  // Built-in providers
+  for (const [providerId, provider] of Object.entries(PROVIDER_REGISTRY)) {
+    if (!Object.prototype.hasOwnProperty.call(PROVIDER_REGISTRY, providerId)) continue;
+    if (!isProviderActive(providerId)) continue;
 
-    const baseModels = prov.models?.length > 0 ? prov.models : getStaticCatalog(pId);
-    const customList = adminCfg?.customModels?.[pId] || [];
-    const allModels = Array.from(new Set([...baseModels, ...customList]));
+    const baseModels = provider.models?.length ? provider.models : getStaticCatalog(providerId);
+    const customList = customModelsMap?.[providerId];
+    const customSet = customList?.length ? new Set(customList) : undefined;
 
-    for (const mId of allModels) {
-      if (!isModelEnabled(pId, mId)) continue;
-      const dedupeKey = `${pId}:${mId}`;
-      if (seen.has(dedupeKey)) continue;
-      seen.add(dedupeKey);
-      entries.push(enrichModelMetadata(pId, mId, customList.includes(mId) ? "custom" : "static"));
+    for (let i = 0; i < baseModels.length; i++) {
+      const mId = baseModels[i];
+      if (!isModelActive(providerId, mId)) continue;
+      const key = `${providerId}:${mId}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      result.push(enrichModelMetadata(providerId, mId, customSet?.has(mId) ? "custom" : "static"));
     }
-  }
 
-  // 2. Custom providers
-  if (adminCfg?.customProviders) {
-    for (const [cpId, cp] of Object.entries(adminCfg.customProviders)) {
-      if (!Object.prototype.hasOwnProperty.call(adminCfg.customProviders, cpId)) continue;
-      if (!cp || typeof cp !== "object") continue;
-      if (!isProviderEnabled(cpId)) continue;
-      const customList = adminCfg.customModels?.[cpId] || [];
-      const allModels = Array.from(new Set([...(cp.models || []), ...customList]));
-
-      for (const rawModelId of allModels) {
-        // Store the canonical `provider/model` id: that is the id
-        // /v1/chat/completions and resolveCandidates accept, so a client can
-        // send back anything /v1/models returned. Model names may themselves
-        // contain slashes, so only strip our own prefix.
-        const prefix = `${cpId}/`;
-        const mId = rawModelId.startsWith(prefix) ? rawModelId.slice(prefix.length) : rawModelId;
-        if (!isModelEnabled(cpId, mId)) continue;
-        const canonicalId = `${cpId}/${mId}`;
-        const dedupeKey = `${cpId}:${mId}`;
-        if (seen.has(dedupeKey)) continue;
-        seen.add(dedupeKey);
-
-        entries.push({
-          providerId: cpId,
-          modelId: canonicalId,
-          source: "custom",
-          pricing: {
-            input_per_million: cp.costPerMillionInput ?? 0,
-            output_per_million: cp.costPerMillionOutput ?? 0,
-            free_tier: cp.freeTier ?? false,
-          },
-          context_length: 128000,
-          capabilities: {
-            streaming: cp.supportsStreaming ?? true,
-            tools: cp.supportsTools ?? false,
-            vision: cp.supportsVision ?? false,
-          },
-          owned_by: cp.name || cpId,
-        });
+    if (customList) {
+      for (let i = 0; i < customList.length; i++) {
+        const mId = customList[i];
+        if (!isModelActive(providerId, mId)) continue;
+        const key = `${providerId}:${mId}`;
+        if (seen.has(key)) continue;
+        seen.add(key);
+        result.push(enrichModelMetadata(providerId, mId, "custom"));
       }
     }
   }
 
-  return entries;
+  // User-defined custom providers
+  const customProviders = adminCfg?.customProviders;
+  if (customProviders) {
+    for (const [cpId, cp] of Object.entries(customProviders)) {
+      if (!Object.prototype.hasOwnProperty.call(customProviders, cpId)) continue;
+      if (!cp || typeof cp !== "object" || !isProviderActive(cpId)) continue;
+
+      const prefix = `${cpId}/`;
+      const pricing: ModelPricing = {
+        input_per_million: cp.costPerMillionInput ?? 0,
+        output_per_million: cp.costPerMillionOutput ?? 0,
+        free_tier: cp.freeTier ?? false,
+      };
+      const capabilities: ModelCapabilities = {
+        streaming: cp.supportsStreaming ?? true,
+        tools: cp.supportsTools ?? false,
+        vision: cp.supportsVision ?? false,
+      };
+      const ownedBy = cp.name || cpId;
+
+      const lists = [cp.models, customModelsMap?.[cpId]];
+      for (const list of lists) {
+        if (!list) continue;
+        for (let i = 0; i < list.length; i++) {
+          const raw = list[i];
+          const mId = raw.startsWith(prefix) ? raw.slice(prefix.length) : raw;
+          if (!isModelActive(cpId, mId)) continue;
+          const key = `${cpId}:${mId}`;
+          if (seen.has(key)) continue;
+          seen.add(key);
+
+          result.push({
+            providerId: cpId,
+            modelId: `${cpId}/${mId}`,
+            source: "custom",
+            pricing,
+            context_length: 128_000,
+            capabilities,
+            owned_by: ownedBy,
+          });
+        }
+      }
+    }
+  }
+
+  return result;
 }
 
-/**
- * Memoized wrapper around `buildAvailableModels`. The list only depends on a
- * small subset of AdminConfig fields, so we key on a lightweight signature to
- * avoid rebuilding the whole provider catalog on every call.
- */
-let availableModelsCache: { key: string; models: ModelEntry[] } | null = null;
-// Hot path: request handlers reuse the same (read-only) config object for the
-// whole 5s cache window, so identity is enough to skip the signature build.
-const availableModelsByConfig = new WeakMap<object, ModelEntry[]>();
+let cachedCatalog: { signature: string; models: ModelEntry[] } | null = null;
+const modelsByConfigRef = new WeakMap<object, ModelEntry[]>();
 
+function computeCatalogSignature(cfg: AdminConfigView): string {
+  return [
+    JSON.stringify(cfg.providerStates ?? null),
+    JSON.stringify(cfg.customModels ?? null),
+    JSON.stringify(cfg.modelStates ?? null),
+    JSON.stringify(cfg.removedModels ?? null),
+    JSON.stringify(cfg.customProviders ?? null),
+  ].join("|");
+}
+
+/** Returns all enabled models across built-in and custom providers, memoized per config snapshot. */
 export function listAllAvailableModels(adminCfg?: AdminConfigView): ModelEntry[] {
   if (!adminCfg) {
-  if (!availableModelsCache || availableModelsCache.key !== "") {
-  availableModelsCache = { key: "", models: buildAvailableModels(undefined) };
-  }
-  return availableModelsCache.models;
+    if (!cachedCatalog || cachedCatalog.signature !== "") {
+      cachedCatalog = { signature: "", models: buildAvailableModels(undefined) };
+    }
+    return cachedCatalog.models;
   }
 
-  const byIdentity = availableModelsByConfig.get(adminCfg);
-  if (byIdentity) return byIdentity;
+  const byRef = modelsByConfigRef.get(adminCfg);
+  if (byRef) return byRef;
 
-  const key = [
-  JSON.stringify(adminCfg.providerStates ?? {}),
-  JSON.stringify(adminCfg.customModels ?? {}),
-  JSON.stringify(adminCfg.modelStates ?? {}),
-  JSON.stringify(adminCfg.removedModels ?? {}),
-  JSON.stringify(adminCfg.customProviders ?? {}),
-  ].join("|");
-
-  if (availableModelsCache && availableModelsCache.key === key) {
-  availableModelsByConfig.set(adminCfg, availableModelsCache.models);
-  return availableModelsCache.models;
+  const signature = computeCatalogSignature(adminCfg);
+  if (cachedCatalog && cachedCatalog.signature === signature) {
+    modelsByConfigRef.set(adminCfg, cachedCatalog.models);
+    return cachedCatalog.models;
   }
+
   const models = buildAvailableModels(adminCfg);
-  availableModelsCache = { key, models };
-  availableModelsByConfig.set(adminCfg, models);
+  cachedCatalog = { signature, models };
+  modelsByConfigRef.set(adminCfg, models);
   return models;
 }
-

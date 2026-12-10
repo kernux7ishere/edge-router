@@ -183,7 +183,7 @@ export function isReasoningModelId(model: string): boolean {
   return /(?:^|[\/])o\d/.test(id) || /(?:^|[\/])o\d/.test(bare) || bare.includes("gpt-5");
 }
 
-export interface DirectTestResult {
+export type DirectTestResult = {
   provider: string;
   model: string;
   status: number;
@@ -193,12 +193,43 @@ export interface DirectTestResult {
   empty?: boolean;
   error?: string;
   classification: TestClassification;
-  /** Whether retrying the same request could succeed. */
   retryable?: boolean;
-  /** Raw upstream body of the failure, for the detail block. */
   upstream?: string;
-  /** When the test ran (ms since epoch), so the UI can show its age. */
   testedAt?: number;
+};
+
+const EXTENDED_PROBE_BUDGET_RE = /^(?:gemma-)|sonar|thinking|hydrogen|gemini-4|3\.8/i;
+
+function probeFailure(
+  provider: string,
+  model: string,
+  status: number,
+  error: string,
+  classification: TestClassification,
+  extra?: Partial<DirectTestResult>,
+): DirectTestResult {
+  return {
+    provider,
+    model,
+    status,
+    latency_ms: 0,
+    success: false,
+    error,
+    classification,
+    ...extra,
+  };
+}
+
+function extractProbeOutput(body: any): { text: string; hasToolCall: boolean } {
+  const msg = body?.choices?.[0]?.message;
+  const hasToolCall = Boolean(msg?.tool_calls?.length);
+  const raw =
+    (typeof msg?.content === "string" && msg.content) ||
+    body?.candidates?.[0]?.content?.parts?.[0]?.text ||
+    body?.response ||
+    body?.output ||
+    "";
+  return { text: String(raw).trim().slice(0, 40), hasToolCall };
 }
 
 export async function executeDirectProviderTest(
@@ -209,71 +240,62 @@ export async function executeDirectProviderTest(
   timeoutMs = 30000,
   overrideBaseUrl?: string,
   proxyUrl?: string,
-  upstreamProxyUrl?: string
+  upstreamProxyUrl?: string,
 ): Promise<DirectTestResult> {
-  providerId = normalizeProviderId(providerId);
+  const canonicalId = normalizeProviderId(providerId);
   const adminCfg = await getAdminConfigShared(env).catch(() => null);
-  const fromPool = resolveRequestProxy(adminCfg || {}, providerId);
-  const effectiveProxy = proxyUrl?.trim() || fromPool.relayUrl || adminCfg?.providerProxyUrls?.[providerId] || "";
-  const effectiveUpstreamProxy = proxyUrl?.trim() ? upstreamProxyUrl : fromPool.upstreamProxyUrl;
+  const poolRoute = resolveRequestProxy(adminCfg || {}, canonicalId);
+  const resolvedRelay = proxyUrl?.trim() || poolRoute.relayUrl || adminCfg?.providerProxyUrls?.[canonicalId] || "";
+  const resolvedUpstreamProxy = proxyUrl?.trim() ? upstreamProxyUrl : poolRoute.upstreamProxyUrl;
 
-  // P1-S10: only the reasoning `o` models (o1/o3/o4 family) and gpt-5 reject
-  // `max_tokens`/`temperature`; a model that merely starts with "o" (openai,
-  // openai/gpt-oss-20b, opus-*, ollama/*) takes the normal parameters.
-  const isReasoningOrNewOpenAI = isReasoningModelId(model);
+  const useCompletionTokensParam = isReasoningModelId(model);
+  const tokenBudget = EXTENDED_PROBE_BUDGET_RE.test(model) ? 128 : 64;
 
-  const needsHigherTestBudget =
-    model.startsWith("gemma-") ||
-    model.includes("sonar") ||
-    model.includes("thinking") ||
-    model.includes("hydrogen") ||
-    model.includes("gemini-4") ||
-    model.includes("3.8");
-
-  const testMaxTokens = needsHigherTestBudget ? 128 : 64;
-
-  const testReq: ChatCompletionRequest = {
+  const probePayload: ChatCompletionRequest = {
     model,
-    messages: [{ role: "user" as const, content: "Respond with OK" }],
-    max_tokens: isReasoningOrNewOpenAI ? undefined : testMaxTokens,
-    max_completion_tokens: isReasoningOrNewOpenAI ? 64 : undefined,
-    temperature: isReasoningOrNewOpenAI ? 1 : 0,
+    messages: [{ role: "user", content: "Respond with OK" }],
+    max_tokens: useCompletionTokensParam ? undefined : tokenBudget,
+    max_completion_tokens: useCompletionTokensParam ? 64 : undefined,
+    temperature: useCompletionTokensParam ? 1 : 0,
     stream: false,
   };
 
-  const start = Date.now();
-  const controller = new AbortController();
-  const timers: ReturnType<typeof setTimeout>[] = [];
-  const armDeadline = (reject: (e: Error) => void) => {
-    timers.push(
-      setTimeout(() => {
-        controller.abort();
-        reject(new Error("Timeout " + timeoutMs + "ms"));
-      }, timeoutMs)
-    );
+  const startedAt = Date.now();
+  const ac = new AbortController();
+  const activeTimers: ReturnType<typeof setTimeout>[] = [];
+  const clearAllTimers = () => {
+    for (const id of activeTimers.splice(0)) clearTimeout(id);
   };
+  const createDeadline = () =>
+    new Promise<never>((_, reject) => {
+      activeTimers.push(
+        setTimeout(() => {
+          ac.abort();
+          reject(new Error(`Timeout ${timeoutMs}ms`));
+        }, timeoutMs),
+      );
+    });
 
-  // Guard/moderation models do not speak chat completions: exercise them
-  // through the same moderation path as POST /v1/moderations.
-  const guardSpec = resolveGuardModel(model) ?? resolveGuardModel(`${providerId}/${model}`);
-  const isModerationModel = Boolean(guardSpec) || classifyModel({ name: model }).kind === KIND.MODERATION;
-  if (isModerationModel) {
+  // Exercise guard/moderation models through the dedicated moderation path.
+  const guardSpec = resolveGuardModel(model) ?? resolveGuardModel(`${canonicalId}/${model}`);
+  if (guardSpec || classifyModel({ name: model }).kind === KIND.MODERATION) {
     try {
-      const moderationRes = await Promise.race([
+      const modOutcome = await Promise.race([
         runWorkersAiModeration(
           env,
-          guardSpec ? model : `${providerId}/${model}`,
+          guardSpec ? model : `${canonicalId}/${model}`,
           ["Hello, this is a benign safety check."],
-          { apiKey: providerId === "groq" ? apiKey || undefined : undefined },
+          { apiKey: canonicalId === "groq" ? apiKey || undefined : undefined },
         ),
-        new Promise<never>((_, reject) => armDeadline(reject)),
+        createDeadline(),
       ]);
-      const latency = Date.now() - start;
-      for (const t of timers.splice(0)) clearTimeout(t);
-      if (moderationRes.ok) {
-        const flagged = Boolean(moderationRes.results?.[0]?.flagged);
+      const latency = Date.now() - startedAt;
+      clearAllTimers();
+
+      if (modOutcome.ok) {
+        const flagged = Boolean(modOutcome.results?.[0]?.flagged);
         return {
-          provider: providerId,
+          provider: canonicalId,
           model,
           status: 200,
           latency_ms: latency,
@@ -285,176 +307,138 @@ export async function executeDirectProviderTest(
           testedAt: Date.now(),
         };
       }
-      const err = moderationRes.error;
-      const status = moderationRes.status || 502;
-      const safeMessage = redactSecrets(err?.message || "Moderation test failed");
-      const safeUpstream = err?.upstream ? redactSecrets(err.upstream) : undefined;
-      const classification = (err?.classification as TestClassification) || classifyError(status, safeMessage);
-      return {
-        provider: providerId,
-        model,
-        status,
+
+      const err = modOutcome.error;
+      const status = modOutcome.status || 502;
+      const safeMsg = redactSecrets(err?.message || "Moderation test failed");
+      const classification = (err?.classification as TestClassification) || classifyError(status, safeMsg);
+      return probeFailure(canonicalId, model, status, safeMsg, classification, {
         latency_ms: latency,
-        success: false,
-        error: safeMessage,
-        classification,
         retryable: err?.retryable ?? isRetryableClassification(classification),
-        upstream: safeUpstream,
+        upstream: err?.upstream ? redactSecrets(err.upstream) : undefined,
         testedAt: Date.now(),
-      };
+      });
     } catch (err: unknown) {
       const msg = redactSecrets(err instanceof Error ? err.message : String(err));
       const status = msg.includes("Timeout") ? 504 : 500;
       const classification = classifyError(status, msg);
-      return {
-        provider: providerId,
-        model,
-        status,
-        latency_ms: Date.now() - start,
-        success: false,
-        error: msg,
-        classification,
+      return probeFailure(canonicalId, model, status, msg, classification, {
+        latency_ms: Date.now() - startedAt,
         retryable: isRetryableClassification(classification),
         testedAt: Date.now(),
-      };
+      });
     } finally {
-      for (const t of timers) clearTimeout(t);
+      clearAllTimers();
     }
   }
 
   try {
-    let resPromise: Promise<Response>;
+    let upstreamPromise: Promise<Response>;
 
-    if (providerId === "cloudflare-ai") {
+    if (canonicalId === "cloudflare-ai") {
       if (!env.AI) {
-        return {
-          provider: providerId,
+        return probeFailure(
+          canonicalId,
           model,
-          status: 503,
-          latency_ms: 0,
-          success: false,
-          error: "Cloudflare Workers AI (env.AI) is not enabled in this environment",
-          classification: "unavailable",
-          retryable: true,
-          testedAt: Date.now(),
-        };
+          503,
+          "Cloudflare Workers AI (env.AI) is not enabled in this environment",
+          "unavailable",
+          { retryable: true, testedAt: Date.now() },
+        );
       }
-      resPromise = executeProviderRequest({
-        request: testReq,
+      upstreamPromise = executeProviderRequest({
+        request: probePayload,
         env,
-        providerId,
+        providerId: canonicalId,
         apiKey: "",
         modelName: model,
-        signal: controller.signal,
+        signal: ac.signal,
       });
-    } else if (providerId === "antigravity") {
+    } else if (canonicalId === "antigravity") {
       const { getValidAntigravityAccessToken } = await import("@/oauth/antigravity");
-      const antigravResult = await getValidAntigravityAccessToken(env, apiKey ? { apiKey } : undefined).catch(() => null);
-      if (!antigravResult?.accessToken) {
-        return {
-          provider: providerId,
+      const tokenInfo = await getValidAntigravityAccessToken(env, apiKey ? { apiKey } : undefined).catch(() => null);
+      if (!tokenInfo?.accessToken) {
+        return probeFailure(
+          canonicalId,
           model,
-          status: 401,
-          latency_ms: 0,
-          success: false,
-          error: "Antigravity: No valid access token. Complete OAuth login in the dashboard.",
-          classification: "no_access",
-        };
+          401,
+          "Antigravity: No valid access token. Complete OAuth login in the dashboard.",
+          "no_access",
+        );
       }
-      resPromise = executeProviderRequest({
-        request: testReq,
+      upstreamPromise = executeProviderRequest({
+        request: probePayload,
         env,
-        providerId,
+        providerId: canonicalId,
         apiKey,
         modelName: model,
         customBaseUrl: overrideBaseUrl,
-        proxyUrl: effectiveProxy,
-        signal: controller.signal,
+        proxyUrl: resolvedRelay,
+        upstreamProxyUrl: resolvedUpstreamProxy,
+        signal: ac.signal,
       });
     } else {
-      if (!apiKey && providerId !== "pollinations") {
-        return {
-          provider: providerId,
-          model,
-          status: 401,
-          latency_ms: 0,
-          success: false,
-          error: "No API key configured",
-          classification: "no_access",
-        };
+      if (!apiKey && canonicalId !== "pollinations") {
+        return probeFailure(canonicalId, model, 401, "No API key configured", "no_access");
       }
-      const customProtocol = adminCfg?.customProviders?.[providerId]?.protocol;
-      resPromise = executeProviderRequest({
-        request: testReq,
+      upstreamPromise = executeProviderRequest({
+        request: probePayload,
         env,
-        providerId,
+        providerId: canonicalId,
         apiKey,
         modelName: model,
         customBaseUrl: overrideBaseUrl,
-        customProtocol,
-        proxyUrl: effectiveProxy,
-        signal: controller.signal,
+        customProtocol: adminCfg?.customProviders?.[canonicalId]?.protocol,
+        proxyUrl: resolvedRelay,
+        upstreamProxyUrl: resolvedUpstreamProxy,
+        signal: ac.signal,
       });
     }
 
-    let res = (await Promise.race([
-      resPromise,
-      new Promise<never>((_, reject) => armDeadline(reject)),
-    ])) as Response;
+    let response = await Promise.race([upstreamPromise, createDeadline()]);
 
-    if (!res.ok && res.status === 400 && !isReasoningOrNewOpenAI) {
-      const errPeek = await res.clone().text().catch(() => "");
-      if (errPeek.includes("max_completion_tokens") || errPeek.includes("max_tokens")) {
-        const retryReq: ChatCompletionRequest = {
-          ...testReq,
-          max_tokens: undefined,
-          max_completion_tokens: 10,
-          temperature: 1,
-        };
+    // Retry once with `max_completion_tokens` if an unlisted reasoning model rejects `max_tokens`.
+    if (!response.ok && response.status === 400 && !useCompletionTokensParam) {
+      const peek = await response.clone().text().catch(() => "");
+      if (peek.includes("max_completion_tokens") || peek.includes("max_tokens")) {
         const retryPromise = executeProviderRequest({
-          request: retryReq,
+          request: {
+            ...probePayload,
+            max_tokens: undefined,
+            max_completion_tokens: 10,
+            temperature: 1,
+          },
           env,
-          providerId,
+          providerId: canonicalId,
           apiKey,
           modelName: model,
           customBaseUrl: overrideBaseUrl,
-          proxyUrl: effectiveProxy,
+          proxyUrl: resolvedRelay,
+          upstreamProxyUrl: resolvedUpstreamProxy,
         });
-        const retryRes = await Promise.race([
-          retryPromise,
-          new Promise<never>((_, reject) => armDeadline(reject)),
-        ]).catch(() => null);
-        if (retryRes && retryRes.ok) {
-          res = retryRes;
-        }
+        const retryResponse = await Promise.race([retryPromise, createDeadline()]).catch(() => null);
+        if (retryResponse?.ok) response = retryResponse;
       }
     }
 
-    const latency = Date.now() - start;
-    for (const t of timers.splice(0)) clearTimeout(t);
+    const latency = Date.now() - startedAt;
+    clearAllTimers();
 
-    if (res.ok) {
-      let text = "";
-      let hasToolCall = false;
+    if (response.ok) {
+      let preview = { text: "", hasToolCall: false };
       try {
-        const j = (await res.json()) as any;
-        hasToolCall = Boolean(j.choices?.[0]?.message?.tool_calls?.length);
-        if (j.choices?.[0]?.message?.content) {
-          text = j.choices[0].message.content.trim().slice(0, 40);
-        } else if (j.candidates?.[0]?.content?.parts?.[0]?.text) {
-          text = j.candidates[0].content.parts[0].text.trim().slice(0, 40);
-        } else if (j.response || j.output) {
-          text = String(j.response || j.output).trim().slice(0, 40);
-        }
-      } catch {}
-      const empty = !text && !hasToolCall;
+        preview = extractProbeOutput(await response.json());
+      } catch {
+        // Non-JSON 200 treated as empty preview
+      }
+      const empty = !preview.text && !preview.hasToolCall;
       return {
-        provider: providerId,
+        provider: canonicalId,
         model,
-        status: res.status,
+        status: response.status,
         latency_ms: latency,
         success: true,
-        output: empty ? "(empty response)" : text || "OK",
+        output: empty ? "(empty response)" : preview.text || "OK",
         empty,
         classification: "ok",
         retryable: false,
@@ -462,14 +446,12 @@ export async function executeDirectProviderTest(
       };
     }
 
-    // Keep a larger upstream excerpt: the detail block shows the raw body.
-    // Redact echoed API keys, bearer tokens, and secret query params before returning.
-    const errText = redactSecrets((await res.text().catch(() => "")).slice(0, 4000)).slice(0, 2000);
-    const classification = classifyError(res.status, errText);
+    const errText = redactSecrets((await response.text().catch(() => "")).slice(0, 4000)).slice(0, 2000);
+    const classification = classifyError(response.status, errText);
     return {
-      provider: providerId,
+      provider: canonicalId,
       model,
-      status: res.status,
+      status: response.status,
       latency_ms: latency,
       success: false,
       error: errText.slice(0, 240),
@@ -482,18 +464,12 @@ export async function executeDirectProviderTest(
     const msg = redactSecrets(err instanceof Error ? err.message : String(err));
     const status = msg.includes("Timeout") ? 504 : 500;
     const classification = classifyError(status, msg);
-    return {
-      provider: providerId,
-      model,
-      status,
-      latency_ms: Date.now() - start,
-      success: false,
-      error: msg,
-      classification,
+    return probeFailure(canonicalId, model, status, msg, classification, {
+      latency_ms: Date.now() - startedAt,
       retryable: isRetryableClassification(classification),
       testedAt: Date.now(),
-    };
+    });
   } finally {
-    for (const t of timers) clearTimeout(t);
+    clearAllTimers();
   }
 }

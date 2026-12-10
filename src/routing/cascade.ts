@@ -1,4 +1,4 @@
-import { enrichModelMetadata, getStaticCatalog, getProviderModelSet } from "@/config/modelRegistry";
+import { enrichModelMetadata, getProviderModelSet } from "@/config/modelRegistry";
 import { usableProviderIds } from "@/routing/credentialHealth";
 import { coolDown, retryAfterSeconds } from "@/models/routeCache";
 import { ownEntries } from "@/adapters/openai-compatible";
@@ -28,180 +28,127 @@ import {
   type AuthPrincipal,
 } from "@/admin/auth";
 
-function isCandidateAllowed(provider: string, modelName: string, adminCfg?: AdminConfigView): boolean {
+function isTargetEnabled(providerId: string, modelName: string, adminCfg?: AdminConfigView): boolean {
   if (!adminCfg) return true;
-  if (adminCfg.providerStates?.[provider]?.enabled === false) return false;
-  if (adminCfg.modelStates?.[`${provider}/${modelName}`]?.enabled === false) return false;
-  if (adminCfg.modelStates?.[modelName]?.enabled === false) return false;
-  if (adminCfg.removedModels?.[provider]?.includes(modelName)) return false;
-  return true;
+  if (adminCfg.providerStates?.[providerId]?.enabled === false) return false;
+  const states = adminCfg.modelStates;
+  if (states?.[`${providerId}/${modelName}`]?.enabled === false) return false;
+  if (states?.[modelName]?.enabled === false) return false;
+  const removed = adminCfg.removedModels?.[providerId];
+  return !(removed && removed.includes(modelName));
 }
 
-interface CandidateEntry {
+function createCandidate(
+  provider: string,
+  model: string,
+  cost: number,
+  weight = 1,
+  priority = 1,
+): TargetCandidate {
+  return { provider, model, weight, priority, cost };
+}
+
+type CandidateResolution = {
   candidates: TargetCandidate[];
   comboStrategy?: string;
   combo: boolean;
-}
+};
 
-/**
- * Per-config candidate memo. `adminCfg` identity is stable between config
- * writes (see getAdminConfigShared), so repeated requests for the same model —
- * and the double resolution done by restricted-model checks — skip the full
- * ~90-provider catalog scan.
- */
-const candidateCache = new WeakMap<object, Map<string, CandidateEntry>>();
+const candidateCache = new WeakMap<object, Map<string, CandidateResolution>>();
 const registeredCascadeConfigs = new WeakSet<object>();
 
-function computeCandidates(model: string, adminCfg?: AdminConfigView): CandidateEntry {
-  // 1. Smart combos
-  if (adminCfg?.combos?.[model]?.enabled) {
-    const combo = adminCfg.combos[model];
-    const validTargets = combo.targets
-      .filter((t) => isCandidateAllowed(t.provider, t.model, adminCfg))
-      .map((t) => {
-        const enriched = enrichModelMetadata(t.provider, t.model);
-        return {
-          provider: t.provider,
-          model: t.model,
-          weight: t.weight,
-          priority: t.priority,
-          cost: enriched.pricing?.input_per_million ?? 0,
-        };
-      });
+function resolveComboEntry(model: string, adminCfg?: AdminConfigView): CandidateResolution | null {
+  const combo = adminCfg?.combos?.[model];
+  if (!combo?.enabled) return null;
 
-    return {
-      candidates: validTargets,
-      comboStrategy: combo.strategy,
-      combo: true,
-    };
+  const targets: TargetCandidate[] = [];
+  for (let i = 0; i < combo.targets.length; i++) {
+    const t = combo.targets[i];
+    if (!isTargetEnabled(t.provider, t.model, adminCfg)) continue;
+    const meta = enrichModelMetadata(t.provider, t.model);
+    targets.push({
+      provider: t.provider,
+      model: t.model,
+      weight: t.weight,
+      priority: t.priority,
+      cost: meta.pricing?.input_per_million ?? 0,
+    });
   }
+  return { candidates: targets, comboStrategy: combo.strategy, combo: true };
+}
 
-  // 2. Explicit Cloudflare Workers AI prefix (@cf/...)
-  if (model.startsWith("@cf/")) {
-    const provider = "cloudflare-ai";
-    if (isCandidateAllowed(provider, model, adminCfg)) {
-      const enriched = enrichModelMetadata(provider, model);
-      return {
-        candidates: [
-          {
-            provider,
-            model,
-            weight: 1,
-            priority: 1,
-            cost: enriched.pricing?.input_per_million ?? 0,
-          },
-        ],
-        combo: false,
-      };
-    }
+function resolvePrefixedModel(
+  model: string,
+  slashPos: number,
+  adminCfg?: AdminConfigView,
+): CandidateResolution | null {
+  const rawPrefix = model.slice(0, slashPos);
+  const providerId = normalizeProviderId(rawPrefix);
+  const hasProvider =
+    isBuiltInProvider(providerId) ||
+    Boolean(adminCfg?.customProviders?.[providerId]) ||
+    Boolean(getProviderConfig(providerId));
+  if (!hasProvider) return null;
+
+  const subModel = model.slice(slashPos + 1);
+  const builtInSet = getProviderModelSet(providerId);
+  const customModels = adminCfg?.customModels?.[providerId];
+  const customProviderModels = adminCfg?.customProviders?.[providerId]?.models;
+
+  const listed = (id: string): boolean =>
+    builtInSet.has(id) ||
+    Boolean(customModels?.includes(id)) ||
+    Boolean(customProviderModels?.includes(id));
+
+  if (!listed(subModel) && !listed(model)) return null;
+
+  if (!isTargetEnabled(providerId, model, adminCfg) || !isTargetEnabled(providerId, subModel, adminCfg)) {
     return { candidates: [], combo: false };
   }
 
-  // 3. Gateway prefix vs model namespace disambiguation:
-  //    "groq/llama-3.3-70b-versatile" -> prefix "groq" is the provider
-  //    "openai/gpt-oss-120b"          -> prefix "openai" is the model namespace served by Groq
-  if (model.includes("/")) {
-    const slashIdx = model.indexOf("/");
-    const rawPrefix = model.slice(0, slashIdx);
-    const providerId = normalizeProviderId(rawPrefix);
+  const canonicalModel = providerId === rawPrefix ? model : `${providerId}/${subModel}`;
+  const cost = enrichModelMetadata(providerId, subModel).pricing?.input_per_million ?? 0;
+  return { candidates: [createCandidate(providerId, canonicalModel, cost)], combo: false };
+}
 
-    const isKnownProvider =
-      isBuiltInProvider(providerId) ||
-      Boolean(adminCfg?.customProviders?.[providerId]) ||
-      Boolean(getProviderConfig(providerId));
+function computeCandidates(model: string, adminCfg?: AdminConfigView): CandidateResolution {
+  const comboResult = resolveComboEntry(model, adminCfg);
+  if (comboResult) return comboResult;
 
-    if (isKnownProvider) {
-      const subModel = model.slice(slashIdx + 1);
-
-      // Memoized built-in catalog Set + tiny custom arrays: avoids rebuilding a
-      // fresh spread array and doing two O(n) `includes` scans per resolution.
-      //
-      // Custom providers are validated exactly like built-ins. Skipping the
-      // membership check for them let any sub-model through, so typos burned a
-      // cascade attempt (and a retry) per request and ended in 502 instead of
-      // 400 model_not_found.
-      const registrySet = getProviderModelSet(providerId);
-      const extraCustom = [
-        ...(adminCfg?.customModels?.[providerId] || []),
-        ...(adminCfg?.customProviders?.[providerId]?.models || []),
-      ];
-      const hasModel = (id: string) => registrySet.has(id) || extraCustom.includes(id);
-
-      const subModelInCatalog = hasModel(subModel) || hasModel(model);
-
-      if (subModelInCatalog) {
-        const normalizedModel = providerId === rawPrefix ? model : `${providerId}/${subModel}`;
-        if (
-          isCandidateAllowed(providerId, model, adminCfg) &&
-          isCandidateAllowed(providerId, subModel, adminCfg)
-        ) {
-          const enriched = enrichModelMetadata(providerId, subModel);
-          return {
-            candidates: [
-              {
-                provider: providerId,
-                model: normalizedModel,
-                weight: 1,
-                priority: 1,
-                cost: enriched.pricing?.input_per_million ?? 0,
-              },
-            ],
-            combo: false,
-          };
-        }
-        return { candidates: [], combo: false };
-      }
-    }
+  if (model.startsWith("@cf/")) {
+    if (!isTargetEnabled("cloudflare-ai", model, adminCfg)) return { candidates: [], combo: false };
+    const cost = enrichModelMetadata("cloudflare-ai", model).pricing?.input_per_million ?? 0;
+    return { candidates: [createCandidate("cloudflare-ai", model, cost)], combo: false };
   }
 
-  // 4. Search providers that serve this model id.
-  //
-  // For a bare id the same name can exist on several providers (e.g. a custom
-  // provider that proxies "gpt-oss-120b" while `groq` also lists it). Picking the first built-in silently sent the request to the wrong
-  // provider. Rank all matches: custom providers first (adding a custom
-  // provider with that id is an explicit admin choice), then built-ins in
-  // registry order. Namespaced ids (e.g. "openai/gpt-oss-120b") keep the
-  // previous first-match behaviour: the namespace is part of the model name.
-  const namespaced = model.includes("/");
-  const matches: Array<{ provider: string; model: string; cost: number }> = [];
+  const slashPos = model.indexOf("/");
+  if (slashPos > 0) {
+    const prefixed = resolvePrefixedModel(model, slashPos, adminCfg);
+    if (prefixed) return prefixed;
+  }
 
-  if (!namespaced && adminCfg?.customProviders) {
+  const hasNamespace = slashPos !== -1;
+  const resolved: TargetCandidate[] = [];
+
+  if (!hasNamespace && adminCfg?.customProviders) {
     for (const [cpId, cp] of ownEntries(adminCfg.customProviders)) {
-      if (!cp || typeof cp !== "object") continue;
-      if (!isCandidateAllowed(cpId, model, adminCfg)) continue;
-      const allModels = [...(cp.models || []), ...(adminCfg.customModels?.[cpId] || [])];
-      if (allModels.includes(model)) {
-        matches.push({ provider: cpId, model, cost: cp.costPerMillionInput ?? 0 });
+      if (!cp || typeof cp !== "object" || !isTargetEnabled(cpId, model, adminCfg)) continue;
+      if (cp.models?.includes(model) || adminCfg.customModels?.[cpId]?.includes(model)) {
+        resolved.push(createCandidate(cpId, model, cp.costPerMillionInput ?? 0));
       }
     }
   }
 
-  // Reuse a Set of provider ids that serve built-in catalogs so the per-provider
-  // lookup is O(1) instead of rebuilding arrays and scanning with `includes`.
   for (const pId of Object.keys(PROVIDER_REGISTRY)) {
-    if (!isBuiltInProvider(pId)) continue;
-    if (!isCandidateAllowed(pId, model, adminCfg)) continue;
-
-    const registrySet = getProviderModelSet(pId);
-    const customModels = adminCfg?.customModels?.[pId];
-    const inCustom = customModels ? customModels.includes(model) : false;
-    if (registrySet.has(model) || inCustom) {
-      const enriched = enrichModelMetadata(pId, model);
-      matches.push({ provider: pId, model, cost: enriched.pricing?.input_per_million ?? 0 });
-      if (namespaced) break;
+    if (!isBuiltInProvider(pId) || !isTargetEnabled(pId, model, adminCfg)) continue;
+    if (getProviderModelSet(pId).has(model) || adminCfg?.customModels?.[pId]?.includes(model)) {
+      const cost = enrichModelMetadata(pId, model).pricing?.input_per_million ?? 0;
+      resolved.push(createCandidate(pId, model, cost));
+      if (hasNamespace) break;
     }
   }
 
-  return {
-    candidates: matches.map((match) => ({
-      provider: match.provider,
-      model: match.model,
-      weight: 1,
-      priority: 1,
-      cost: match.cost,
-    })),
-    combo: false,
-  };
+  return { candidates: resolved, combo: false };
 }
 
 export function resolveCandidates(
@@ -212,11 +159,11 @@ export function resolveCandidates(
   const model = (request.model || "").trim();
   if (!model) return { candidates: [] };
 
-  let entry: CandidateEntry;
+  let entry: CandidateResolution;
   if (adminCfg) {
     let byModel = candidateCache.get(adminCfg);
     if (!byModel) {
-      byModel = new Map<string, CandidateEntry>();
+      byModel = new Map<string, CandidateResolution>();
       candidateCache.set(adminCfg, byModel);
     }
     const cached = byModel.get(model);
@@ -395,21 +342,22 @@ export function recordRequestUsage(
   return usage;
 }
 
-function sanitiseError(raw: string, provider: string, status: number): string {
+const REDACT_SECRET_RE = /[A-Za-z0-9_-]{20,}/g;
+
+function formatSafeUpstreamError(raw: string, provider: string, status: number): string {
   if (status === 429) return `Provider ${provider} rate-limited (429)`;
   if (status === 401 || status === 403) return `Provider ${provider} auth error (${status})`;
   if (status >= 500) return `Provider ${provider} server error (${status})`;
-  // Slice first so the redaction regex only scans the (short) retained prefix
-  // instead of an arbitrarily large upstream error body.
-  const safe = raw.slice(0, 400).replace(/[A-Za-z0-9_-]{20,}/g, "***").slice(0, 120);
-  return `Provider ${provider} error (${status}): ${safe}`;
+  const redacted = raw.slice(0, 400).replace(REDACT_SECRET_RE, "***").slice(0, 120);
+  return `Provider ${provider} error (${status}): ${redacted}`;
 }
 
-function extractTokenUsage(body: any): { prompt: number; completion: number } {
-  const usage = body?.usage || {};
+function readTokenCounts(payload: unknown): { prompt: number; completion: number } {
+  const usage = (payload as { usage?: Record<string, unknown> } | null)?.usage;
+  if (!usage || typeof usage !== "object") return { prompt: 0, completion: 0 };
   return {
-    prompt: usage.prompt_tokens || usage.input_tokens || 0,
-    completion: usage.completion_tokens || usage.output_tokens || 0,
+    prompt: Number(usage.prompt_tokens ?? usage.input_tokens ?? 0) || 0,
+    completion: Number(usage.completion_tokens ?? usage.output_tokens ?? 0) || 0,
   };
 }
 
@@ -484,7 +432,7 @@ export async function dispatchWithCascade(
         .clone()
         .json()
         .catch(() => null);
-      const hitUsage = hitBody ? extractTokenUsage(hitBody) : { prompt: 0, completion: 0 };
+      const hitUsage = hitBody ? readTokenCounts(hitBody) : { prompt: 0, completion: 0 };
       const hitProvider = cachedProviderId(request, adminCfg, hitBody);
       await recordUsage(
         env,
@@ -720,7 +668,7 @@ export async function dispatchWithCascade(
               const processed = postProcessEmulatedResponse(json, request);
 
               if (principal) {
-                const usage = extractTokenUsage(processed);
+                const usage = readTokenCounts(processed);
                 await recordUsage(env, principal, candidate.provider, usage.prompt, usage.completion, ...pricedArgs(adminCfg, candidate.provider, candidate.model));
               }
 
@@ -757,7 +705,7 @@ export async function dispatchWithCascade(
             const record = (async () => {
               try {
                 const body = await cloned.json();
-                const usage = extractTokenUsage(body);
+                const usage = readTokenCounts(body);
                 await recordUsage(env, principal!, candidate.provider, usage.prompt, usage.completion, ...pricedArgs(adminCfg, candidate.provider, candidate.model));
               } catch {
                 // A body that cannot be read is still one served request.
@@ -801,7 +749,7 @@ export async function dispatchWithCascade(
         }
 
         const errBody = await response.text().catch(() => "");
-        const sanitised = sanitiseError(errBody, candidate.provider, response.status);
+        const sanitised = formatSafeUpstreamError(errBody, candidate.provider, response.status);
         const failure = classifyUpstreamFailure(response.status, errBody);
         attempts.push({
           provider: candidate.provider,

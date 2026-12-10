@@ -1,31 +1,187 @@
+// Google Cloud Code Assist (Antigravity) OAuth lifecycle, project onboarding, and account store.
+
 import { ANTIGRAVITY_PUBLIC_CONFIG } from "@/config/constants";
-import { antigravityFetch, resolveAntigravityEgress, type AntigravityEgress } from "@/config/antigravityEgress";
+import {
+  antigravityFetch,
+  resolveAntigravityEgress,
+  type AntigravityEgress,
+} from "@/config/antigravityEgress";
 import { maskSecret } from "@/admin/auth";
 import {
   getAntigravityOAuthCredentials,
   getStoredProviderCredentials,
   setStoredProviderCredentials,
 } from "@/admin/store";
+import { SHARED_TEXT_ENCODER } from "@/adapters/sseStream";
 import type { EnvBindings } from "@/types/provider";
 
-export interface AntigravityTokens {
+export type AntigravityTokens = {
   access_token: string;
   refresh_token: string;
   expires_at: number;
   project_id?: string;
   email?: string;
+};
+
+export type ParsedAntigravityCredential = {
+  refreshToken: string;
+  projectId: string;
+  email: string;
+  connectedAt: string;
+};
+
+export type AntigravityAccountSummary = {
+  index: number;
+  id: string;
+  name?: string;
+  email: string;
+  projectId: string;
+  maskedToken: string;
+  connectedAt: string;
+  priority: number;
+  enabled: boolean;
+};
+
+const ONBOARD_ATTEMPTS = 2;
+const ONBOARD_BACKOFF_MS = 2_000;
+const ACCESS_CACHE_TTL_SEC = 3_000;
+const TOKEN_EXPIRY_SKEW_MS = 60_000;
+const HEX_CHARS: readonly string[] = Array.from({ length: 256 }, (_, i) =>
+  i.toString(16).padStart(2, "0"),
+);
+
+function dispatchAgyHttp(
+  url: string,
+  init: RequestInit,
+  egress?: AntigravityEgress,
+): Promise<Response> {
+  return egress ? antigravityFetch(url, init, egress) : fetch(url, init);
+}
+
+async function digestSha256Hex(value: string): Promise<string> {
+  const bytes = new Uint8Array(
+    await crypto.subtle.digest("SHA-256", SHARED_TEXT_ENCODER.encode(value)),
+  );
+  let out = "";
+  for (let i = 0; i < bytes.length; i++) out += HEX_CHARS[bytes[i]];
+  return out;
+}
+
+async function requestOAuthToken(
+  formFields: Record<string, string>,
+  errorPrefix: string,
+  egress?: AntigravityEgress,
+): Promise<{ access_token: string; refresh_token?: string; expires_at: number }> {
+  const res = await dispatchAgyHttp(
+    ANTIGRAVITY_PUBLIC_CONFIG.tokenUrl,
+    {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/x-www-form-urlencoded",
+        Accept: "application/json",
+        "User-Agent": ANTIGRAVITY_PUBLIC_CONFIG.userAgent,
+      },
+      body: new URLSearchParams(formFields),
+    },
+    egress,
+  );
+
+  if (!res.ok) {
+    const body = await res.text();
+    throw new Error(`${errorPrefix}: ${res.status} - ${body}`);
+  }
+
+  const data = (await res.json()) as {
+    access_token: string;
+    refresh_token?: string;
+    expires_in?: number;
+  };
+  return {
+    access_token: data.access_token,
+    refresh_token: data.refresh_token,
+    expires_at: Date.now() + (data.expires_in || 3600) * 1000 - TOKEN_EXPIRY_SKEW_MS,
+  };
+}
+
+function codeAssistMetadata(): Record<string, number> {
+  return {
+    ideType: ANTIGRAVITY_PUBLIC_CONFIG.ideType,
+    platform: ANTIGRAVITY_PUBLIC_CONFIG.platform,
+    pluginType: ANTIGRAVITY_PUBLIC_CONFIG.pluginType,
+  };
+}
+
+function codeAssistHeaders(accessToken: string): Record<string, string> {
+  return {
+    Authorization: `Bearer ${accessToken}`,
+    "Content-Type": "application/json",
+    "User-Agent": ANTIGRAVITY_PUBLIC_CONFIG.userAgent,
+  };
+}
+
+function readCompanionProjectId(payload: any): string {
+  if (!payload || typeof payload !== "object") return "";
+  const comp = payload.cloudaicompanionProject;
+  if (typeof comp === "string") return comp.trim();
+  if (comp && typeof comp.id === "string") return comp.id.trim();
+  return typeof payload.projectId === "string" ? payload.projectId.trim() : "";
+}
+
+function selectDefaultTier(payload: any): string {
+  const tiers = payload?.allowedTiers;
+  if (Array.isArray(tiers)) {
+    for (let i = 0; i < tiers.length; i++) {
+      const tier = tiers[i];
+      if (tier && typeof tier === "object" && tier.isDefault === true && typeof tier.id === "string") {
+        const trimmed = tier.id.trim();
+        if (trimmed) return trimmed;
+      }
+    }
+  }
+  return "legacy-tier";
+}
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+async function provisionCompanionProject(
+  accessToken: string,
+  tierId: string,
+  egress?: AntigravityEgress,
+): Promise<string> {
+  const endpoint = `${ANTIGRAVITY_PUBLIC_CONFIG.onboardingBaseUrl}${ANTIGRAVITY_PUBLIC_CONFIG.onboardUserPath}`;
+  const body = JSON.stringify({ tierId, metadata: codeAssistMetadata() });
+
+  for (let attempt = 1; attempt <= ONBOARD_ATTEMPTS; attempt++) {
+    try {
+      const res = await dispatchAgyHttp(
+        endpoint,
+        { method: "POST", headers: codeAssistHeaders(accessToken), body },
+        egress,
+      );
+      if (res.ok) {
+        const json = (await res.json()) as any;
+        if (json?.done === true) {
+          return readCompanionProjectId(json.response) || readCompanionProjectId(json);
+        }
+      }
+    } catch {
+      // Retry below when attempts remain
+    }
+    if (attempt < ONBOARD_ATTEMPTS) await sleep(ONBOARD_BACKOFF_MS);
+  }
+  return "";
 }
 
 export function getAntigravityAuthUrl(
   redirectUri: string,
   state = "agy_auth",
-  clientId = ANTIGRAVITY_PUBLIC_CONFIG.clientId
+  clientId = ANTIGRAVITY_PUBLIC_CONFIG.clientId,
 ): string {
-  if (!clientId) {
-    throw new Error("Google OAuth Client ID is not configured.");
-  }
+  if (!clientId) throw new Error("Google OAuth Client ID is not configured.");
 
-  const params = new URLSearchParams({
+  const query = new URLSearchParams({
     client_id: clientId,
     response_type: "code",
     redirect_uri: redirectUri,
@@ -34,7 +190,57 @@ export function getAntigravityAuthUrl(
     access_type: "offline",
     prompt: "consent",
   });
-  return `${ANTIGRAVITY_PUBLIC_CONFIG.authorizeUrl}?${params.toString()}`;
+  return `${ANTIGRAVITY_PUBLIC_CONFIG.authorizeUrl}?${query.toString()}`;
+}
+
+export async function fetchGoogleUserEmail(
+  accessToken: string,
+  egress?: AntigravityEgress,
+): Promise<string> {
+  if (!accessToken) return "";
+  try {
+    const res = await dispatchAgyHttp(
+      ANTIGRAVITY_PUBLIC_CONFIG.userInfoUrl,
+      {
+        headers: { Authorization: `Bearer ${accessToken}` },
+        signal:
+          typeof AbortSignal !== "undefined" && "timeout" in AbortSignal
+            ? AbortSignal.timeout(4_000)
+            : undefined,
+      },
+      egress,
+    );
+    if (!res.ok) return "";
+    const profile = (await res.json()) as { email?: unknown };
+    return typeof profile?.email === "string" ? profile.email.trim() : "";
+  } catch {
+    return "";
+  }
+}
+
+export async function discoverCompanionProject(
+  accessToken: string,
+  egress?: AntigravityEgress,
+): Promise<string> {
+  const endpoint = `${ANTIGRAVITY_PUBLIC_CONFIG.onboardingBaseUrl}${ANTIGRAVITY_PUBLIC_CONFIG.loadCodeAssistPath}`;
+  let payload: any = null;
+
+  try {
+    const res = await dispatchAgyHttp(
+      endpoint,
+      {
+        method: "POST",
+        headers: codeAssistHeaders(accessToken),
+        body: JSON.stringify({ metadata: codeAssistMetadata() }),
+      },
+      egress,
+    );
+    if (res.ok) payload = await res.json();
+  } catch {
+    payload = null;
+  }
+
+  return readCompanionProjectId(payload) || provisionCompanionProject(accessToken, selectDefaultTier(payload), egress);
 }
 
 export async function exchangeAntigravityCode(
@@ -42,297 +248,95 @@ export async function exchangeAntigravityCode(
   redirectUri: string,
   clientId = ANTIGRAVITY_PUBLIC_CONFIG.clientId,
   clientSecret = ANTIGRAVITY_PUBLIC_CONFIG.clientSecret,
-  egress?: AntigravityEgress
+  egress?: AntigravityEgress,
 ): Promise<AntigravityTokens> {
   if (!clientId || !clientSecret) {
     throw new Error("Google OAuth credentials are not configured.");
   }
 
-  const bodyParams: Record<string, string> = {
-    grant_type: "authorization_code",
-    client_id: clientId,
-    client_secret: clientSecret,
-    code,
-    redirect_uri: redirectUri,
-  };
-
-  const init: RequestInit = {
-    method: "POST",
-    headers: {
-      "Content-Type": "application/x-www-form-urlencoded",
-      Accept: "application/json",
-      "User-Agent": ANTIGRAVITY_PUBLIC_CONFIG.userAgent,
+  const exchanged = await requestOAuthToken(
+    {
+      grant_type: "authorization_code",
+      client_id: clientId,
+      client_secret: clientSecret,
+      code,
+      redirect_uri: redirectUri,
     },
-    body: new URLSearchParams(bodyParams),
-  };
-  const response = egress
-    ? await antigravityFetch(ANTIGRAVITY_PUBLIC_CONFIG.tokenUrl, init, egress)
-    : await fetch(ANTIGRAVITY_PUBLIC_CONFIG.tokenUrl, init);
+    "Antigravity token exchange failed",
+    egress,
+  );
 
-  if (!response.ok) {
-    const errText = await response.text();
-    throw new Error(`Antigravity token exchange failed: ${response.status} - ${errText}`);
-  }
-
-  const data = (await response.json()) as {
-    access_token: string;
-    refresh_token?: string;
-    expires_in?: number;
-  };
+  const [projectId, email] = await Promise.all([
+    discoverCompanionProject(exchanged.access_token, egress).catch(() => ""),
+    fetchGoogleUserEmail(exchanged.access_token, egress).catch(() => ""),
+  ]);
 
   const tokens: AntigravityTokens = {
-    access_token: data.access_token,
-    refresh_token: data.refresh_token || "",
-    expires_at: Date.now() + (data.expires_in || 3600) * 1000 - 60000,
+    access_token: exchanged.access_token,
+    refresh_token: exchanged.refresh_token || "",
+    expires_at: exchanged.expires_at,
+    project_id: projectId,
   };
-
-  const [proj, email] = await Promise.all([
-    discoverCompanionProject(tokens.access_token, egress).catch(() => ""),
-    fetchGoogleUserEmail(tokens.access_token, egress).catch(() => ""),
-  ]);
-  tokens.project_id = proj;
   if (email) tokens.email = email;
-
   return tokens;
-}
-
-export async function fetchGoogleUserEmail(
-  accessToken: string,
-  egress?: AntigravityEgress
-): Promise<string> {
-  if (!accessToken) return "";
-  try {
-    const init: RequestInit = {
-      headers: { Authorization: `Bearer ${accessToken}` },
-      signal: typeof AbortSignal !== "undefined" && "timeout" in AbortSignal ? AbortSignal.timeout(4000) : undefined,
-    };
-    const res = egress
-      ? await antigravityFetch(ANTIGRAVITY_PUBLIC_CONFIG.userInfoUrl, init, egress)
-      : await fetch(ANTIGRAVITY_PUBLIC_CONFIG.userInfoUrl, init);
-    if (!res.ok) return "";
-    const u = (await res.json()) as { email?: string };
-    return typeof u?.email === "string" ? u.email.trim() : "";
-  } catch {
-    return "";
-  }
-}
-
-export interface ParsedAntigravityCredential {
-  refreshToken: string;
-  projectId: string;
-  email: string;
-  connectedAt: string;
-}
-
-export function parseAntigravityCredential(rawApiKey: string): ParsedAntigravityCredential {
-  let refreshToken = (rawApiKey || "").trim();
-  let projectId = "";
-  let email = "";
-  let connectedAt = "";
-  if (refreshToken.startsWith("{")) {
-    try {
-      const parsed = JSON.parse(refreshToken) as Record<string, unknown>;
-      refreshToken = String(parsed.refresh_token || parsed.token || "").trim();
-      projectId = String(parsed.project_id || parsed.cloudaicompanionProject || "").trim();
-      email = String(parsed.email || "").trim();
-      connectedAt = String(parsed.connected_at || "").trim();
-    } catch {}
-  }
-  return { refreshToken, projectId, email, connectedAt };
-}
-
-async function sha256Hex(input: string): Promise<string> {
-  const data = new TextEncoder().encode(input);
-  const hashBuffer = await crypto.subtle.digest("SHA-256", data);
-  return Array.from(new Uint8Array(hashBuffer))
-    .map((b) => b.toString(16).padStart(2, "0"))
-    .join("");
-}
-
-export async function antigravityAccessCacheKey(refreshToken: string): Promise<string> {
-  const hex = await sha256Hex(refreshToken);
-  return `agy_access_${hex.substring(0, 16)}`;
 }
 
 export async function refreshAntigravityToken(
   refreshToken: string,
   clientId = ANTIGRAVITY_PUBLIC_CONFIG.clientId,
   clientSecret = ANTIGRAVITY_PUBLIC_CONFIG.clientSecret,
-  egress?: AntigravityEgress
+  egress?: AntigravityEgress,
 ): Promise<{ access_token: string; expires_at: number }> {
-  const bodyParams: Record<string, string> = {
-    grant_type: "refresh_token",
-    client_id: clientId,
-    client_secret: clientSecret,
-    refresh_token: refreshToken,
-  };
-
-  const init: RequestInit = {
-    method: "POST",
-    headers: {
-      "Content-Type": "application/x-www-form-urlencoded",
-      Accept: "application/json",
-      "User-Agent": ANTIGRAVITY_PUBLIC_CONFIG.userAgent,
+  const refreshed = await requestOAuthToken(
+    {
+      grant_type: "refresh_token",
+      client_id: clientId,
+      client_secret: clientSecret,
+      refresh_token: refreshToken,
     },
-    body: new URLSearchParams(bodyParams),
-  };
-  const response = egress
-    ? await antigravityFetch(ANTIGRAVITY_PUBLIC_CONFIG.tokenUrl, init, egress)
-    : await fetch(ANTIGRAVITY_PUBLIC_CONFIG.tokenUrl, init);
+    "Failed to refresh Antigravity token",
+    egress,
+  );
+  return { access_token: refreshed.access_token, expires_at: refreshed.expires_at };
+}
 
-  if (!response.ok) {
-    const errText = await response.text();
-    throw new Error(`Failed to refresh Antigravity token: ${response.status} - ${errText}`);
+export function parseAntigravityCredential(rawApiKey: string): ParsedAntigravityCredential {
+  const trimmed = rawApiKey ? rawApiKey.trim() : "";
+  if (!trimmed.startsWith("{")) {
+    return { refreshToken: trimmed, projectId: "", email: "", connectedAt: "" };
   }
-
-  const data = (await response.json()) as { access_token: string; expires_in?: number };
-  return {
-    access_token: data.access_token,
-    expires_at: Date.now() + (data.expires_in || 3600) * 1000 - 60000,
-  };
-}
-
-const ONBOARD_MAX_ATTEMPTS = 2;
-const ONBOARD_RETRY_DELAY_MS = 2000;
-
-function loadCodeAssistMetadata(): Record<string, number> {
-  return {
-    ideType: ANTIGRAVITY_PUBLIC_CONFIG.ideType,
-    platform: ANTIGRAVITY_PUBLIC_CONFIG.platform,
-    pluginType: ANTIGRAVITY_PUBLIC_CONFIG.pluginType,
-  };
-}
-
-function loadCodeAssistHeaders(accessToken: string): Record<string, string> {
-  // The real Antigravity IDE only sends Content-Type + UA here. Extra
-  // X-Goog-Api-Client / Client-Metadata headers make Google silently refuse to
-  // provision a cloudaicompanionProject.
-  return {
-    Authorization: `Bearer ${accessToken}`,
-    "Content-Type": "application/json",
-    "User-Agent": ANTIGRAVITY_PUBLIC_CONFIG.userAgent,
-  };
-}
-
-/**
- * Resolves the real cloudaicompanionProject bound to an account.
- *
- * Project discovery/onboarding must run on the prod host: the daily chat host
- * rejects these calls. We never fall back to a shared project id.
- */
-export async function discoverCompanionProject(
-  accessToken: string,
-  egress?: AntigravityEgress
-): Promise<string> {
-  const base = ANTIGRAVITY_PUBLIC_CONFIG.onboardingBaseUrl;
-  const url = `${base}${ANTIGRAVITY_PUBLIC_CONFIG.loadCodeAssistPath}`;
-  const init: RequestInit = {
-    method: "POST",
-    headers: loadCodeAssistHeaders(accessToken),
-    body: JSON.stringify({ metadata: loadCodeAssistMetadata() }),
-  };
-
-  let data: any = null;
   try {
-    const response = egress
-      ? await antigravityFetch(url, init, egress)
-      : await fetch(url, init);
-    if (response.ok) data = await response.json();
+    const obj = JSON.parse(trimmed) as Record<string, unknown>;
+    return {
+      refreshToken: String(obj.refresh_token || obj.token || "").trim(),
+      projectId: String(obj.project_id || obj.cloudaicompanionProject || "").trim(),
+      email: String(obj.email || "").trim(),
+      connectedAt: String(obj.connected_at || "").trim(),
+    };
   } catch {
-    data = null;
+    return { refreshToken: trimmed, projectId: "", email: "", connectedAt: "" };
   }
-
-  const projectId = extractProjectId(data);
-  if (projectId) return projectId;
-
-  return onboardAntigravityProject(accessToken, pickTierId(data), egress);
 }
 
-function pickTierId(data: any): string {
-  if (Array.isArray(data?.allowedTiers)) {
-    for (const tier of data.allowedTiers) {
-      if (tier && typeof tier === "object" && tier.isDefault === true) {
-        const id = typeof tier.id === "string" ? tier.id.trim() : "";
-        if (id) return id;
-      }
-    }
-  }
-  return "legacy-tier";
+export async function antigravityAccessCacheKey(refreshToken: string): Promise<string> {
+  return `agy_access_${(await digestSha256Hex(refreshToken)).slice(0, 16)}`;
 }
 
-async function onboardAntigravityProject(
-  accessToken: string,
-  tierId: string,
-  egress?: AntigravityEgress
-): Promise<string> {
-  const url = `${ANTIGRAVITY_PUBLIC_CONFIG.onboardingBaseUrl}${ANTIGRAVITY_PUBLIC_CONFIG.onboardUserPath}`;
-
-  for (let attempt = 1; attempt <= ONBOARD_MAX_ATTEMPTS; attempt++) {
-    try {
-      const init: RequestInit = {
-        method: "POST",
-        headers: loadCodeAssistHeaders(accessToken),
-        body: JSON.stringify({ tierId, metadata: loadCodeAssistMetadata() }),
-      };
-      const response = egress
-        ? await antigravityFetch(url, init, egress)
-        : await fetch(url, init);
-      if (!response.ok) {
-        if (attempt === ONBOARD_MAX_ATTEMPTS) return "";
-        await new Promise((resolve) => setTimeout(resolve, ONBOARD_RETRY_DELAY_MS));
-        continue;
-      }
-
-      const data = (await response.json()) as any;
-      if (data?.done === true) {
-        return extractProjectId(data.response) || extractProjectId(data);
-      }
-      if (attempt < ONBOARD_MAX_ATTEMPTS) {
-        await new Promise((resolve) => setTimeout(resolve, ONBOARD_RETRY_DELAY_MS));
-      }
-    } catch {
-      if (attempt < ONBOARD_MAX_ATTEMPTS) {
-        await new Promise((resolve) => setTimeout(resolve, ONBOARD_RETRY_DELAY_MS));
-      }
-    }
-  }
-  return "";
-}
-
-function extractProjectId(data: any): string {
-  if (!data) return "";
-  if (typeof data.cloudaicompanionProject === "string") {
-    return data.cloudaicompanionProject.trim();
-  }
-  if (data.cloudaicompanionProject && typeof data.cloudaicompanionProject.id === "string") {
-    return data.cloudaicompanionProject.id.trim();
-  }
-  if (typeof data.projectId === "string") return data.projectId.trim();
-  return "";
+async function derivedAccountId(refreshToken: string, index: number): Promise<string> {
+  return refreshToken ? (await digestSha256Hex(refreshToken)).slice(0, 12) : `idx_${index}`;
 }
 
 export async function getValidAntigravityAccessToken(
   env: EnvBindings,
   preselected?: { apiKey: string },
   egress?: AntigravityEgress,
-  options: {
-    /**
-     * Never write to KV (status reads). A cached access token is still used;
-     * otherwise the token is refreshed live without being cached. Project
-     * discovery (which can create/onboard a project) is skipped in this mode.
-     */
-    readOnly?: boolean;
-  } = {},
+  options: { readOnly?: boolean } = {},
 ): Promise<{ accessToken: string; projectId: string }> {
   const { clientId, clientSecret } = await getAntigravityOAuthCredentials(env);
-
   const credential =
-    preselected ?? (await (await import("@/routing/keyPool")).selectActiveCredential(env, "antigravity"));
-
-  // Admin flows call this without an explicit egress. Still keep token refresh
-  // and project discovery on the same sticky proxy as generation.
-  const resolvedEgress: AntigravityEgress | undefined =
-    egress ?? resolveAntigravityEgress(env, credential.apiKey);
+    preselected ??
+    (await (await import("@/routing/keyPool")).selectActiveCredential(env, "antigravity"));
+  const resolvedEgress = egress ?? resolveAntigravityEgress(env, credential.apiKey);
 
   if (!credential.apiKey && !env.ANTIGRAVITY_REFRESH_TOKEN && !env.ANTIGRAVITY_ACCESS_TOKEN) {
     throw new Error("Antigravity is not configured. Complete OAuth login or import credentials.");
@@ -345,169 +349,137 @@ export async function getValidAntigravityAccessToken(
     };
   }
 
-  let refreshToken = env.ANTIGRAVITY_REFRESH_TOKEN || "";
-  let projectId = env.ANTIGRAVITY_PROJECT_ID || "";
+  const parsed = credential.apiKey ? parseAntigravityCredential(credential.apiKey) : null;
+  const refreshToken = parsed ? parsed.refreshToken : env.ANTIGRAVITY_REFRESH_TOKEN || "";
+  let projectId = parsed?.projectId || env.ANTIGRAVITY_PROJECT_ID || "";
 
-  if (credential.apiKey) {
-    try {
-      const parsed = JSON.parse(credential.apiKey);
-      refreshToken = parsed.refresh_token || parsed.token || "";
-      projectId = parsed.project_id || projectId;
-    } catch {
-      refreshToken = credential.apiKey;
-    }
-  }
-
+  let cacheKey: string | null = null;
   if (env.OMNI_CACHE && refreshToken) {
-    const cacheKey = await antigravityAccessCacheKey(refreshToken);
-
-    const cached = await env.OMNI_CACHE.get(cacheKey);
-    if (cached) {
-      return { accessToken: cached, projectId };
-    }
-
-    const renewed = await refreshAntigravityToken(
-      refreshToken,
-      clientId,
-      clientSecret || env.ANTIGRAVITY_CLIENT_SECRET,
-      resolvedEgress
-    );
-    if (!projectId && !options.readOnly) {
-      projectId = await discoverCompanionProject(renewed.access_token, resolvedEgress).catch(() => "");
-    }
-
-    if (!options.readOnly) {
-      await env.OMNI_CACHE.put(cacheKey, renewed.access_token, { expirationTtl: 3000 });
-    }
-    return { accessToken: renewed.access_token, projectId };
+    cacheKey = await antigravityAccessCacheKey(refreshToken);
+    const cachedToken = await env.OMNI_CACHE.get(cacheKey);
+    if (cachedToken) return { accessToken: cachedToken, projectId };
   }
 
   const renewed = await refreshAntigravityToken(
     refreshToken,
     clientId,
     clientSecret || env.ANTIGRAVITY_CLIENT_SECRET,
-    resolvedEgress
+    resolvedEgress,
   );
+
   if (!projectId && !options.readOnly) {
     projectId = await discoverCompanionProject(renewed.access_token, resolvedEgress).catch(() => "");
   }
-  return { accessToken: renewed.access_token, projectId };
-}
 
-export interface AntigravityAccountSummary {
-  index: number;
-  id: string;
-  name?: string;
-  email: string;
-  projectId: string;
-  maskedToken: string;
-  connectedAt: string;
-  priority: number;
-  enabled: boolean;
+  if (env.OMNI_CACHE && cacheKey && !options.readOnly) {
+    await env.OMNI_CACHE.put(cacheKey, renewed.access_token, { expirationTtl: ACCESS_CACHE_TTL_SEC });
+  }
+
+  return { accessToken: renewed.access_token, projectId };
 }
 
 export async function upsertAntigravityAccount(
   env: EnvBindings,
-  input: { refreshToken: string; projectId?: string; email?: string }
+  input: { refreshToken: string; projectId?: string; email?: string },
 ): Promise<void> {
   const existing = await getStoredProviderCredentials(env, "antigravity");
-  const normEmail = (input.email || "").trim().toLowerCase();
-  const payload = JSON.stringify({
-    refresh_token: input.refreshToken.trim(),
+  const cleanRefresh = input.refreshToken.trim();
+  const cleanEmail = (input.email || "").trim();
+  const lowerEmail = cleanEmail.toLowerCase();
+
+  const serialized = JSON.stringify({
+    refresh_token: cleanRefresh,
     project_id: (input.projectId || "").trim(),
-    email: (input.email || "").trim(),
+    email: cleanEmail,
     connected_at: new Date().toISOString(),
   });
 
-  let replaced = false;
-  const updated = existing.map((item) => {
-    const parsed = parseAntigravityCredential(item.apiKey);
-    const sameToken = parsed.refreshToken && parsed.refreshToken === input.refreshToken.trim();
-    const sameEmail = normEmail && parsed.email && parsed.email.toLowerCase() === normEmail;
-    if (!replaced && (sameToken || sameEmail)) {
-      replaced = true;
-      return { ...item, apiKey: payload };
+  let updatedExisting = false;
+  const next = existing.map((cred) => {
+    if (updatedExisting) return cred;
+    const parsed = parseAntigravityCredential(cred.apiKey);
+    const matchToken = Boolean(parsed.refreshToken && parsed.refreshToken === cleanRefresh);
+    const matchEmail = Boolean(lowerEmail && parsed.email.toLowerCase() === lowerEmail);
+    if (matchToken || matchEmail) {
+      updatedExisting = true;
+      return { ...cred, apiKey: serialized };
     }
-    return item;
+    return cred;
   });
-  if (!replaced) {
-    const maxPriority = existing.reduce((max, c, idx) => Math.max(max, c.priority ?? idx + 1), 0);
-    updated.push({
-      apiKey: payload,
-      name: (input.email || "").trim() || undefined,
-      priority: maxPriority + 1,
+
+  if (!updatedExisting) {
+    const highestPriority = existing.reduce((acc, item, idx) => Math.max(acc, item.priority ?? idx + 1), 0);
+    next.push({
+      apiKey: serialized,
+      name: cleanEmail || undefined,
+      priority: highestPriority + 1,
       enabled: true,
     });
   }
-  await setStoredProviderCredentials(env, "antigravity", updated);
+
+  await setStoredProviderCredentials(env, "antigravity", next);
 }
 
-/**
- * Lists the connected Antigravity accounts.
- *
- * `persist: false` (status reads) keeps this a pure read: emails resolved live
- * are returned but never written back to KV (P2: a GET must not write).
- */
 export async function listAntigravityAccounts(
   env: EnvBindings,
   options: { persist?: boolean } = {},
 ): Promise<AntigravityAccountSummary[]> {
-  const persist = options.persist !== false;
+  const allowPersist = options.persist !== false;
   const creds = await getStoredProviderCredentials(env, "antigravity");
   if (creds.length === 0) return [];
 
-  let dirty = false;
-  const updatedCreds = [...creds];
+  const updated = creds.slice();
   const summaries: AntigravityAccountSummary[] = [];
+  let changed = false;
 
   for (let i = 0; i < creds.length; i++) {
-    const parsed = parseAntigravityCredential(creds[i].apiKey);
+    const cred = creds[i];
+    const parsed = parseAntigravityCredential(cred.apiKey);
     let email = parsed.email;
-    const projectId = parsed.projectId || "";
 
     if (!email && parsed.refreshToken) {
       try {
-        const tok = await getValidAntigravityAccessToken(env, { apiKey: creds[i].apiKey }, undefined, {
-          readOnly: !persist,
+        const tok = await getValidAntigravityAccessToken(env, { apiKey: cred.apiKey }, undefined, {
+          readOnly: !allowPersist,
         });
-        const resolved = await fetchGoogleUserEmail(
+        const resolvedEmail = await fetchGoogleUserEmail(
           tok.accessToken,
-          resolveAntigravityEgress(env, creds[i].apiKey)
+          resolveAntigravityEgress(env, cred.apiKey),
         );
-        if (resolved) {
-          email = resolved;
-          updatedCreds[i] = {
-            ...creds[i],
+        if (resolvedEmail) {
+          email = resolvedEmail;
+          updated[i] = {
+            ...cred,
             apiKey: JSON.stringify({
               refresh_token: parsed.refreshToken,
               project_id: parsed.projectId || tok.projectId || "",
-              email: resolved,
+              email: resolvedEmail,
               connected_at: parsed.connectedAt || new Date().toISOString(),
             }),
           };
-          dirty = true;
+          changed = true;
         }
-      } catch {}
+      } catch {
+        // Non-fatal profile resolution failure
+      }
     }
 
-    const id = creds[i].id || (parsed.refreshToken ? (await sha256Hex(parsed.refreshToken)).substring(0, 12) : `idx_${i}`);
+    const id = cred.id || (await derivedAccountId(parsed.refreshToken, i));
     summaries.push({
       index: i,
       id,
-      name: creds[i].name || email || `Account #${i + 1}`,
+      name: cred.name || email || `Account #${i + 1}`,
       email,
-      projectId,
+      projectId: parsed.projectId || "",
       maskedToken: parsed.refreshToken ? maskSecret(parsed.refreshToken) : "****",
       connectedAt: parsed.connectedAt,
-      priority: creds[i].priority ?? i + 1,
-      enabled: creds[i].enabled !== false,
+      priority: cred.priority ?? i + 1,
+      enabled: cred.enabled !== false,
     });
   }
 
-  if (dirty) {
-    if (persist) {
-      await setStoredProviderCredentials(env, "antigravity", updatedCreds).catch(() => {});
-    }
+  if (changed && allowPersist) {
+    await setStoredProviderCredentials(env, "antigravity", updated).catch(() => {});
   }
 
   return summaries;
@@ -515,41 +487,38 @@ export async function listAntigravityAccounts(
 
 export async function removeAntigravityAccounts(
   env: EnvBindings,
-  target: { index?: number; id?: string; all?: boolean }
+  target: { index?: number; id?: string; all?: boolean },
 ): Promise<{ removed: number; accounts: AntigravityAccountSummary[] }> {
   const creds = await getStoredProviderCredentials(env, "antigravity");
   if (creds.length === 0) return { removed: 0, accounts: [] };
 
-  const toDeleteTokens: string[] = [];
+  const purgedRefreshTokens: string[] = [];
   let remaining = creds;
 
   if (target.all) {
-    for (const c of creds) {
-      const p = parseAntigravityCredential(c.apiKey);
-      if (p.refreshToken) toDeleteTokens.push(p.refreshToken);
+    for (const cred of creds) {
+      const { refreshToken } = parseAntigravityCredential(cred.apiKey);
+      if (refreshToken) purgedRefreshTokens.push(refreshToken);
     }
     remaining = [];
   } else {
+    const targetId = typeof target.id === "string" ? target.id.trim() : "";
     const kept: typeof creds = [];
+
     for (let i = 0; i < creds.length; i++) {
-      const p = parseAntigravityCredential(creds[i].apiKey);
-      // `listAntigravityAccounts()` exposes the stored credential id when present
-      // (setStoredProviderCredentials assigns a random one), so accept that as well
-      // as the legacy token-hash / index ids. Without this, deleting by the id shown
-      // in the UI never matches and returns "Antigravity account not found".
-      const candidateIds = new Set<string>([
-        p.refreshToken ? (await sha256Hex(p.refreshToken)).substring(0, 12) : `idx_${i}`,
-        `idx_${i}`,
-      ]);
-      const storedId = creds[i].id;
-      if (storedId) candidateIds.add(storedId.trim());
-      const matchById =
-        typeof target.id === "string" && target.id.trim() !== "" && candidateIds.has(target.id.trim());
-      const matchByIndex = typeof target.index === "number" && Number.isInteger(target.index) && i === target.index;
-      if (matchById || matchByIndex) {
-        if (p.refreshToken) toDeleteTokens.push(p.refreshToken);
+      const cred = creds[i];
+      const { refreshToken } = parseAntigravityCredential(cred.apiKey);
+      const fallbackId = await derivedAccountId(refreshToken, i);
+      const matchesId =
+        targetId.length > 0 &&
+        (targetId === fallbackId || targetId === `idx_${i}` || targetId === cred.id?.trim());
+      const matchesIndex =
+        typeof target.index === "number" && Number.isInteger(target.index) && target.index === i;
+
+      if (matchesId || matchesIndex) {
+        if (refreshToken) purgedRefreshTokens.push(refreshToken);
       } else {
-        kept.push(creds[i]);
+        kept.push(cred);
       }
     }
     remaining = kept;
@@ -558,16 +527,15 @@ export async function removeAntigravityAccounts(
   const removed = creds.length - remaining.length;
   if (removed > 0) {
     await setStoredProviderCredentials(env, "antigravity", remaining);
-    if (env.OMNI_CACHE) {
+    if (env.OMNI_CACHE && purgedRefreshTokens.length > 0) {
       await Promise.all(
-        toDeleteTokens.map(async (rt) => {
-          const ck = await antigravityAccessCacheKey(rt);
-          await env.OMNI_CACHE!.delete(ck).catch(() => {});
-        })
+        purgedRefreshTokens.map(async (rt) => {
+          const cacheKey = await antigravityAccessCacheKey(rt);
+          await env.OMNI_CACHE!.delete(cacheKey).catch(() => {});
+        }),
       );
     }
   }
 
-  const accounts = await listAntigravityAccounts(env);
-  return { removed, accounts };
+  return { removed, accounts: await listAntigravityAccounts(env) };
 }

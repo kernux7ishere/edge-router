@@ -1,51 +1,63 @@
-/**
- * OpenAI v1 compatible request and response types
- */
+// Wire types for OpenAI-compatible v1 endpoints (/v1/chat/completions, /v1/models).
 
-export interface ChatMessageContentPartText {
+export type OpenAIFinishReason = "stop" | "length" | "tool_calls" | "content_filter" | null;
+export type ReasoningEffort = "none" | "minimal" | "low" | "medium" | "high";
+
+export type ChatMessageContentPartText = {
   type: "text";
   text: string;
-}
+};
 
-export interface ChatMessageContentPartImage {
+export type ChatMessageContentPartImage = {
   type: "image_url";
   image_url: {
     url: string;
     detail?: "auto" | "low" | "high";
   };
-}
+};
 
 export type ChatMessageContentPart = ChatMessageContentPartText | ChatMessageContentPartImage;
 
-export interface ToolCallFunction {
+export type ToolCallFunction = {
   name: string;
   arguments: string;
-}
+};
 
-export interface ToolCall {
+export type ToolCall = {
   id: string;
   type: "function";
   function: ToolCallFunction;
-}
+};
 
-export interface ChatMessage {
+export type ChatMessage = {
   role: "system" | "user" | "assistant" | "tool";
   content: string | ChatMessageContentPart[];
   name?: string;
   tool_calls?: ToolCall[];
   tool_call_id?: string;
-}
+};
 
-export interface ChatCompletionTool {
+export type ChatCompletionTool = {
   type: "function";
   function: {
     name: string;
     description?: string;
     parameters?: Record<string, unknown>;
   };
-}
+};
 
-export interface ChatCompletionRequest {
+export type ChatResponseFormat = {
+  type: "text" | "json_object" | "json_schema";
+  json_schema?: unknown;
+};
+
+export type ChatCompletionUsage = {
+  prompt_tokens: number;
+  completion_tokens: number;
+  total_tokens: number;
+};
+
+export type ChatCompletionRequest = {
   model: string;
   messages: ChatMessage[];
   stream?: boolean;
@@ -58,36 +70,29 @@ export interface ChatCompletionRequest {
   frequency_penalty?: number;
   tools?: ChatCompletionTool[];
   tool_choice?: string | Record<string, unknown>;
-  response_format?: { type: "text" | "json_object" | "json_schema"; json_schema?: unknown };
+  response_format?: ChatResponseFormat;
   user?: string;
-  /** Reasoning effort level (OpenAI standard); mapped to Gemini thinking config. */
-  reasoning_effort?: "none" | "minimal" | "low" | "medium" | "high";
-  // Gateway extensions
+  reasoning_effort?: ReasoningEffort;
+  // EdgeRouter routing & preprocessing extensions
   routing_strategy?: string;
   output_style?: string;
   enable_search?: boolean;
   search_provider?: string;
   fallbacks?: string[];
   compression?: boolean;
-}
+};
 
-export interface ChatCompletionChoice {
+export type ChatCompletionChoice = {
   index: number;
   message: {
     role: "assistant";
     content: string | null;
     tool_calls?: ToolCall[];
   };
-  finish_reason: "stop" | "length" | "tool_calls" | "content_filter" | null;
-}
+  finish_reason: OpenAIFinishReason;
+};
 
-export interface ChatCompletionUsage {
-  prompt_tokens: number;
-  completion_tokens: number;
-  total_tokens: number;
-}
-
-export interface ChatCompletionResponse {
+export type ChatCompletionResponse = {
   id: string;
   object: "chat.completion";
   created: number;
@@ -95,36 +100,44 @@ export interface ChatCompletionResponse {
   choices: ChatCompletionChoice[];
   usage?: ChatCompletionUsage;
   system_fingerprint?: string;
-}
+};
 
-export interface ChatCompletionChunkChoice {
+export type ChatCompletionToolCallDelta = {
+  index: number;
+  id?: string;
+  type?: "function";
+  function?: {
+    name?: string;
+    arguments?: string;
+  };
+};
+
+export type ChatCompletionChunkChoice = {
   index: number;
   delta: {
     role?: "assistant";
     content?: string | null;
-    tool_calls?: Array<{
-      index: number;
-      id?: string;
-      type?: "function";
-      function?: {
-        name?: string;
-        arguments?: string;
-      };
-    }>;
+    tool_calls?: ChatCompletionToolCallDelta[];
   };
-  finish_reason: "stop" | "length" | "tool_calls" | "content_filter" | null;
-}
+  finish_reason: OpenAIFinishReason;
+};
 
-export interface ChatCompletionChunk {
+export type ChatCompletionChunk = {
   id: string;
   object: "chat.completion.chunk";
   created: number;
   model: string;
   choices: ChatCompletionChunkChoice[];
   usage?: ChatCompletionUsage;
-}
+};
 
-export interface ModelInfo {
+export type ModelPricingSummary = {
+  input_per_million?: number;
+  output_per_million?: number;
+  free_tier?: boolean;
+};
+
+export type ModelInfo = {
   id: string;
   object: "model";
   created: number;
@@ -132,16 +145,12 @@ export interface ModelInfo {
   permission?: unknown[];
   root?: string;
   parent?: string | null;
-  pricing?: {
-    input_per_million?: number;
-    output_per_million?: number;
-    free_tier?: boolean;
-  };
+  pricing?: ModelPricingSummary;
   context_length?: number;
   provider?: string;
-}
+};
 
-export interface ModelsResponse {
+export type ModelsResponse = {
   object: "list";
   data: ModelInfo[];
-}
+};

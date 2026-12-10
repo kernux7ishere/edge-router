@@ -1,36 +1,48 @@
+// Secondary search drivers (Firecrawl Search & Exa).
+
 import type { SearchRequest, SearchResultItem } from "@/types/search";
+import { postSearchJson } from "./http";
 import { clampSearchLimit } from "./providers";
 
-export async function searchWithFirecrawl(req: SearchRequest, apiKey: string): Promise<SearchResultItem[]> {
-  const res = await fetch("https://api.firecrawl.dev/v1/search", {
-    method: "POST",
-    headers: { "Content-Type": "application/json", Authorization: `Bearer ${apiKey}` },
-    body: JSON.stringify({ query: req.query, limit: clampSearchLimit(req.limit) }),
-    signal: AbortSignal.timeout(8000),
-  });
-  if (!res.ok) throw new Error("Firecrawl HTTP " + res.status);
-  const data = (await res.json()) as any;
-  return (data.data || data.results || []).map((r: any) => ({
-    title: r.title || "Firecrawl Result",
-    url: r.url || "",
-    content: r.description || r.markdown || r.content || "",
+const FIRECRAWL_SEARCH_ENDPOINT = "https://api.firecrawl.dev/v1/search";
+const EXA_SEARCH_ENDPOINT = "https://api.exa.ai/search";
+
+export async function searchWithFirecrawl(
+  req: SearchRequest,
+  apiKey: string,
+): Promise<SearchResultItem[]> {
+  const payload = await postSearchJson<{ data?: any[]; results?: any[] }>(
+    FIRECRAWL_SEARCH_ENDPOINT,
+    { query: req.query, limit: clampSearchLimit(req.limit) },
+    { Authorization: `Bearer ${apiKey}` },
+    "Firecrawl",
+  );
+
+  const list = payload.data ?? payload.results ?? [];
+  return list.map((entry: any) => ({
+    title: entry.title || "Firecrawl Result",
+    url: entry.url || "",
+    content: entry.description || entry.markdown || entry.content || "",
     engine: "firecrawl",
   }));
 }
 
-export async function searchWithExa(req: SearchRequest, apiKey: string): Promise<SearchResultItem[]> {
-  const res = await fetch("https://api.exa.ai/search", {
-    method: "POST",
-    headers: { "Content-Type": "application/json", "x-api-key": apiKey },
-    body: JSON.stringify({ query: req.query, numResults: clampSearchLimit(req.limit), useAutoprompt: true }),
-    signal: AbortSignal.timeout(8000),
-  });
-  if (!res.ok) throw new Error("Exa HTTP " + res.status);
-  const data = (await res.json()) as any;
-  return (data.results || []).map((r: any) => ({
-    title: r.title || "Exa Result",
-    url: r.url || "",
-    content: r.text || r.snippet || "",
+export async function searchWithExa(
+  req: SearchRequest,
+  apiKey: string,
+): Promise<SearchResultItem[]> {
+  const payload = await postSearchJson<{ results?: any[] }>(
+    EXA_SEARCH_ENDPOINT,
+    { query: req.query, numResults: clampSearchLimit(req.limit), useAutoprompt: true },
+    { "x-api-key": apiKey },
+    "Exa",
+  );
+
+  const list = payload.results ?? [];
+  return list.map((entry: any) => ({
+    title: entry.title || "Exa Result",
+    url: entry.url || "",
+    content: entry.text || entry.snippet || "",
     engine: "exa",
   }));
 }

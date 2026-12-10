@@ -35,6 +35,7 @@ import {
   exchangeAntigravityCode,
   fetchGoogleUserEmail,
   getAntigravityAuthUrl,
+  parseAntigravityCredential,
   refreshAntigravityToken,
   upsertAntigravityAccount,
 } from "./oauth/antigravity";
@@ -1152,18 +1153,10 @@ app.post("/api/oauth/antigravity/import", async (c) => {
     }
   }
 
-  let refreshToken = inputStr;
-  let projectId = "";
-  let email = "";
-
-  if (refreshToken.startsWith("{")) {
-    try {
-      const parsed = JSON.parse(refreshToken) as Record<string, string>;
-      refreshToken = parsed.refresh_token || parsed.token || "";
-      projectId = parsed.project_id || parsed.cloudaicompanionProject || "";
-      email = parsed.email || "";
-    } catch {}
-  }
+  const parsedCred = parseAntigravityCredential(inputStr);
+  const refreshToken = parsedCred.refreshToken;
+  let projectId = parsedCred.projectId;
+  let email = parsedCred.email;
 
   if (!refreshToken) {
     return c.json({ ok: false, error: "Missing or invalid refresh_token" }, 400);

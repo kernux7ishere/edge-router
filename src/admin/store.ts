@@ -1,7 +1,7 @@
 import type { EnvBindings } from "@/types/provider";
 import { ANTIGRAVITY_PUBLIC_CONFIG } from "@/config/constants";
 import { normalizeProviderId } from "@/config/providerAliases";
-import { getStaticCatalog } from "@/config/modelRegistry";
+import { getProviderModelSet, getStaticCatalog } from "@/config/modelRegistry";
 import { PROVIDER_REGISTRY } from "@/config/providers";
 import { getMany, type BulkKvGet } from "@/models/kvBatch";
 
@@ -489,199 +489,199 @@ async function migrateLegacySearchProviderKeys(
   return changed;
 }
 
-async function migrateAdminConfigToV2Body(
-  env: EnvBindings | undefined,
-  cfg: AdminConfig
-): Promise<boolean> {
-  if (cfg.version && cfg.version >= 3) {
-    return false;
+function mergeUniqueLists(a?: readonly string[], b?: readonly string[]): string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const list of [a, b]) {
+    if (!list) continue;
+    for (let i = 0; i < list.length; i++) {
+      const val = list[i];
+      if (!seen.has(val)) {
+        seen.add(val);
+        out.push(val);
+      }
+    }
+  }
+  return out;
+}
+
+function mergeUnmaskedCredentials(
+  existing: readonly ProviderCredential[],
+  addedKeys: readonly string[],
+): ProviderCredential[] {
+  const byKey = new Map<string, ProviderCredential>();
+  for (const item of existing) {
+    if (item?.apiKey && !item.apiKey.includes("***")) byKey.set(item.apiKey, item);
+  }
+  for (const key of addedKeys) {
+    if (key && !key.includes("***") && !byKey.has(key)) byKey.set(key, { apiKey: key });
+  }
+  return Array.from(byKey.values());
+}
+
+async function collectUnmaskedLegacyKeys(
+  kv: KVNamespace | undefined,
+  providerId: string,
+  inlineKeys?: readonly string[],
+): Promise<string[]> {
+  const keys = new Set<string>();
+  const addClean = (raw: unknown) => {
+    if (typeof raw !== "string") return;
+    const trimmed = raw.trim();
+    if (trimmed && !trimmed.includes("***")) keys.add(trimmed);
+  };
+
+  if (kv) {
+    const [rawCreds, legacyCsv] = await Promise.all([
+      kv.get(`credentials_${providerId}`),
+      kv.get(KV_CUSTOM_KEYS_PREFIX + providerId),
+    ]);
+    if (rawCreds) {
+      try {
+        const parsed = JSON.parse(rawCreds);
+        if (Array.isArray(parsed)) {
+          for (const entry of parsed) addClean(entry?.apiKey);
+        }
+      } catch {
+        // Ignore malformed legacy JSON
+      }
+    }
+    if (legacyCsv) {
+      for (const token of legacyCsv.split(",")) addClean(token);
+    }
   }
 
-  cfg.customProviders = cfg.customProviders || {};
-  cfg.customModels = cfg.customModels || {};
-  cfg.removedModels = cfg.removedModels || {};
-  cfg.providerStates = cfg.providerStates || {};
-  cfg.combos = cfg.combos || {};
-  cfg.virtualKeys = cfg.virtualKeys || {};
-  cfg.providerBaseUrls = cfg.providerBaseUrls || {};
-  cfg.providerProxyUrls = cfg.providerProxyUrls || {};
-  cfg.proxyPools = cfg.proxyPools || {};
-  cfg.proxyAssignments = cfg.proxyAssignments || {};
-  cfg.modelStates = cfg.modelStates || {};
+  if (inlineKeys) {
+    for (const token of inlineKeys) addClean(token);
+  }
+  return Array.from(keys);
+}
+
+async function migrateAdminConfigToV2Body(
+  env: EnvBindings | undefined,
+  cfg: AdminConfig,
+): Promise<boolean> {
+  if ((cfg.version ?? 0) >= 3) return false;
+
+  cfg.customProviders ??= {};
+  cfg.customModels ??= {};
+  cfg.removedModels ??= {};
+  cfg.providerStates ??= {};
+  cfg.combos ??= {};
+  cfg.virtualKeys ??= {};
+  cfg.providerBaseUrls ??= {};
+  cfg.providerProxyUrls ??= {};
+  cfg.proxyPools ??= {};
+  cfg.proxyAssignments ??= {};
+  cfg.modelStates ??= {};
 
   const kv = env?.OMNI_KEYS;
 
-  // 1. Consolidate duplicate custom providers into canonical IDs
-  const customProviderEntries = Object.entries(cfg.customProviders);
-  for (const [dupId, dupProv] of customProviderEntries) {
-    const canonicalId = normalizeProviderId(dupId);
-    if (canonicalId !== dupId) {
-      let realKeys: string[] = [];
+  // Consolidate aliased custom providers into their canonical provider IDs.
+  for (const [aliasId, prov] of Object.entries(cfg.customProviders)) {
+    const canonical = normalizeProviderId(aliasId);
+    if (canonical === aliasId) continue;
 
+    const extractedKeys = await collectUnmaskedLegacyKeys(kv, aliasId, prov.apiKeys);
+    if (extractedKeys.length > 0) {
       if (kv) {
-        const rawCreds = await kv.get("credentials_" + dupId);
-        if (rawCreds) {
+        let currentCreds: ProviderCredential[] = [];
+        const raw = await kv.get(`credentials_${canonical}`);
+        if (raw) {
           try {
-            const parsed = JSON.parse(rawCreds);
-            if (Array.isArray(parsed)) {
-              for (const item of parsed) {
-                if (item?.apiKey && typeof item.apiKey === "string" && !item.apiKey.includes("***")) {
-                  realKeys.push(item.apiKey.trim());
-                }
-              }
-            }
-          } catch {}
-        }
-        const legacyKeys = await kv.get(KV_CUSTOM_KEYS_PREFIX + dupId);
-        if (legacyKeys) {
-          for (const k of legacyKeys.split(",")) {
-            const trimmed = k.trim();
-            if (trimmed && !trimmed.includes("***")) {
-              realKeys.push(trimmed);
-            }
+            const parsed = JSON.parse(raw);
+            if (Array.isArray(parsed)) currentCreds = parsed;
+          } catch {
+            // Keep empty list
           }
         }
-      }
-
-      for (const k of dupProv.apiKeys || []) {
-        const trimmed = (k || "").trim();
-        if (trimmed && !trimmed.includes("***")) {
-          realKeys.push(trimmed);
-        }
-      }
-
-      realKeys = Array.from(new Set(realKeys));
-
-      if (realKeys.length > 0) {
-        if (kv) {
-          const existingRaw = await kv.get("credentials_" + canonicalId);
-          let existingCreds: ProviderCredential[] = [];
-          if (existingRaw) {
-            try {
-              const parsed = JSON.parse(existingRaw);
-              if (Array.isArray(parsed)) existingCreds = parsed;
-            } catch {}
-          }
-          const mergedCreds = Array.from(
-            new Map(
-              [...existingCreds, ...realKeys.map((k) => ({ apiKey: k }))]
-                .filter((item) => item && item.apiKey && !item.apiKey.includes("***"))
-                .map((item) => [item.apiKey, item])
-            ).values()
-          );
-          await Promise.all([
-            kv.put("credentials_" + canonicalId, JSON.stringify(mergedCreds)),
-            kv.put(KV_CUSTOM_KEYS_PREFIX + canonicalId, mergedCreds.map((c) => c.apiKey).join(",")),
-          ]);
-        } else {
-          inMemoryCredentials[canonicalId] = Array.from(
-            new Map(
-              [...(inMemoryCredentials[canonicalId] || []), ...realKeys.map((k) => ({ apiKey: k }))]
-                .filter((item) => item && item.apiKey && !item.apiKey.includes("***"))
-                .map((item) => [item.apiKey, item])
-            ).values()
-          );
-        }
-        if (cfg.customProviders[canonicalId]) {
-          const cur = cfg.customProviders[canonicalId].apiKeys || [];
-          cfg.customProviders[canonicalId].apiKeys = Array.from(new Set([...cur, ...realKeys]));
-        }
-      }
-
-      const dupModels = dupProv.models || [];
-      const dupCustomModels = cfg.customModels[dupId] || [];
-      const combinedModels = Array.from(new Set([...dupModels, ...dupCustomModels]));
-      if (combinedModels.length > 0) {
-        cfg.customModels[canonicalId] = Array.from(
-          new Set([...(cfg.customModels[canonicalId] || []), ...combinedModels])
+        const merged = mergeUnmaskedCredentials(currentCreds, extractedKeys);
+        await Promise.all([
+          kv.put(`credentials_${canonical}`, JSON.stringify(merged)),
+          kv.put(KV_CUSTOM_KEYS_PREFIX + canonical, merged.map((c) => c.apiKey).join(",")),
+        ]);
+      } else {
+        inMemoryCredentials[canonical] = mergeUnmaskedCredentials(
+          inMemoryCredentials[canonical] || [],
+          extractedKeys,
         );
       }
 
-      if (cfg.providerStates[dupId]) {
-        if (!cfg.providerStates[canonicalId]) {
-          cfg.providerStates[canonicalId] = cfg.providerStates[dupId];
-        }
-        delete cfg.providerStates[dupId];
+      if (cfg.customProviders[canonical]) {
+        cfg.customProviders[canonical].apiKeys = mergeUniqueLists(
+          cfg.customProviders[canonical].apiKeys,
+          extractedKeys,
+        );
       }
+    }
 
-      if (kv) {
-        try {
-          await Promise.all([
-            kv.delete("credentials_" + dupId),
-            kv.delete(KV_CUSTOM_KEYS_PREFIX + dupId),
-          ]);
-        } catch {}
-      }
+    const mergedModels = mergeUniqueLists(prov.models, cfg.customModels[aliasId]);
+    if (mergedModels.length > 0) {
+      cfg.customModels[canonical] = mergeUniqueLists(cfg.customModels[canonical], mergedModels);
+    }
 
-      delete cfg.customProviders[dupId];
-      delete cfg.customModels[dupId];
-      delete cfg.removedModels[dupId];
+    if (cfg.providerStates[aliasId]) {
+      cfg.providerStates[canonical] ??= cfg.providerStates[aliasId];
+      delete cfg.providerStates[aliasId];
+    }
+
+    if (kv) {
+      await Promise.all([
+        kv.delete(`credentials_${aliasId}`),
+        kv.delete(KV_CUSTOM_KEYS_PREFIX + aliasId),
+      ]).catch(() => {});
+    }
+
+    delete cfg.customProviders[aliasId];
+    delete cfg.customModels[aliasId];
+    delete cfg.removedModels[aliasId];
+  }
+
+  // Deduplicate customModels and prune entries already present in built-in catalogs.
+  for (const [rawId, models] of Object.entries(cfg.customModels)) {
+    const canonical = normalizeProviderId(rawId);
+    if (canonical !== rawId) {
+      cfg.customModels[canonical] = mergeUniqueLists(cfg.customModels[canonical], models);
+      delete cfg.customModels[rawId];
+    }
+
+    const staticSet = getProviderModelSet(canonical);
+    const catalogExtras = getStaticCatalog(canonical);
+    const filtered = mergeUniqueLists(cfg.customModels[canonical]).filter(
+      (m) => !staticSet.has(m) && !catalogExtras.includes(m),
+    );
+    if (filtered.length === 0) {
+      delete cfg.customModels[canonical];
+    } else {
+      cfg.customModels[canonical] = filtered;
     }
   }
 
-  // 2. Clean redundant static models from customModels
-  for (const [pId, models] of Object.entries(cfg.customModels || {})) {
-    const canonicalId = normalizeProviderId(pId);
-    if (canonicalId !== pId) {
-      cfg.customModels[canonicalId] = Array.from(
-        new Set([...(cfg.customModels[canonicalId] || []), ...models])
-      );
-      delete cfg.customModels[pId];
-    }
-
-    const targetId = canonicalId;
-    const currentModels = cfg.customModels[targetId] || [];
-    const staticModels = new Set([
-      ...(getStaticCatalog(targetId) || []),
-      ...(PROVIDER_REGISTRY[targetId]?.models || []),
-    ]);
-
-    const cleaned = currentModels.filter((m) => !staticModels.has(m));
-    const uniqueCleaned = Array.from(new Set(cleaned));
-
-    if (uniqueCleaned.length === 0) {
-      delete cfg.customModels[targetId];
-    } else if (uniqueCleaned.length !== currentModels.length) {
-      cfg.customModels[targetId] = uniqueCleaned;
+  // Canonicalize combo target provider IDs.
+  for (const combo of Object.values(cfg.combos)) {
+    if (!Array.isArray(combo.targets)) continue;
+    for (const target of combo.targets) {
+      target.provider = normalizeProviderId(target.provider);
     }
   }
 
-  // 3. Normalize combo targets to canonical provider IDs
-  for (const combo of Object.values(cfg.combos || {})) {
-    if (combo.targets && Array.isArray(combo.targets)) {
-      for (const target of combo.targets) {
-        const norm = normalizeProviderId(target.provider);
-        if (norm !== target.provider) {
-          target.provider = norm;
-        }
-      }
-    }
+  // Canonicalize provider prefixes in modelStates and removedModels.
+  for (const key of Object.keys(cfg.modelStates)) {
+    const slash = key.indexOf("/");
+    if (slash <= 0) continue;
+    const prefix = key.slice(0, slash);
+    const canonical = normalizeProviderId(prefix);
+    if (canonical === prefix) continue;
+    const nextKey = canonical + key.slice(slash);
+    cfg.modelStates[nextKey] ??= cfg.modelStates[key];
+    delete cfg.modelStates[key];
   }
 
-  // 4. Normalize modelStates and removedModels keys
-  for (const key of Object.keys(cfg.modelStates || {})) {
-    const slashIdx = key.indexOf("/");
-    if (slashIdx === -1) continue;
-    const prefix = key.slice(0, slashIdx);
-    const normalized = normalizeProviderId(prefix);
-    if (normalized !== prefix) {
-      const canonicalKey = normalized + key.slice(slashIdx);
-      if (!cfg.modelStates[canonicalKey]) {
-        cfg.modelStates[canonicalKey] = cfg.modelStates[key];
-      }
-      delete cfg.modelStates[key];
-    }
-  }
-
-  for (const dupId of Object.keys(cfg.removedModels || {})) {
-    const normalized = normalizeProviderId(dupId);
-    if (normalized !== dupId) {
-      const existingRemoved = cfg.removedModels[normalized] || [];
-      cfg.removedModels[normalized] = Array.from(
-        new Set([...existingRemoved, ...(cfg.removedModels[dupId] || [])])
-      );
-      delete cfg.removedModels[dupId];
-    }
+  for (const rawId of Object.keys(cfg.removedModels)) {
+    const canonical = normalizeProviderId(rawId);
+    if (canonical === rawId) continue;
+    cfg.removedModels[canonical] = mergeUniqueLists(cfg.removedModels[canonical], cfg.removedModels[rawId]);
+    delete cfg.removedModels[rawId];
   }
 
   cfg.version = 3;
@@ -1233,23 +1233,21 @@ export async function deleteCombo(env: EnvBindings, comboId: string): Promise<vo
 }
 
 export async function getAntigravityOAuthCredentials(
-  env: EnvBindings
+  env: EnvBindings,
 ): Promise<{ clientId: string; clientSecret: string; isConfigured: boolean }> {
-  const cfg = await getAdminConfig(env);
-  const fromKv = cfg.antigravityConfig;
+  const cfg = await getAdminConfigShared(env);
+  const stored = cfg.antigravityConfig;
 
   const clientId =
-    fromKv?.clientId?.trim() ||
-    (typeof env.ANTIGRAVITY_CLIENT_ID === "string" ? env.ANTIGRAVITY_CLIENT_ID.trim() : "") ||
+    stored?.clientId?.trim() ||
+    env.ANTIGRAVITY_CLIENT_ID?.trim() ||
     ANTIGRAVITY_PUBLIC_CONFIG.clientId;
-
   const clientSecret =
-    fromKv?.clientSecret?.trim() ||
-    (typeof env.ANTIGRAVITY_CLIENT_SECRET === "string" ? env.ANTIGRAVITY_CLIENT_SECRET.trim() : "") ||
+    stored?.clientSecret?.trim() ||
+    env.ANTIGRAVITY_CLIENT_SECRET?.trim() ||
     ANTIGRAVITY_PUBLIC_CONFIG.clientSecret;
 
-  const isConfigured = Boolean(clientId && clientSecret);
-  return { clientId, clientSecret, isConfigured };
+  return { clientId, clientSecret, isConfigured: Boolean(clientId && clientSecret) };
 }
 
 export function slugifyProviderId(name: string): string {

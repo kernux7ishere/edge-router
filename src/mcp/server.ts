@@ -1,23 +1,21 @@
+// EdgeRouter Model Context Protocol (MCP) tool registry and SSE session transport.
+
 import { dispatchSearch } from "@/search/dispatcher";
 import { fetchWithJinaReader } from "@/search/jina";
 import { listAllAvailableModels } from "@/config/modelRegistry";
 import { getAdminConfigShared, type AdminConfig } from "@/admin/store";
 import { getProviderCredentials } from "@/routing/keyPool";
-import {
-  isModelAllowed,
-  isPrincipalRestricted,
-  type AuthPrincipal,
-} from "@/admin/auth";
+import { isModelAllowed, isPrincipalRestricted, type AuthPrincipal } from "@/admin/auth";
 import { normalizeProviderId } from "@/config/providerAliases";
+import { SHARED_TEXT_ENCODER, SSE_RESPONSE_HEADERS } from "@/adapters/sseStream";
 import type { EnvBindings } from "@/types/provider";
 
-/**
- * Tools exposed by the EdgeRouter MCP Server
- */
+export const MCP_SSE_HEARTBEAT_MS = 15_000;
+
 export const MCP_TOOLS_LIST = [
   {
     name: "web_search",
-    description: "Real-time web search via SearXNG, Tavily, Serper, Brave, or DuckDuckGo",
+    description: "Real-time web search across configured search engines (Tavily, Serper, Firecrawl, Exa)",
     inputSchema: {
       type: "object",
       properties: {
@@ -49,72 +47,112 @@ export const MCP_TOOLS_LIST = [
   },
 ];
 
-export interface McpToolOptions {
-  /** Caller identity: a restricted key only lists what it may call. */
+export type McpToolOptions = {
   principal?: AuthPrincipal | null;
-  /** Pre-loaded config (the `/api/mcp/*` middleware already read it). */
   config?: AdminConfig | null;
-}
+};
+
+type McpToolResult = {
+  content: Array<{ type: "text"; text: string }>;
+  isError?: boolean;
+};
+
+type McpToolHandler = (
+  args: Record<string, any>,
+  env: EnvBindings,
+  options: McpToolOptions,
+) => Promise<McpToolResult>;
 
 const KEYLESS_PROVIDERS = new Set(["cloudflare-ai", "pollinations", "ollama", "jina-reader"]);
 
-/**
- * The provider registry filtered exactly like `GET /v1/models`: only the
- * caller's allowlist, only enabled providers, and only providers that hold a
- * credential (or are keyless). `list_providers` used to dump the whole registry
- * to any valid key.
- */
-async function listVisibleProviders(
+async function collectVisibleProviders(
   env: EnvBindings,
   cfg: AdminConfig,
   principal: AuthPrincipal | null | undefined,
 ): Promise<Record<string, unknown>> {
-  const modelByProvider = new Map<string, { rawId: string; models: Array<Record<string, unknown>> }>();
+  const grouped = new Map<string, { rawId: string; models: Array<Record<string, unknown>> }>();
   for (const model of listAllAvailableModels(cfg)) {
     if (principal && !isModelAllowed(principal, model.modelId, model.providerId)) continue;
     const id = normalizeProviderId(model.providerId);
-    const entry = modelByProvider.get(id) || { rawId: model.providerId, models: [] };
+    let entry = grouped.get(id);
+    if (!entry) {
+      entry = { rawId: model.providerId, models: [] };
+      grouped.set(id, entry);
+    }
     entry.models.push({
       id: model.modelId,
       owned_by: model.owned_by || model.providerId,
       context_length: model.context_length,
       capabilities: model.capabilities,
     });
-    modelByProvider.set(id, entry);
   }
 
-  // Custom providers with an empty catalog are still callable (free-text model
-  // ids), so a key that may use them sees them without models.
+  const restricted = Boolean(principal && isPrincipalRestricted(principal));
   for (const id of Object.keys(cfg.customProviders || {})) {
     const norm = normalizeProviderId(id);
-    if (modelByProvider.has(norm)) continue;
-    if (principal && isPrincipalRestricted(principal) && !isModelAllowed(principal, `${norm}/*`, norm)) continue;
-    modelByProvider.set(norm, { rawId: norm, models: [] });
+    if (grouped.has(norm)) continue;
+    if (restricted && principal && !isModelAllowed(principal, `${norm}/*`, norm)) continue;
+    grouped.set(norm, { rawId: norm, models: [] });
   }
 
-  const out: Record<string, unknown> = {};
-  for (const [id, entry] of modelByProvider) {
-    const custom = cfg.customProviders?.[entry.rawId] || cfg.customProviders?.[id];
-    const restricted = principal ? isPrincipalRestricted(principal) : false;
-    if (principal && restricted && !isModelAllowed(principal, `${id}/*`, id) && entry.models.length === 0) {
-      continue;
+  // Evaluate credential availability in parallel rather than serially across providers.
+  const candidates = Array.from(grouped.entries()).filter(([id, entry]) => {
+    if (cfg.providerStates?.[id]?.enabled === false) return false;
+    if (restricted && principal && !isModelAllowed(principal, `${id}/*`, id) && entry.models.length === 0) {
+      return false;
     }
-    if (cfg.providerStates?.[id]?.enabled === false) continue;
-    if (!KEYLESS_PROVIDERS.has(id)) {
-      const creds = await getProviderCredentials(env, id).catch(() => []);
-      const stored = custom ? (custom.apiKeys || []).some(Boolean) : false;
-      if (creds.length === 0 && !stored) continue;
-    }
-    out[id] = {
-      id,
-      name: custom?.name || id,
-      baseUrl: cfg.providerBaseUrls?.[id] || custom?.baseUrl,
-      protocol: custom?.protocol || "openai",
-      models: entry.models,
-    };
+    return true;
+  });
+
+  const resolved = await Promise.all(
+    candidates.map(async ([id, entry]) => {
+      const custom = cfg.customProviders?.[entry.rawId] || cfg.customProviders?.[id];
+      if (!KEYLESS_PROVIDERS.has(id)) {
+        const creds = await getProviderCredentials(env, id).catch(() => []);
+        const hasInline = Boolean(custom?.apiKeys?.some(Boolean));
+        if (creds.length === 0 && !hasInline) return null;
+      }
+      return [
+        id,
+        {
+          id,
+          name: custom?.name || id,
+          baseUrl: cfg.providerBaseUrls?.[id] || custom?.baseUrl,
+          protocol: custom?.protocol || "openai",
+          models: entry.models,
+        },
+      ] as const;
+    }),
+  );
+
+  const visible: Record<string, unknown> = {};
+  for (const row of resolved) {
+    if (row) visible[row[0]] = row[1];
   }
-  return out;
+  return visible;
 }
+
+const TOOL_HANDLERS: Readonly<Record<string, McpToolHandler>> = {
+  async web_search(args, env) {
+    const res = await dispatchSearch({ query: args.query, limit: args.limit || 5 }, env);
+    if (res.all_failed) {
+      return {
+        content: [{ type: "text", text: JSON.stringify({ error: res.error, errors: res.errors }, null, 2) }],
+        isError: true,
+      };
+    }
+    return { content: [{ type: "text", text: JSON.stringify(res.results, null, 2) }] };
+  },
+  async web_fetch(args) {
+    const page = await fetchWithJinaReader(args.url);
+    return { content: [{ type: "text", text: page.content }] };
+  },
+  async list_providers(_args, env, options) {
+    const cfg = options.config ?? (await getAdminConfigShared(env));
+    const providers = await collectVisibleProviders(env, cfg, options.principal);
+    return { content: [{ type: "text", text: JSON.stringify(providers, null, 2) }] };
+  },
+};
 
 export async function executeMcpTool(
   name: string,
@@ -122,85 +160,41 @@ export async function executeMcpTool(
   env: EnvBindings,
   options: McpToolOptions = {},
 ): Promise<any> {
-  switch (name) {
-    case "web_search": {
-      const searchRes = await dispatchSearch({ query: args.query, limit: args.limit || 5 }, env);
-      // P1-S15: an all-provider outage must not look like "no results".
-      if (searchRes.all_failed) {
-        return {
-          content: [{ type: "text", text: JSON.stringify({ error: searchRes.error, errors: searchRes.errors }, null, 2) }],
-          isError: true,
-        };
-      }
-      return {
-        content: [
-          {
-            type: "text",
-            text: JSON.stringify(searchRes.results, null, 2),
-          },
-        ],
-      };
-    }
-
-    case "web_fetch": {
-      const page = await fetchWithJinaReader(args.url);
-      return {
-        content: [
-          {
-            type: "text",
-            text: page.content,
-          },
-        ],
-      };
-    }
-
-    case "list_providers": {
-      const cfg = options.config ?? (await getAdminConfigShared(env));
-      const providers = await listVisibleProviders(env, cfg, options.principal);
-      return {
-        content: [
-          {
-            type: "text",
-            text: JSON.stringify(providers, null, 2),
-          },
-        ],
-      };
-    }
-
-    default:
-      throw new Error(`Unknown MCP tool: ${name}`);
-  }
+  const handler = Object.prototype.hasOwnProperty.call(TOOL_HANDLERS, name)
+    ? TOOL_HANDLERS[name]
+    : undefined;
+  if (!handler) throw new Error(`Unknown MCP tool: ${name}`);
+  return handler(args, env, options);
 }
 
-/** How often an idle SSE stream emits a comment frame (keeps proxies awake). */
-export const MCP_SSE_HEARTBEAT_MS = 15_000;
-
-/** Per-client stream registry (`GET /api/mcp/sse` → `POST /api/mcp/messages`). */
-interface McpSession {
+type McpStreamSession = {
   id: string;
   controller: ReadableStreamDefaultController<Uint8Array>;
-  timer?: ReturnType<typeof setInterval>;
+  heartbeat?: ReturnType<typeof setInterval>;
   closed: boolean;
-}
+};
 
-const mcpSessions = new Map<string, McpSession>();
+const activeSessions = new Map<string, McpStreamSession>();
 
-function sseFrame(event: string | null, data: string): Uint8Array {
-  return new TextEncoder().encode(`${event ? `event: ${event}\n` : ""}data: ${data}\n\n`);
+function encodeMcpFrame(event: string | null, data: string): Uint8Array {
+  return SHARED_TEXT_ENCODER.encode(`${event ? `event: ${event}\n` : ""}data: ${data}\n\n`);
 }
 
 export function mcpSessionIdFrom(header: string | null | undefined): string | null {
-  const value = (header || "").trim();
-  return mcpSessions.has(value) ? value : null;
+  const id = (header || "").trim();
+  return activeSessions.has(id) ? id : null;
 }
 
-/** Writes one JSON-RPC message to the session's SSE stream (false if gone). */
-export function sendMcpSessionMessage(sessionId: string | null | undefined, message: unknown): boolean {
+export function sendMcpSessionMessage(
+  sessionId: string | null | undefined,
+  message: unknown,
+): boolean {
   if (!sessionId) return false;
-  const session = mcpSessions.get(sessionId);
+  const session = activeSessions.get(sessionId);
   if (!session || session.closed) return false;
+
   try {
-    session.controller.enqueue(sseFrame("message", JSON.stringify(message)));
+    session.controller.enqueue(encodeMcpFrame("message", JSON.stringify(message)));
     return true;
   } catch {
     closeMcpSession(sessionId);
@@ -208,53 +202,46 @@ export function sendMcpSessionMessage(sessionId: string | null | undefined, mess
   }
 }
 
-/** Ends a session: heartbeat stopped, stream closed, id forgotten. */
 export function closeMcpSession(sessionId: string | null | undefined): void {
   if (!sessionId) return;
-  const session = mcpSessions.get(sessionId);
+  const session = activeSessions.get(sessionId);
   if (!session) return;
+
   session.closed = true;
-  if (session.timer) clearInterval(session.timer);
-  mcpSessions.delete(sessionId);
+  if (session.heartbeat) clearInterval(session.heartbeat);
+  activeSessions.delete(sessionId);
   try {
     session.controller.close();
   } catch {
-    // already closed by the client / error path
+    // Stream may already be closed by peer disconnect
   }
 }
 
-/** Test helper: close every open MCP stream. */
 export function closeAllMcpSessions(): void {
-  for (const id of Array.from(mcpSessions.keys())) closeMcpSession(id);
+  for (const id of Array.from(activeSessions.keys())) closeMcpSession(id);
 }
 
-/**
- * MCP SSE transport: `GET /api/mcp/sse`.
- *
- * Every client gets its own session id and stream; the `endpoint` event tells
- * the client where to POST (`?sessionId=`), the server sends a heartbeat
- * comment every `MCP_SSE_HEARTBEAT_MS` so idle proxies do not drop it, and the
- * stream is closed cleanly when the client disconnects (`cancel`), on error,
- * or when the runtime aborts the request.
- */
 export function handleMcpSse(_env: EnvBindings, signal?: AbortSignal): Response {
   const sessionId = crypto.randomUUID();
-  let session: McpSession;
-  const readable = new ReadableStream<Uint8Array>({
+  let session: McpStreamSession;
+
+  const stream = new ReadableStream<Uint8Array>({
     start(controller) {
       session = { id: sessionId, controller, closed: false };
-      mcpSessions.set(sessionId, session);
-      controller.enqueue(sseFrame("endpoint", `/api/mcp/messages?sessionId=${sessionId}`));
+      activeSessions.set(sessionId, session);
+
+      controller.enqueue(encodeMcpFrame("endpoint", `/api/mcp/messages?sessionId=${sessionId}`));
       controller.enqueue(
-        sseFrame(
+        encodeMcpFrame(
           "message",
           JSON.stringify({ jsonrpc: "2.0", method: "notifications/tools/list_changed", params: {} }),
         ),
       );
-      session.timer = setInterval(() => {
+
+      session.heartbeat = setInterval(() => {
         if (session.closed) return;
         try {
-          controller.enqueue(new TextEncoder().encode(`: heartbeat ${Date.now()}\n\n`));
+          controller.enqueue(SHARED_TEXT_ENCODER.encode(`: heartbeat ${Date.now()}\n\n`));
         } catch {
           closeMcpSession(sessionId);
         }
@@ -264,12 +251,12 @@ export function handleMcpSse(_env: EnvBindings, signal?: AbortSignal): Response 
       closeMcpSession(sessionId);
     },
   });
+
   signal?.addEventListener("abort", () => closeMcpSession(sessionId));
-  return new Response(readable, {
+
+  return new Response(stream, {
     headers: {
-      "Content-Type": "text/event-stream",
-      "Cache-Control": "no-cache",
-      Connection: "keep-alive",
+      ...SSE_RESPONSE_HEADERS,
       "X-Accel-Buffering": "no",
       "X-MCP-Session-Id": sessionId,
     },

@@ -1,34 +1,38 @@
-/**
- * Web Search and RAG types (/v1/search and /v1/web/fetch)
- */
+// Contracts for EdgeRouter web search (/v1/search) and page reader (/v1/web/fetch).
 
-export interface SearchRequest {
+export type SearchEngineId =
+  | "auto"
+  | "tavily"
+  | "serper"
+  | "firecrawl"
+  | "exa"
+  | "brave"
+  | "searxng"
+  | "duckduckgo"
+  | "context7"
+  | "linkup"
+  | "searchapi"
+  | "ydc";
+
+export type SearchTimeRange = "any" | "day" | "week" | "month" | "year";
+
+export type SearchDomainFilters = {
+  include_domains?: string[];
+  exclude_domains?: string[];
+};
+
+export type SearchRequest = {
   query: string;
-  provider?:
-    | "searxng"
-    | "duckduckgo"
-    | "tavily"
-    | "serper"
-    | "auto"
-    | "brave"
-    | "firecrawl"
-    | "exa"
-    | "context7"
-    | "linkup"
-    | "searchapi"
-    | "ydc";
+  provider?: SearchEngineId;
   limit?: number;
   search_type?: "web" | "news";
   country?: string;
   language?: string;
-  time_range?: "any" | "day" | "week" | "month" | "year";
-  filters?: {
-    include_domains?: string[];
-    exclude_domains?: string[];
-  };
-}
+  time_range?: SearchTimeRange;
+  filters?: SearchDomainFilters;
+};
 
-export interface SearchResultItem {
+export type SearchResultItem = {
   title: string;
   url: string;
   content: string;
@@ -36,33 +40,34 @@ export interface SearchResultItem {
   published_date?: string;
   score?: number;
   engine?: string;
-}
+};
 
-export interface SearchResponse {
+export type SearchProviderFailure = {
+  provider: string;
+  error: string;
+};
+
+export type SearchResponse = {
   query: string;
   provider: string;
   took_ms: number;
   results: SearchResultItem[];
   total_results: number;
-  /** Provider failures, surfaced instead of swallowed (P1-S15). */
-  errors?: Array<{ provider: string; error: string }>;
-  /**
-   * True when every provider that could run failed (or none is configured) and
-   * `results` is therefore not an answer: callers must not treat it as "no
-   * matches". HTTP responses use status 502 for this case.
-   */
+  /** Surfaces per-engine failures instead of silently swallowing them. */
+  errors?: SearchProviderFailure[];
+  /** Set when no engine succeeded (HTTP 502); distinguishes failure from empty hits. */
   all_failed?: boolean;
-  /** Human-readable summary when `all_failed` (otherwise absent). */
+  /** Summary text populated when `all_failed` is true. */
   error?: string;
-  /** The requested `provider` does not exist (HTTP 400 when dispatched). */
+  /** Set when caller requested an unrecognized provider name (HTTP 400). */
   invalid_provider?: boolean;
-}
+};
 
-export interface WebFetchResponse {
+export type WebFetchResponse = {
   url: string;
   title: string;
   content: string;
   status: number;
-  /** The page exceeded the reader's byte cap and `content` is a prefix. */
+  /** True when the reader trimmed content to stay within its byte budget. */
   truncated?: boolean;
-}
+};

@@ -1,12 +1,74 @@
+// Antigravity (Google Cloud Code Assist v1internal) chat adapter.
+
 import { ANTIGRAVITY_PUBLIC_CONFIG } from "@/config/constants";
 import { antigravityFetch, type AntigravityEgress } from "@/config/antigravityEgress";
+import { stripTrailingSlashes } from "@/config/providerAliases";
 import { buildAntigravityFingerprint } from "./antigravityFingerprint";
-import { formatGeminiSSEChunkToOpenAI, formatGeminiToOpenAI, formatOpenAIToGemini } from "./gemini";
+import {
+  createGeminiToOpenAISseStream,
+  formatGeminiToOpenAI,
+  formatOpenAIToGemini,
+} from "./gemini";
+import { SSE_RESPONSE_HEADERS } from "./sseStream";
 import type { ChatCompletionRequest } from "@/types/openai";
 
-/**
- * Executes requests against the Antigravity upstream API (Google Cloud Code Assist v1internal).
- */
+const AGY_PREFIX_RE = /^(?:agy|antigravity)\//;
+
+const SONAR_EFFORT_BUDGETS: Readonly<Record<string, number>> = {
+  high: 1024,
+  medium: 256,
+};
+
+function applyHydrogenOverrides(
+  upstreamModel: string,
+  request: ChatCompletionRequest,
+  payload: Record<string, unknown>,
+  genCfg: Record<string, unknown>,
+): void {
+  const isSonar =
+    upstreamModel === "gemini-4-hydrogen-sonar" || upstreamModel === "MODEL_PLACEHOLDER_M578";
+
+  if (isSonar) {
+    const effort =
+      typeof request.reasoning_effort === "string" ? request.reasoning_effort.trim().toLowerCase() : "";
+    let budget = SONAR_EFFORT_BUDGETS[effort] ?? 32;
+    const requestedMax = Math.min(65536, Number(genCfg.maxOutputTokens ?? 0));
+
+    if (requestedMax >= 128) {
+      genCfg.maxOutputTokens = requestedMax;
+      budget = Math.max(32, Math.min(budget, Math.floor(requestedMax / 2)));
+    } else {
+      budget = 32;
+      genCfg.maxOutputTokens = Math.max(128, 32 + Math.max(64, requestedMax));
+    }
+
+    genCfg.thinkingConfig = { thinkingBudget: budget };
+    payload.labels = {
+      used_claude: "false",
+      used_claude_conservative: "false",
+      used_non_gemini_model: "false",
+      model_enum: "MODEL_PLACEHOLDER_M578",
+    };
+    return;
+  }
+
+  if (!upstreamModel.startsWith("gemini-4-hydrogen")) return;
+
+  const requestedMax = Number(genCfg.maxOutputTokens ?? 0);
+  if (requestedMax > 0) {
+    const capped = Math.min(262144, requestedMax);
+    if (capped < 256) {
+      genCfg.maxOutputTokens = Math.max(256, 32 + Math.max(64, capped));
+      genCfg.thinkingConfig = { thinkingBudget: 32 };
+    } else {
+      genCfg.maxOutputTokens = capped;
+    }
+  }
+  if (genCfg.thinkingConfig && typeof genCfg.thinkingConfig === "object") {
+    delete (genCfg.thinkingConfig as Record<string, unknown>).thinkingLevel;
+  }
+}
+
 export async function executeAntigravityRequest(
   request: ChatCompletionRequest,
   accessToken: string,
@@ -14,56 +76,17 @@ export async function executeAntigravityRequest(
   modelName: string,
   overrideBaseUrl?: string,
   signal?: AbortSignal,
-  egress?: AntigravityEgress
+  egress?: AntigravityEgress,
 ): Promise<Response> {
-  const geminiPayload = formatOpenAIToGemini(request);
   const upstreamModel = normalizeAntigravityModel(modelName);
+  const geminiPayload = formatOpenAIToGemini(request);
+  const genCfg = (geminiPayload.generationConfig ?? {}) as Record<string, unknown>;
 
-  const generationConfig = (geminiPayload.generationConfig || {}) as Record<string, unknown>;
-  if (generationConfig.topK === undefined) generationConfig.topK = 40;
-  if (generationConfig.topP === undefined || generationConfig.topP === 0.95) generationConfig.topP = 1.0;
+  if (genCfg.topK === undefined) genCfg.topK = 40;
+  if (genCfg.topP === undefined || genCfg.topP === 0.95) genCfg.topP = 1.0;
 
-  const isHydrogenSonar =
-    upstreamModel === "gemini-4-hydrogen-sonar" ||
-    upstreamModel === "MODEL_PLACEHOLDER_M578";
-  const isHydrogenEffort =
-    !isHydrogenSonar && upstreamModel.startsWith("gemini-4-hydrogen");
-
-  if (isHydrogenSonar) {
-    const effort = typeof request.reasoning_effort === "string" ? request.reasoning_effort.trim().toLowerCase() : "";
-    let budget = effort === "high" ? 1024 : effort === "medium" ? 256 : 32;
-    const reqMax = Math.min(65536, Number(generationConfig.maxOutputTokens ?? 0));
-    if (reqMax >= 128) {
-      generationConfig.maxOutputTokens = reqMax;
-      budget = Math.max(32, Math.min(budget, Math.floor(reqMax / 2)));
-    } else {
-      budget = 32;
-      generationConfig.maxOutputTokens = Math.max(128, 32 + Math.max(64, reqMax));
-    }
-    generationConfig.thinkingConfig = { thinkingBudget: budget };
-    geminiPayload.labels = {
-      used_claude: "false",
-      used_claude_conservative: "false",
-      used_non_gemini_model: "false",
-      model_enum: "MODEL_PLACEHOLDER_M578",
-    };
-  } else if (isHydrogenEffort) {
-    const reqMax = Number(generationConfig.maxOutputTokens ?? 0);
-    if (reqMax > 0) {
-      const capped = Math.min(262144, reqMax);
-      if (capped < 256) {
-        generationConfig.maxOutputTokens = Math.max(256, 32 + Math.max(64, capped));
-        generationConfig.thinkingConfig = { thinkingBudget: 32 };
-      } else {
-        generationConfig.maxOutputTokens = capped;
-      }
-    }
-    if (generationConfig.thinkingConfig && typeof generationConfig.thinkingConfig === "object") {
-      delete (generationConfig.thinkingConfig as Record<string, unknown>).thinkingLevel;
-    }
-  }
-
-  geminiPayload.generationConfig = generationConfig;
+  applyHydrogenOverrides(upstreamModel, request, geminiPayload, genCfg);
+  geminiPayload.generationConfig = genCfg;
 
   const fingerprint = await buildAntigravityFingerprint({
     payload: geminiPayload,
@@ -71,11 +94,13 @@ export async function executeAntigravityRequest(
     model: upstreamModel,
   });
 
-  const isStream = request.stream ?? false;
-  const runtimeBaseUrl = (overrideBaseUrl || ANTIGRAVITY_PUBLIC_CONFIG.runtimeBaseUrl).replace(/\/+$/, "");
-  const endpoint = isStream
-    ? runtimeBaseUrl + ANTIGRAVITY_PUBLIC_CONFIG.streamGenerateContentPath
-    : runtimeBaseUrl + ANTIGRAVITY_PUBLIC_CONFIG.generateContentPath;
+  const streaming = Boolean(request.stream);
+  const baseUrl = stripTrailingSlashes(overrideBaseUrl || ANTIGRAVITY_PUBLIC_CONFIG.runtimeBaseUrl);
+  const endpoint =
+    baseUrl +
+    (streaming
+      ? ANTIGRAVITY_PUBLIC_CONFIG.streamGenerateContentPath
+      : ANTIGRAVITY_PUBLIC_CONFIG.generateContentPath);
 
   const envelope: Record<string, unknown> = {
     model: upstreamModel,
@@ -90,107 +115,46 @@ export async function executeAntigravityRequest(
     headers: {
       Authorization: `Bearer ${accessToken}`,
       "Content-Type": "application/json",
-      Accept: isStream ? "text/event-stream" : "application/json",
+      Accept: streaming ? "text/event-stream" : "application/json",
       "User-Agent": ANTIGRAVITY_PUBLIC_CONFIG.userAgent,
     },
     body: JSON.stringify(envelope),
     signal,
   };
 
-  const upstreamRes = egress
-    ? await antigravityFetch(endpoint, init, egress)
-    : await fetch(endpoint, init);
+  const upstreamRes = egress ? await antigravityFetch(endpoint, init, egress) : await fetch(endpoint, init);
 
   if (!upstreamRes.ok) {
     const errText = await upstreamRes.text();
-    return new Response(
-      JSON.stringify({
+    return Response.json(
+      {
         error: {
           message: `Antigravity Upstream Error (${upstreamRes.status}): ${errText}`,
           type: "upstream_error",
           status: upstreamRes.status,
         },
-      }),
-      { status: upstreamRes.status, headers: { "Content-Type": "application/json" } }
+      },
+      { status: upstreamRes.status },
     );
   }
 
-  if (!isStream) {
-    const rawData = (await upstreamRes.json()) as any;
-    const contentData = rawData.response || rawData;
-    const openAIRes = formatGeminiToOpenAI(contentData, modelName);
-    return new Response(JSON.stringify(openAIRes), {
-      headers: { "Content-Type": "application/json" },
-    });
+  if (!streaming) {
+    const raw = (await upstreamRes.json()) as Record<string, unknown>;
+    const normalized = formatGeminiToOpenAI(raw.response ?? raw, modelName);
+    return Response.json(normalized);
   }
 
-  const { readable, writable } = new TransformStream();
-  const writer = writable.getWriter();
-  const encoder = new TextEncoder();
-  const decoder = new TextDecoder();
-
-  const reader = upstreamRes.body?.getReader();
-  if (!reader) {
+  if (!upstreamRes.body) {
     return new Response("Missing upstream response body", { status: 500 });
   }
 
-  (async () => {
-    let buffer = "";
-    try {
-      while (true) {
-        const { done, value } = await reader.read();
-        if (done) break;
-
-        buffer += decoder.decode(value, { stream: true });
-        const lines = buffer.split("\n");
-        buffer = lines.pop() || "";
-
-        for (const line of lines) {
-          const trimmed = line.trim();
-          if (!trimmed || trimmed.startsWith(":") || !trimmed.startsWith("data:")) continue;
-
-          const dataStr = trimmed.replace(/^data:\s*/, "");
-          if (dataStr === "[DONE]") {
-            await writer.write(encoder.encode("data: [DONE]\n\n"));
-            continue;
-          }
-
-          try {
-            const parsed = JSON.parse(dataStr);
-            const chunkCandidate = parsed.response || parsed;
-            const openAiSSE = formatGeminiSSEChunkToOpenAI(chunkCandidate, modelName);
-            if (openAiSSE) {
-              await writer.write(encoder.encode(openAiSSE));
-            }
-          } catch {}
-        }
-      }
-
-      await writer.write(encoder.encode("data: [DONE]\n\n"));
-      await writer.close();
-    } catch (err) {
-      console.error("Antigravity streaming error:", err);
-      try {
-        await writer.abort(err);
-      } catch {}
-    }
-  })();
-
-  return new Response(readable, {
-    headers: {
-      "Content-Type": "text/event-stream",
-      "Cache-Control": "no-cache",
-      Connection: "keep-alive",
-    },
-  });
+  return new Response(
+    upstreamRes.body.pipeThrough(createGeminiToOpenAISseStream(modelName, true)),
+    { headers: { ...SSE_RESPONSE_HEADERS } },
+  );
 }
 
 export function normalizeAntigravityModel(modelName: string): string {
-  const clean = (modelName || "")
-    .replace(/^agy\//, "")
-    .replace(/^antigravity\//, "")
-    .trim();
-
-  if (clean === "gemini-4-hydrogen") return "gemini-4-hydrogen-high";
-  return clean;
+  const slug = (modelName || "").replace(AGY_PREFIX_RE, "").trim();
+  return slug === "gemini-4-hydrogen" ? "gemini-4-hydrogen-high" : slug;
 }

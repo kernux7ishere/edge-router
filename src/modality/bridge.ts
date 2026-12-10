@@ -1,5 +1,6 @@
-import { getAdminConfigShared } from "@/admin/store";
-import type { AdminConfig } from "@/admin/store";
+// Visual modality bridge: transcribes attached images for text-only target models via Gemini Flash.
+
+import { getAdminConfigShared, type AdminConfig } from "@/admin/store";
 import type { AuthPrincipal } from "@/admin/auth";
 import { executeOpenAICompatible } from "@/adapters/openai-compatible";
 import { selectActiveCredential } from "@/routing/keyPool";
@@ -7,117 +8,44 @@ import { authorizeApiRequest, recordRequestUsage } from "@/routing/cascade";
 import type { ChatCompletionRequest, ChatMessage, ChatMessageContentPart } from "@/types/openai";
 import type { EnvBindings } from "@/types/provider";
 
-/** Vision model the bridge calls (unchanged default, QA-ROUND3 P1-A5). */
-const VISION_MODEL = "gemini-2.5-flash";
+const BRIDGE_VISION_MODEL = "gemini-2.5-flash";
+const NATIVE_VISION_RE = /gemini|claude|gpt|antigravity/;
 
-/**
- * Detects image parts when targeting a text-only model and transcribes them
- * via Gemini Flash before forwarding the prompt.
- */
-export interface ModalityBridgeOptions {
-  /**
-   * Caller identity: the vision call runs on the admin's Gemini key, so it is
-   * charged to (and gated by) the requesting key instead of staying invisible
-   * (QA-ROUND3 P1-A5).
-   */
+export type ModalityBridgeOptions = {
   principal?: AuthPrincipal | null;
   ctx?: ExecutionContext;
   adminConfig?: AdminConfig | null;
-}
+};
 
-/**
- * The bridge throws `ModalityGateError` when the caller may not use the vision
- * model; the chat handler turns it into a 403.
- */
 export class ModalityGateError extends Error {
   constructor(public readonly response: Response) {
     super("modality bridge refused");
+    this.name = "ModalityGateError";
   }
 }
 
-export async function applyModalityBridge(
-  request: ChatCompletionRequest,
-  env: EnvBindings,
-  options: ModalityBridgeOptions = {},
-): Promise<ChatCompletionRequest> {
-  // `model` can be absent on a malformed request: treat it as "not vision".
-  const model = request.model || "";
-  const isVisionCapable =
-    model.includes("gemini") ||
-    model.includes("claude") ||
-    model.includes("gpt") ||
-    model.includes("antigravity");
-
-  if (isVisionCapable) return request;
-
-  let hasImages = false;
-  for (const msg of request.messages) {
-    if (Array.isArray(msg.content)) {
-      if (msg.content.some((p) => p.type === "image_url")) {
-        hasImages = true;
-        break;
-      }
+function requestContainsImages(messages: readonly ChatMessage[]): boolean {
+  for (let i = 0; i < messages.length; i++) {
+    const content = messages[i].content;
+    if (!Array.isArray(content)) continue;
+    for (let j = 0; j < content.length; j++) {
+      if (content[j].type === "image_url") return true;
     }
   }
-
-  if (!hasImages) return request;
-
-  console.log(`[Modality Bridge] Image detected for text-only model (${model}). Running visual transcription...`);
-
-  const updatedMessages: ChatMessage[] = [];
-
-  for (const msg of request.messages) {
-    if (!Array.isArray(msg.content)) {
-      updatedMessages.push(msg);
-      continue;
-    }
-
-    const newParts: ChatMessageContentPart[] = [];
-
-    for (const part of msg.content) {
-      if (part.type === "text") {
-        newParts.push(part);
-      } else if (part.type === "image_url") {
-        try {
-          const description = await describeImageWithVision(part.image_url.url, env, options);
-          newParts.push({
-            type: "text",
-            text: `\n[Modality Bridge - Attached Image Description]:\n${description}\n`,
-          });
-        } catch (err) {
-          // A refused vision call must reach the client as 403, not as a
-          // placeholder "transcription failed" note (P1-A5).
-          if (err instanceof ModalityGateError) throw err;
-          console.error("Modality bridge error:", err);
-          newParts.push({
-            type: "text",
-            text: "\n[User attached an image - visual transcription failed]\n",
-          });
-        }
-      }
-    }
-
-    updatedMessages.push({ ...msg, content: newParts });
-  }
-
-  return {
-    ...request,
-    messages: updatedMessages,
-  };
+  return false;
 }
 
-async function describeImageWithVision(
+async function transcribeImage(
   imageUrl: string,
   env: EnvBindings,
-  options: ModalityBridgeOptions = {},
+  adminCfg: AdminConfig | null,
+  options: ModalityBridgeOptions,
 ): Promise<string> {
   const { principal, ctx } = options;
+
   if (principal) {
-    // The vision model is paid on the admin's key: a restricted key must be
-    // allowed to use it, and it counts against RPM/budget like any call.
-    const adminCfg = options.adminConfig ?? (await getAdminConfigShared(env).catch(() => null));
     const refused = await authorizeApiRequest(
-      { model: `gemini/${VISION_MODEL}` },
+      { model: `gemini/${BRIDGE_VISION_MODEL}` },
       env,
       adminCfg as AdminConfig,
       principal,
@@ -125,12 +53,12 @@ async function describeImageWithVision(
     );
     if (refused) throw new ModalityGateError(refused);
   }
-  const credential = await selectActiveCredential(env, "gemini");
-  const geminiKey = credential.apiKey;
-  if (!geminiKey) return "Image attached (no Gemini API key available for visual description).";
 
-  const visionReq: ChatCompletionRequest = {
-    model: VISION_MODEL,
+  const { apiKey } = await selectActiveCredential(env, "gemini");
+  if (!apiKey) return "Image attached (no Gemini API key available for visual description).";
+
+  const visionPrompt: ChatCompletionRequest = {
+    model: BRIDGE_VISION_MODEL,
     messages: [
       {
         role: "user",
@@ -139,10 +67,7 @@ async function describeImageWithVision(
             type: "text",
             text: "Describe this image clearly, highlighting any text, tables, charts, code, or developer-relevant details.",
           },
-          {
-            type: "image_url",
-            image_url: { url: imageUrl },
-          },
+          { type: "image_url", image_url: { url: imageUrl } },
         ],
       },
     ],
@@ -150,25 +75,23 @@ async function describeImageWithVision(
     stream: false,
   };
 
-  const adminCfg = options.adminConfig ?? (await getAdminConfigShared(env).catch(() => null));
   const res = await executeOpenAICompatible(
-    visionReq,
+    visionPrompt,
     "gemini",
-    geminiKey,
-    VISION_MODEL,
+    apiKey,
+    BRIDGE_VISION_MODEL,
     undefined,
     undefined,
     undefined,
-    adminCfg?.providerProxyUrls?.["gemini"],
+    adminCfg?.providerProxyUrls?.gemini,
     undefined,
     undefined,
-    env
+    env,
   );
   if (!res.ok) return "Unable to transcribe image.";
 
-  const data = (await res.json()) as any;
-  // Charge the caller for the vision tokens (the admin's key paid for them).
-  const usage = data?.usage as { prompt_tokens?: number; completion_tokens?: number } | undefined;
+  const payload = (await res.json()) as any;
+  const usage = payload?.usage as { prompt_tokens?: number; completion_tokens?: number } | undefined;
   if (principal && usage) {
     recordRequestUsage(
       env,
@@ -177,8 +100,58 @@ async function describeImageWithVision(
       Number(usage.prompt_tokens) || 0,
       Number(usage.completion_tokens) || 0,
       ctx,
-      options.adminConfig ?? undefined,
+      adminCfg ?? undefined,
     );
   }
-  return data.choices?.[0]?.message?.content || "Image analyzed.";
+
+  return payload?.choices?.[0]?.message?.content || "Image analyzed.";
+}
+
+export async function applyModalityBridge(
+  request: ChatCompletionRequest,
+  env: EnvBindings,
+  options: ModalityBridgeOptions = {},
+): Promise<ChatCompletionRequest> {
+  const targetModel = request.model || "";
+  if (NATIVE_VISION_RE.test(targetModel) || !requestContainsImages(request.messages)) {
+    return request;
+  }
+
+  // Load admin config at most once across all image parts in this request.
+  const adminCfg = options.adminConfig ?? (await getAdminConfigShared(env).catch(() => null));
+  const rewritten: ChatMessage[] = new Array(request.messages.length);
+
+  for (let i = 0; i < request.messages.length; i++) {
+    const msg = request.messages[i];
+    if (!Array.isArray(msg.content)) {
+      rewritten[i] = msg;
+      continue;
+    }
+
+    const parts: ChatMessageContentPart[] = [];
+    for (let j = 0; j < msg.content.length; j++) {
+      const part = msg.content[j];
+      if (part.type === "text") {
+        parts.push(part);
+      } else if (part.type === "image_url") {
+        try {
+          const caption = await transcribeImage(part.image_url.url, env, adminCfg, options);
+          parts.push({
+            type: "text",
+            text: `\n[Modality Bridge - Attached Image Description]:\n${caption}\n`,
+          });
+        } catch (err) {
+          if (err instanceof ModalityGateError) throw err;
+          console.error("[EdgeRouter ModalityBridge] Vision error:", err);
+          parts.push({
+            type: "text",
+            text: "\n[User attached an image - visual transcription failed]\n",
+          });
+        }
+      }
+    }
+    rewritten[i] = { ...msg, content: parts };
+  }
+
+  return { ...request, messages: rewritten };
 }

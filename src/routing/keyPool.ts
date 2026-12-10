@@ -1,206 +1,240 @@
+// Credential pool selection, rotation strategies, and SHA-256 keyed cooldown management.
+
 import type { EnvBindings } from "@/types/provider";
 import { getStoredProviderCredentials, onCredentialsChanged } from "@/admin/store";
 import type { ProviderCredential, KeyStrategy } from "@/admin/store";
 import { normalizeProviderId } from "@/config/providerAliases";
 
-const keyRotationIndex: Record<string, number> = {};
-const keyCooldowns: Map<string, number> = new Map();
-const KV_COOLDOWN_PREFIX = "cooldown:";
-/** Short per-KV negative cache for healthy keys (avoids 2 KV reads per request). */
-const HEALTHY_KEY_CACHE_MS = 5_000;
-const healthyCooldownByKv = new WeakMap<object, Map<string, number>>();
-const knownHealthyCooldownMaps = new Set<Map<string, number>>();
-const textEncoder = new TextEncoder();
+const COOLDOWN_KV_PREFIX = "cooldown:";
+const MODEL_BLOCK_KV_PREFIX = "cooldown_model:";
+const HEALTHY_NEGATIVE_TTL_MS = 5_000;
+const CRED_CACHE_TTL_MS = 1_000;
+const MAX_MODEL_BLOCK_SEC = 15 * 60;
+const MAX_DIGEST_CACHE = 1024;
+const KV_DELETE_BATCH = 100;
+
+const ENCODER = new TextEncoder();
+const HEX_TABLE: readonly string[] = Array.from({ length: 256 }, (_, i) =>
+  i.toString(16).padStart(2, "0"),
+);
+
+const rotationCursors = new Map<string, number>();
+const keyCooldowns = new Map<string, number>();
+const modelCooldowns = new Map<string, number>();
+const usageTallies = new Map<string, number>();
+const digestMemo = new Map<string, string>();
+
+// Ownership indices used to scope cooldown flushes when a provider's keys are updated.
+const trackedKeys = new Map<string, string>(); // raw apiKey -> normalized providerId ("" = unknown)
+const trackedModelBlocks = new Map<string, string>(); // "<digest>:<model>" -> normalized providerId
+const observedEnvs = new Set<EnvBindings>();
+
+const healthyCacheByKv = new WeakMap<object, Map<string, number>>();
+const allHealthyCaches = new Set<Map<string, number>>();
+const credCacheByEnv = new WeakMap<object, Map<string, { list: ProviderCredential[]; at: number }>>();
+const allCredCaches = new Set<Map<string, { list: ProviderCredential[]; at: number }>>();
+
+let pendingCooldownFlush: Promise<void> = Promise.resolve();
 
 function healthyCacheFor(kv: KVNamespace): Map<string, number> {
-  let map = healthyCooldownByKv.get(kv as unknown as object);
+  const ref = kv as unknown as object;
+  let map = healthyCacheByKv.get(ref);
   if (!map) {
     map = new Map();
-    healthyCooldownByKv.set(kv as unknown as object, map);
-    knownHealthyCooldownMaps.add(map);
+    healthyCacheByKv.set(ref, map);
+    allHealthyCaches.add(map);
   }
   return map;
 }
 
-// Key cooldowns are stored under a SHA-256 digest of the API key, never under
-// the raw key: KV listings (and anything that dumps the namespace) must not
-// leak secrets. `providerId` on each entry scopes the credential-change clear.
-const markedKeys = new Map<string, string>(); // apiKey -> providerId ("" = unknown)
-const markedModelIds = new Map<string, string>(); // `<digest>:<model>` -> providerId
-/** Stores seen by a cooldown write, so the change hook can reach their KV. */
-const knownCooldownEnvs = new Set<EnvBindings>();
-
-function environmentCredentials(env: EnvBindings, providerId: string): ProviderCredential[] {
-  const normId = normalizeProviderId(providerId);
-  const e = env as any;
-  const envKeyMap: Record<string, string | undefined> = {
-    alibaba: env.ALIBABA_API_KEYS || e.ALIBABA_API_KEY || e.DASHSCOPE_API_KEY,
-    gemini: env.GEMINI_API_KEYS || e.GEMINI_API_KEY,
-    groq: env.GROQ_API_KEYS || e.GROQ_API_KEY,
-    cerebras: env.CEREBRAS_API_KEYS || e.CEREBRAS_API_KEY,
-    sambanova: env.SAMBANOVA_API_KEYS || e.SAMBANOVA_API_KEY,
-    mistral: env.MISTRAL_API_KEYS || e.MISTRAL_API_KEY,
-    openrouter: env.OPENROUTER_API_KEYS || e.OPENROUTER_API_KEY,
-    deepseek: env.DEEPSEEK_API_KEYS || e.DEEPSEEK_API_KEY,
-    pollinations: env.POLLINATIONS_API_KEYS || e.POLLINATIONS_API_KEY,
-    tavily: env.TAVILY_API_KEYS || e.TAVILY_API_KEY,
-    serper: env.SERPER_API_KEYS || e.SERPER_API_KEY,
-    firecrawl: env.FIRECRAWL_API_KEYS || env.FIRECRAWL_API_KEY,
-    exa: e.EXA_API_KEY,
-    "jina-reader": e.JINA_API_KEY || e.JINA_READER_API_KEY,
-    nvidia: e.NVIDIA_API_KEYS || e.NVIDIA_API_KEY,
-  };
-
-  let raw = envKeyMap[normId] || envKeyMap[providerId];
-  if (!raw) {
-    const cleanId = normId.toUpperCase().replace(/[^A-Z0-9]/g, "_");
-    raw = e[cleanId + "_API_KEYS"] || e[cleanId + "_API_KEY"] || e[cleanId + "_KEY"];
+function credCacheFor(env: EnvBindings): Map<string, { list: ProviderCredential[]; at: number }> {
+  const ref = env as unknown as object;
+  let map = credCacheByEnv.get(ref);
+  if (!map) {
+    map = new Map();
+    credCacheByEnv.set(ref, map);
+    allCredCaches.add(map);
   }
-
-  return (raw || "")
-    .split(",")
-    .map((apiKey) => apiKey.trim())
-    .filter(Boolean)
-    .map((apiKey) => ({ apiKey }));
+  return map;
 }
 
-// Very short TTL cache: credentials are read multiple times per request (each
-// cascade attempt) and each read costs a KV get + JSON parse + sort.
-// Scoped per `env` (WeakMap) so distinct bindings never share entries — this
-// matters for tests and any multi-env isolate.
-//
-// Also kept below the model-disabled cooldown (`markKeyModelUnavailable`): a
-// cached, still-enabled key would otherwise be re-selected for the same model
-// as soon as the short TTL lapsed, while its KV block is still active.
-const CRED_CACHE_TTL_MS = 1_000;
-const credCaches = new WeakMap<object, Map<string, { data: ProviderCredential[]; ts: number }>>();
-// Track caches so provider-scoped invalidation can reach all of them.
-const knownCredCaches = new Set<Map<string, { data: ProviderCredential[]; ts: number }>>();
+const ENV_KEY_ALIASES: Record<string, readonly string[]> = {
+  alibaba: ["ALIBABA_API_KEYS", "ALIBABA_API_KEY", "DASHSCOPE_API_KEY"],
+  gemini: ["GEMINI_API_KEYS", "GEMINI_API_KEY"],
+  groq: ["GROQ_API_KEYS", "GROQ_API_KEY"],
+  cerebras: ["CEREBRAS_API_KEYS", "CEREBRAS_API_KEY"],
+  sambanova: ["SAMBANOVA_API_KEYS", "SAMBANOVA_API_KEY"],
+  mistral: ["MISTRAL_API_KEYS", "MISTRAL_API_KEY"],
+  openrouter: ["OPENROUTER_API_KEYS", "OPENROUTER_API_KEY"],
+  deepseek: ["DEEPSEEK_API_KEYS", "DEEPSEEK_API_KEY"],
+  pollinations: ["POLLINATIONS_API_KEYS", "POLLINATIONS_API_KEY"],
+  tavily: ["TAVILY_API_KEYS", "TAVILY_API_KEY"],
+  serper: ["SERPER_API_KEYS", "SERPER_API_KEY"],
+  firecrawl: ["FIRECRAWL_API_KEYS", "FIRECRAWL_API_KEY"],
+  exa: ["EXA_API_KEY"],
+  "jina-reader": ["JINA_API_KEY", "JINA_READER_API_KEY"],
+  nvidia: ["NVIDIA_API_KEYS", "NVIDIA_API_KEY"],
+};
 
-function credCacheFor(env: EnvBindings): Map<string, { data: ProviderCredential[]; ts: number }> {
-  let m = credCaches.get(env as unknown as object);
-  if (!m) {
-  m = new Map();
-  credCaches.set(env as unknown as object, m);
-  knownCredCaches.add(m);
+function readEnvFallbackKeys(env: EnvBindings, providerId: string): ProviderCredential[] {
+  const canonical = normalizeProviderId(providerId);
+  const bag = env as Record<string, unknown>;
+  const candidates = ENV_KEY_ALIASES[canonical] ?? ENV_KEY_ALIASES[providerId];
+
+  let raw = "";
+  if (candidates) {
+    for (let i = 0; i < candidates.length; i++) {
+      const val = bag[candidates[i]];
+      if (typeof val === "string" && val.length > 0) {
+        raw = val;
+        break;
+      }
+    }
   }
-  return m;
+  if (!raw) {
+    const stem = canonical.toUpperCase().replace(/[^A-Z0-9]/g, "_");
+    const dynamic = bag[`${stem}_API_KEYS`] ?? bag[`${stem}_API_KEY`] ?? bag[`${stem}_KEY`];
+    if (typeof dynamic === "string") raw = dynamic;
+  }
+  if (!raw) return [];
+
+  const result: ProviderCredential[] = [];
+  for (const part of raw.split(",")) {
+    const apiKey = part.trim();
+    if (apiKey) result.push({ apiKey });
+  }
+  return result;
+}
+
+async function digestApiKey(apiKey: string): Promise<string> {
+  const hit = digestMemo.get(apiKey);
+  if (hit !== undefined) return hit;
+
+  const bytes = new Uint8Array(await crypto.subtle.digest("SHA-256", ENCODER.encode(apiKey)));
+  let hex = "";
+  for (let i = 0; i < 12; i++) hex += HEX_TABLE[bytes[i]];
+
+  if (digestMemo.size >= MAX_DIGEST_CACHE) digestMemo.clear();
+  digestMemo.set(apiKey, hex);
+  return hex;
+}
+
+async function formatKeyModelId(apiKey: string, model: string): Promise<string> {
+  return `${await digestApiKey(apiKey)}:${model}`;
 }
 
 export function invalidateCredentialCache(providerId?: string): void {
-  // Provider-scoped invalidation is applied to every known env cache.
   if (providerId) {
-  const id = normalizeProviderId(providerId);
-  for (const m of knownCredCaches) m.delete(id);
-  return;
+    const canonical = normalizeProviderId(providerId);
+    for (const map of allCredCaches) map.delete(canonical);
+    return;
   }
-  for (const m of knownCredCaches) m.clear();
-  for (const m of knownHealthyCooldownMaps) m.clear();
-  keyUsageCounts.clear();
+  for (const map of allCredCaches) map.clear();
+  for (const map of allHealthyCaches) map.clear();
+  usageTallies.clear();
 }
 
-// Drop cached credentials the moment keys are written in this isolate, and
-// clear the cooldowns of every key marked by any store we saw: a credential
-// that was just fixed or re-enabled must be usable immediately, not after the
-// old block lapses (the admin write does not say which keys changed).
 onCredentialsChanged((providerId) => {
   invalidateCredentialCache(providerId);
-  // The listener is sync; the deletions run in the background but stay
-  // awaitable (tests, `__resetKeyPoolStateForTests`).
-  const envs = Array.from(knownCooldownEnvs);
-  const previous = cooldownClears;
-  cooldownClears = Promise.all([
-    previous.catch(() => {}),
+  const envs = Array.from(observedEnvs);
+  const prev = pendingCooldownFlush;
+  pendingCooldownFlush = Promise.all([
+    prev.catch(() => {}),
     ...envs.map((env) => clearKeyCooldowns(env, providerId).catch(() => {})),
   ]).then(() => {});
 });
-let cooldownClears: Promise<void> = Promise.resolve();
 
-/**
- * Drops cooldowns / model blocks for **one provider** (or every provider when
- * `providerId` is omitted) — in memory and in KV (`cooldown:<digest>`,
- * `cooldown_model:<digest>:<model>`). Called when that provider's credentials
- * change, so a fixed or re-enabled key is usable immediately while other
- * providers keep their cooldowns (a credential change on provider A must not
- * un-cool provider B's rate-limited keys).
- */
 export async function clearKeyCooldowns(env?: EnvBindings, providerId?: string): Promise<void> {
-  // An unknown owner ("") is cleared too: on any credential change we cannot
-  // tell which provider it belonged to, so it must not survive as a stale block.
-  const wanted = providerId ? normalizeProviderId(providerId) : null;
-  const removeIf = (map: Map<string, string>): string[] => {
-    const ids: string[] = [];
-    for (const [id, owner] of map) {
-      if (wanted && owner !== wanted && owner !== "") continue;
-      ids.push(id);
-      map.delete(id);
+  const scope = providerId ? normalizeProviderId(providerId) : null;
+
+  const drainMatching = (index: Map<string, string>): string[] => {
+    const removed: string[] = [];
+    for (const [id, owner] of index) {
+      if (scope && owner !== scope && owner !== "") continue;
+      removed.push(id);
+      index.delete(id);
     }
-    return ids;
+    return removed;
   };
-  const apiKeys = removeIf(markedKeys);
-  const modelIds = removeIf(markedModelIds);
-  // In-memory entries are keyed by the digest id too; drop their expiry now.
-  for (const id of modelIds) keyModelBlocks.delete(id);
-  if (!wanted) {
+
+  const flushedApiKeys = drainMatching(trackedKeys);
+  const flushedModelIds = drainMatching(trackedModelBlocks);
+
+  for (const id of flushedModelIds) modelCooldowns.delete(id);
+
+  const flushedDigests: string[] = [];
+  if (!scope) {
     keyCooldowns.clear();
-    keyModelBlocks.clear();
+    modelCooldowns.clear();
+    for (const apiKey of flushedApiKeys) flushedDigests.push(await digestApiKey(apiKey));
   } else {
-    for (const apiKey of apiKeys) {
-      keyCooldowns.delete(await keyDigest(apiKey));
+    for (const apiKey of flushedApiKeys) {
+      const digest = await digestApiKey(apiKey);
+      flushedDigests.push(digest);
+      keyCooldowns.delete(digest);
     }
   }
+
   const kv = env?.OMNI_CACHE;
   if (!kv) return;
-  const keys: string[] = [];
-  for (const apiKey of apiKeys) keys.push(KV_COOLDOWN_PREFIX + (await keyDigest(apiKey)));
-  for (const id of modelIds) keys.push(KV_MODEL_BLOCK_PREFIX + id);
-  // One batched delete per namespace call instead of N round-trips.
-  const batch = 100;
-  for (let i = 0; i < keys.length; i += batch) {
-    await Promise.all(keys.slice(i, i + batch).map((key) => kv.delete(key).catch(() => {})));
+
+  const kvKeys: string[] = [
+    ...flushedDigests.map((d) => COOLDOWN_KV_PREFIX + d),
+    ...flushedModelIds.map((id) => MODEL_BLOCK_KV_PREFIX + id),
+  ];
+
+  for (let i = 0; i < kvKeys.length; i += KV_DELETE_BATCH) {
+    const slice = kvKeys.slice(i, i + KV_DELETE_BATCH);
+    await Promise.all(slice.map((k) => kv.delete(k).catch(() => {})));
   }
 }
 
-/**
- * Test helper: the KV cooldown key of an API key (`cooldown:<digest>`) and of
- * one of its model blocks (`cooldown_model:<digest>:<model>`). Exposes only the
- * digest, never the key itself.
- */
 export async function __cooldownKeysForTests(
   apiKey: string,
   model?: string,
 ): Promise<{ cooldownKey: string; modelKey?: string }> {
-  const digest = await keyDigest(apiKey);
+  const digest = await digestApiKey(apiKey);
   return {
-    cooldownKey: KV_COOLDOWN_PREFIX + digest,
-    ...(model ? { modelKey: KV_MODEL_BLOCK_PREFIX + (await keyModelId(apiKey, model)) } : {}),
+    cooldownKey: COOLDOWN_KV_PREFIX + digest,
+    ...(model ? { modelKey: MODEL_BLOCK_KV_PREFIX + (await formatKeyModelId(apiKey, model)) } : {}),
   };
 }
 
-export async function getProviderCredentials(env: EnvBindings, providerId: string): Promise<ProviderCredential[]> {
-  providerId = normalizeProviderId(providerId);
-  const credCache = credCacheFor(env);
-  const cached = credCache.get(providerId);
-  if (cached && Date.now() - cached.ts < CRED_CACHE_TTL_MS) return cached.data;
-  const stored = (await getStoredProviderCredentials(env, providerId)).filter((entry) => entry.enabled !== false);
-  const envCreds = environmentCredentials(env, providerId).map((entry, idx) => ({
-  ...entry,
-  priority: entry.priority ?? idx + 1,
-  enabled: true,
-  }));
-  const all = [...stored, ...envCreds];
+export async function getProviderCredentials(
+  env: EnvBindings,
+  providerId: string,
+): Promise<ProviderCredential[]> {
+  const canonical = normalizeProviderId(providerId);
+  const cache = credCacheFor(env);
+  const now = Date.now();
+  const cached = cache.get(canonical);
+  if (cached && now - cached.at < CRED_CACHE_TTL_MS) return cached.list;
+
+  const stored = await getStoredProviderCredentials(env, canonical);
+  const envCreds = readEnvFallbackKeys(env, canonical);
+
   const seen = new Set<string>();
-  const deduped = all.filter((entry) => {
-  const id = entry.apiKey;
-  if (seen.has(id)) return false;
-  seen.add(id);
-  return true;
-  });
-  const sorted = deduped
-  .map((entry, idx) => ({ entry, idx, priority: entry.priority ?? idx + 1 }))
-  .sort((a, b) => a.priority - b.priority || a.idx - b.idx)
-  .map((item) => item.entry);
-  credCache.set(providerId, { data: sorted, ts: Date.now() });
+  const combined: Array<{ cred: ProviderCredential; order: number; priority: number }> = [];
+
+  for (let i = 0; i < stored.length; i++) {
+    const entry = stored[i];
+    if (entry.enabled === false || seen.has(entry.apiKey)) continue;
+    seen.add(entry.apiKey);
+    combined.push({ cred: entry, order: combined.length, priority: entry.priority ?? combined.length + 1 });
+  }
+
+  for (let i = 0; i < envCreds.length; i++) {
+    const entry = envCreds[i];
+    if (seen.has(entry.apiKey)) continue;
+    seen.add(entry.apiKey);
+    const cred: ProviderCredential = { ...entry, priority: entry.priority ?? i + 1, enabled: true };
+    combined.push({ cred, order: combined.length, priority: cred.priority! });
+  }
+
+  combined.sort((a, b) => a.priority - b.priority || a.order - b.order);
+  const sorted = combined.map((item) => item.cred);
+
+  cache.set(canonical, { list: sorted, at: Date.now() });
   return sorted;
 }
 
@@ -208,104 +242,119 @@ export async function getProviderKeys(env: EnvBindings, providerId: string): Pro
   return (await getProviderCredentials(env, providerId)).map((entry) => entry.apiKey);
 }
 
-async function isKeyCooledDown(env: EnvBindings, apiKey: string): Promise<boolean> {
+async function isBlockedInPool(
+  env: EnvBindings,
+  localMap: Map<string, number>,
+  kvPrefix: string,
+  id: string,
+): Promise<boolean> {
   const now = Date.now();
-  // In-memory + KV entries are keyed by the key digest, never the raw key.
-  const id = await keyDigest(apiKey);
-  const localExpiry = keyCooldowns.get(id);
-  if (localExpiry !== undefined) {
-    if (now < localExpiry) return true;
-    keyCooldowns.delete(id);
+  const localUntil = localMap.get(id);
+  if (localUntil !== undefined) {
+    if (now < localUntil) return true;
+    localMap.delete(id);
   }
-  if (env.OMNI_CACHE) {
-    const healthy = healthyCacheFor(env.OMNI_CACHE);
-    const cacheKey = KV_COOLDOWN_PREFIX + id;
-    const cleanUntil = healthy.get(cacheKey);
-    if (cleanUntil !== undefined && now < cleanUntil) return false;
-    const kvVal = await env.OMNI_CACHE.get(cacheKey);
-    if (kvVal) {
-      const kvExpiry = parseInt(kvVal, 10);
-      if (!isNaN(kvExpiry) && now < kvExpiry) {
-        healthy.delete(cacheKey);
-        keyCooldowns.set(id, kvExpiry);
-        return true;
-      }
+
+  const kv = env.OMNI_CACHE;
+  if (!kv) return false;
+
+  const healthy = healthyCacheFor(kv);
+  const kvKey = kvPrefix + id;
+  const cleanUntil = healthy.get(kvKey);
+  if (cleanUntil !== undefined && now < cleanUntil) return false;
+
+  const raw = await kv.get(kvKey);
+  if (raw) {
+    const expiry = Number.parseInt(raw, 10);
+    if (Number.isFinite(expiry) && now < expiry) {
+      healthy.delete(kvKey);
+      localMap.set(id, expiry);
+      return true;
     }
-    healthy.set(cacheKey, now + HEALTHY_KEY_CACHE_MS);
   }
+
+  healthy.set(kvKey, now + HEALTHY_NEGATIVE_TTL_MS);
   return false;
 }
 
-// Usage counts per apiKey for the "least-used" strategy (per isolate).
-const keyUsageCounts = new Map<string, number>();
-function noteKeyUsage(apiKey: string): void {
-  keyUsageCounts.set(apiKey, (keyUsageCounts.get(apiKey) ?? 0) + 1);
+function bumpUsage(apiKey: string): void {
+  usageTallies.set(apiKey, (usageTallies.get(apiKey) ?? 0) + 1);
 }
 
-/**
- * Orders a flat list of candidate credentials according to the provider's key
- * strategy. "priority" keeps tier order and rotates inside each tier (legacy
- * behaviour); the others balance across every enabled key.
- */
-function orderEntriesForStrategy(
+function rotateSlice<T>(items: readonly T[], rotKey: string, out: T[]): void {
+  const len = items.length;
+  if (len === 0) return;
+  const start = (rotationCursors.get(rotKey) ?? 0) % len;
+  for (let i = 0; i < len; i++) out.push(items[(start + i) % len]);
+  rotationCursors.set(rotKey, (start + 1) % len);
+}
+
+/** Orders already priority-sorted credentials according to the configured key strategy. */
+function orderCredentials(
   entries: ProviderCredential[],
   providerId: string,
   strategy: KeyStrategy,
-  model: string
+  model: string,
 ): ProviderCredential[] {
+  if (entries.length <= 1) return entries;
+
   if (strategy === "priority") {
-  // Tier-major order: sort by priority, round-robin within each tier.
-  const tiers = Array.from(new Set(entries.map((e) => e.priority ?? 1))).sort((a, b) => a - b);
-  const out: ProviderCredential[] = [];
-  for (const tier of tiers) {
-  const tierEntries = entries.filter((e) => (e.priority ?? 1) === tier);
-  const rotKey = `${providerId}:p${tier}:${model}`;
-  const start = keyRotationIndex[rotKey] || 0;
-  for (let i = 0; i < tierEntries.length; i++) out.push(tierEntries[(start + i) % tierEntries.length]);
-  keyRotationIndex[rotKey] = (start + 1) % Math.max(1, tierEntries.length);
-  }
-  return out;
+    // Entries are pre-sorted by priority; group contiguous tiers in one linear pass.
+    const out: ProviderCredential[] = [];
+    let start = 0;
+    while (start < entries.length) {
+      const tier = entries[start].priority ?? 1;
+      let end = start + 1;
+      while (end < entries.length && (entries[end].priority ?? 1) === tier) end++;
+      rotateSlice(entries.slice(start, end), `${providerId}:p${tier}:${model}`, out);
+      start = end;
+    }
+    return out;
   }
 
   if (strategy === "random") {
-  const shuffled = [...entries];
-  for (let i = shuffled.length - 1; i > 0; i--) {
-  const j = Math.floor(Math.random() * (i + 1));
-  [shuffled[i], shuffled[j]] = [shuffled[j], shuffled[i]];
-  }
-  return shuffled;
+    const copy = entries.slice();
+    for (let i = copy.length - 1; i > 0; i--) {
+      const j = Math.floor(Math.random() * (i + 1));
+      const tmp = copy[i];
+      copy[i] = copy[j];
+      copy[j] = tmp;
+    }
+    return copy;
   }
 
   if (strategy === "least-used") {
-  return [...entries].sort((a, b) => (keyUsageCounts.get(a.apiKey) ?? 0) - (keyUsageCounts.get(b.apiKey) ?? 0));
+    return entries
+      .slice()
+      .sort((a, b) => (usageTallies.get(a.apiKey) ?? 0) - (usageTallies.get(b.apiKey) ?? 0));
   }
 
-  // round-robin across all enabled keys (ignores priority tiers)
-  const rotKey = `${providerId}:rr:${model}`;
-  const start = keyRotationIndex[rotKey] || 0;
-  const rotated: ProviderCredential[] = [];
-  for (let i = 0; i < entries.length; i++) rotated.push(entries[(start + i) % entries.length]);
-  keyRotationIndex[rotKey] = (start + 1) % Math.max(1, entries.length);
-  return rotated;
+  // Default: round-robin across all enabled keys regardless of priority tier
+  const out: ProviderCredential[] = [];
+  rotateSlice(entries, `${providerId}:rr:${model}`, out);
+  return out;
 }
 
 export async function selectActiveCredential(
   env: EnvBindings,
   providerId: string,
-  strategy: KeyStrategy = "priority"
+  strategy: KeyStrategy = "priority",
 ): Promise<ProviderCredential> {
-  providerId = normalizeProviderId(providerId);
-  const entries = await getProviderCredentials(env, providerId);
+  const canonical = normalizeProviderId(providerId);
+  const entries = await getProviderCredentials(env, canonical);
   if (entries.length === 0) return { apiKey: "" };
 
-  const ordered = orderEntriesForStrategy(entries, providerId, strategy, "");
-  for (const entry of ordered) {
-  if (!(await isKeyCooledDown(env, entry.apiKey))) {
-  noteKeyUsage(entry.apiKey);
-  return entry;
+  const ordered = orderCredentials(entries, canonical, strategy, "");
+  for (let i = 0; i < ordered.length; i++) {
+    const entry = ordered[i];
+    const digest = await digestApiKey(entry.apiKey);
+    if (!(await isBlockedInPool(env, keyCooldowns, COOLDOWN_KV_PREFIX, digest))) {
+      bumpUsage(entry.apiKey);
+      return entry;
+    }
   }
-  }
-  console.warn("[EdgeRouter KeyPool] All keys for provider " + providerId + " are in cooldown. Falling back to first.");
+
+  console.warn(`[EdgeRouter KeyPool] All keys for ${canonical} are cooled down; falling back to first.`);
   return entries[0];
 }
 
@@ -320,43 +369,16 @@ export async function markKeyRateLimited(
   providerId?: string,
 ): Promise<void> {
   const expiryMs = Date.now() + cooldownSec * 1000;
-  const id = await keyDigest(apiKey);
-  keyCooldowns.set(id, expiryMs);
-  markedKeys.set(apiKey, providerId ? normalizeProviderId(providerId) : "");
-  knownCooldownEnvs.add(env);
+  const digest = await digestApiKey(apiKey);
+  keyCooldowns.set(digest, expiryMs);
+  trackedKeys.set(apiKey, providerId ? normalizeProviderId(providerId) : "");
+  observedEnvs.add(env);
+
   if (env.OMNI_CACHE) {
-    healthyCacheFor(env.OMNI_CACHE).delete(KV_COOLDOWN_PREFIX + id);
-    await env.OMNI_CACHE.put(KV_COOLDOWN_PREFIX + id, String(expiryMs), { expirationTtl: cooldownSec + 10 });
+    const kvKey = COOLDOWN_KV_PREFIX + digest;
+    healthyCacheFor(env.OMNI_CACHE).delete(kvKey);
+    await env.OMNI_CACHE.put(kvKey, String(expiryMs), { expirationTtl: cooldownSec + 10 });
   }
-}
-
-const KV_MODEL_BLOCK_PREFIX = "cooldown_model:";
-const keyModelBlocks: Map<string, number> = new Map();
-/**
- * A model unavailable on one key is retried at most this long after it fails
- * (was up to 3600 s): quotas reset sooner, and a false block must not hide a
- * working model for an hour.
- */
-const MODEL_BLOCK_MAX_SEC = 15 * 60;
-
-// apiKey -> 12-byte hex prefix. API keys never change, so the SHA-256 digest
-// is computed once per key instead of on every attempt/block check.
-const keyDigestCache = new Map<string, string>();
-const HEX_BYTE = Array.from({ length: 256 }, (_, b) => b.toString(16).padStart(2, "0"));
-
-async function keyDigest(apiKey: string): Promise<string> {
-  const cached = keyDigestCache.get(apiKey);
-  if (cached !== undefined) return cached;
-  const data = textEncoder.encode(apiKey);
-  const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", data));
-  let hex = "";
-  for (let i = 0; i < 12; i++) hex += HEX_BYTE[digest[i]];
-  keyDigestCache.set(apiKey, hex);
-  return hex;
-}
-
-async function keyModelId(apiKey: string, model: string): Promise<string> {
-  return (await keyDigest(apiKey)) + ":" + model;
 }
 
 export async function markKeyModelUnavailable(
@@ -366,85 +388,60 @@ export async function markKeyModelUnavailable(
   cooldownSec: number,
   providerId?: string,
 ): Promise<void> {
-  const sec = Math.max(1, Math.min(cooldownSec, MODEL_BLOCK_MAX_SEC));
-  const id = await keyModelId(apiKey, model);
-  const expiryMs = Date.now() + sec * 1000;
-  keyModelBlocks.set(id, expiryMs);
-  markedKeys.set(apiKey, providerId ? normalizeProviderId(providerId) : "");
-  markedModelIds.set(id, providerId ? normalizeProviderId(providerId) : "");
-  knownCooldownEnvs.add(env);
+  const boundedSec = Math.max(1, Math.min(cooldownSec, MAX_MODEL_BLOCK_SEC));
+  const id = await formatKeyModelId(apiKey, model);
+  const expiryMs = Date.now() + boundedSec * 1000;
+  const owner = providerId ? normalizeProviderId(providerId) : "";
+
+  modelCooldowns.set(id, expiryMs);
+  trackedKeys.set(apiKey, owner);
+  trackedModelBlocks.set(id, owner);
+  observedEnvs.add(env);
+
   if (env.OMNI_CACHE) {
-    healthyCacheFor(env.OMNI_CACHE).delete(KV_MODEL_BLOCK_PREFIX + id);
-    await env.OMNI_CACHE.put(KV_MODEL_BLOCK_PREFIX + id, String(expiryMs), {
-      expirationTtl: Math.min(sec + 10, MODEL_BLOCK_MAX_SEC + 10),
+    const kvKey = MODEL_BLOCK_KV_PREFIX + id;
+    healthyCacheFor(env.OMNI_CACHE).delete(kvKey);
+    await env.OMNI_CACHE.put(kvKey, String(expiryMs), {
+      expirationTtl: Math.min(boundedSec + 10, MAX_MODEL_BLOCK_SEC + 10),
     });
   }
 }
 
-async function isKeyModelBlocked(env: EnvBindings, apiKey: string, model: string): Promise<boolean> {
-  const id = await keyModelId(apiKey, model);
-  const now = Date.now();
-  const local = keyModelBlocks.get(id);
-  if (local !== undefined) {
-    if (now < local) return true;
-    keyModelBlocks.delete(id);
-  }
-  if (env.OMNI_CACHE) {
-    const healthy = healthyCacheFor(env.OMNI_CACHE);
-    const cacheKey = KV_MODEL_BLOCK_PREFIX + id;
-    const cleanUntil = healthy.get(cacheKey);
-    if (cleanUntil !== undefined && now < cleanUntil) return false;
-    const kvVal = await env.OMNI_CACHE.get(cacheKey);
-    const expiry = kvVal ? parseInt(kvVal, 10) : NaN;
-    if (!isNaN(expiry) && now < expiry) {
-      healthy.delete(cacheKey);
-      keyModelBlocks.set(id, expiry);
-      return true;
-    }
-    healthy.set(cacheKey, now + HEALTHY_KEY_CACHE_MS);
-  }
-  return false;
-}
-
-/**
- * Selects a credential for a single cascade attempt.
- * Skips keys already tried in this request, in cooldown, or blocked for the model.
- * Returns null when no usable key remains so the cascade advances to the next candidate.
- */
 export async function selectCredentialForAttempt(
   env: EnvBindings,
   providerId: string,
   model: string,
   tried: Set<string>,
-  strategy: KeyStrategy = "priority"
+  strategy: KeyStrategy = "priority",
 ): Promise<ProviderCredential | null> {
-  providerId = normalizeProviderId(providerId);
-  const entries = await getProviderCredentials(env, providerId);
+  const canonical = normalizeProviderId(providerId);
+  const entries = await getProviderCredentials(env, canonical);
   if (entries.length === 0) return tried.has("") ? null : { apiKey: "" };
 
-  const ordered = orderEntriesForStrategy(entries, providerId, strategy, model);
-  for (const entry of ordered) {
-  if (tried.has(entry.apiKey)) continue;
-  if (await isKeyCooledDown(env, entry.apiKey)) continue;
-  if (await isKeyModelBlocked(env, entry.apiKey, model)) continue;
-  noteKeyUsage(entry.apiKey);
-  return entry;
+  const ordered = orderCredentials(entries, canonical, strategy, model);
+  for (let i = 0; i < ordered.length; i++) {
+    const entry = ordered[i];
+    if (tried.has(entry.apiKey)) continue;
+    const digest = await digestApiKey(entry.apiKey);
+    if (await isBlockedInPool(env, keyCooldowns, COOLDOWN_KV_PREFIX, digest)) continue;
+    if (await isBlockedInPool(env, modelCooldowns, MODEL_BLOCK_KV_PREFIX, `${digest}:${model}`)) continue;
+    bumpUsage(entry.apiKey);
+    return entry;
   }
   return null;
 }
 
-/** Test helper: clears in-memory key pool state. */
 export async function __resetKeyPoolStateForTests(): Promise<void> {
-  await cooldownClears.catch(() => {});
-  for (const k of Object.keys(keyRotationIndex)) delete keyRotationIndex[k];
+  await pendingCooldownFlush.catch(() => {});
+  rotationCursors.clear();
   keyCooldowns.clear();
-  keyModelBlocks.clear();
-  keyDigestCache.clear();
-  for (const m of knownCredCaches) m.clear();
-  for (const m of knownHealthyCooldownMaps) m.clear();
-  keyUsageCounts.clear();
-  markedKeys.clear();
-  markedModelIds.clear();
-  knownCooldownEnvs.clear();
-  cooldownClears = Promise.resolve();
+  modelCooldowns.clear();
+  digestMemo.clear();
+  for (const map of allCredCaches) map.clear();
+  for (const map of allHealthyCaches) map.clear();
+  usageTallies.clear();
+  trackedKeys.clear();
+  trackedModelBlocks.clear();
+  observedEnvs.clear();
+  pendingCooldownFlush = Promise.resolve();
 }

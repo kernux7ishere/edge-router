@@ -1,39 +1,39 @@
+// Google Serper search driver (https://serper.dev).
+
 import type { SearchRequest, SearchResultItem } from "@/types/search";
+import { postSearchJson } from "./http";
 import { clampSearchLimit } from "./providers";
 
-/**
- * Google Serper Search API driver (https://serper.dev).
- */
+const SERPER_ENDPOINT = "https://google.serper.dev/search";
+
+type SerperResponse = {
+  organic?: Array<{ title?: string; link?: string; snippet?: string }>;
+};
+
 export async function searchWithSerper(
   req: SearchRequest,
-  apiKey: string
+  apiKey: string,
 ): Promise<SearchResultItem[]> {
-  const endpoint = "https://google.serper.dev/search";
   const num = clampSearchLimit(req.limit);
+  const data = await postSearchJson<SerperResponse>(
+    SERPER_ENDPOINT,
+    { q: req.query, num },
+    { "X-API-KEY": apiKey.trim() },
+    "Google Serper",
+    true,
+  );
 
-  const res = await fetch(endpoint, {
-    method: "POST",
-    headers: {
-      "X-API-KEY": apiKey.trim(),
-      "Content-Type": "application/json",
-    },
-    body: JSON.stringify({ q: req.query, num }),
-    // A stalled upstream must not hang /v1/search or the admin key check.
-    signal: AbortSignal.timeout(8000),
-  });
-
-  if (!res.ok) {
-    const errText = await res.text();
-    throw new Error(`Google Serper API failed (${res.status}): ${errText}`);
+  const organic = Array.isArray(data.organic) ? data.organic : [];
+  const limit = Math.min(organic.length, num);
+  const out = new Array<SearchResultItem>(limit);
+  for (let i = 0; i < limit; i++) {
+    const item = organic[i];
+    out[i] = {
+      title: item.title || "Google Result",
+      url: item.link || "",
+      content: item.snippet || "",
+      engine: "serper",
+    };
   }
-
-  const json = (await res.json()) as any;
-  const organic = json.organic || [];
-
-  return organic.slice(0, num).map((item: any) => ({
-    title: item.title || "Google Result",
-    url: item.link || "",
-    content: item.snippet || "",
-    engine: "serper",
-  }));
+  return out;
 }
