@@ -128,6 +128,15 @@ export default function ProviderDetailPage({
     took_ms?: number;
     results: Array<{ title: string; url: string; content: string }>;
   } | null>(null);
+  const [fetchUrl, setFetchUrl] = useState("");
+  const [fetchTesting, setFetchTesting] = useState(false);
+  const [fetchResult, setFetchResult] = useState<{
+    provider: string;
+    took_ms?: number;
+    title: string;
+    url: string;
+    content: string;
+  } | null>(null);
   const [copiedModel, setCopiedModel] = useState("");
   const [batchToggling, setBatchToggling] = useState(false);
 
@@ -958,31 +967,6 @@ export default function ProviderDetailPage({
     }
   };
 
-  const activeSearchEngine = searchConfig?.activeProvider || "auto";
-  // `isSearchProvider` / `provider` are derived further down; keep this a
-  // plain comparison so it can be declared before them.
-  const isThisSearchActive = Boolean(provider) && activeSearchEngine === provider!.id;
-  // A search engine that needs a key but has no enabled connection (and no
-  // environment key) cannot serve a request, so it must not be activatable.
-  const searchNeedsConnection = Boolean(provider) &&
-    provider!.requiresKey !== false &&
-    !provider!.hasEnvKey &&
-    enabledCredentials(provider!.credentials).length === 0;
-
-  const handleMakeActiveSearch = async () => {
-    if (!provider) return;
-    try {
-      await apiFetch("/api/admin/search", {
-        method: "POST",
-        body: JSON.stringify({ activeProvider: provider.id }),
-      });
-      await loadSearchConfig();
-      notify("success", `${provider.name} is now the active search engine`);
-    } catch (err: any) {
-      notify("error", err.message || "Failed to activate search engine");
-    }
-  };
-
   const handleTestSearch = async () => {
     if (!provider || !searchQuery.trim()) return;
     setSearchTesting(true);
@@ -1007,6 +991,40 @@ export default function ProviderDetailPage({
   const handleClearSearchTest = () => {
     setSearchQuery("");
     setSearchResult(null);
+  };
+
+  const handleTestFetch = async () => {
+    if (!provider || !fetchUrl.trim()) return;
+    setFetchTesting(true);
+    try {
+      const res = await apiFetch<{
+        ok: boolean;
+        provider: string;
+        took_ms?: number;
+        title: string;
+        url: string;
+        content: string;
+      }>("/api/admin/fetch/test", {
+        method: "POST",
+        body: JSON.stringify({ url: fetchUrl.trim(), provider: provider.id }),
+      });
+      setFetchResult({
+        provider: res.provider,
+        took_ms: res.took_ms,
+        title: res.title,
+        url: res.url,
+        content: res.content,
+      });
+    } catch (err: any) {
+      notify("error", err.message || "Fetch test failed");
+    } finally {
+      setFetchTesting(false);
+    }
+  };
+
+  const handleClearFetchTest = () => {
+    setFetchUrl("");
+    setFetchResult(null);
   };
 
   const handleSyncRoutes = async () => {
@@ -1700,41 +1718,25 @@ export default function ProviderDetailPage({
         )}
       </Card>
 
-      {/* Config Card — search/fetch providers use fixed upstreams, except
-          Jina Reader (optional self-hosted/custom base URL). Only one Save
-          button is visible at a time: the advanced sections each expose Save
-          only while their own value differs from what is stored. */}
-      {(!isSearchProvider || provider.id === "jina-reader") && (
+      {/* Config Card — search/fetch providers have no routing config here. */}
+      {!isSearchProvider && (
       <Card title={t("providers.configTitle")} icon="tune">
         <div className="flex flex-col gap-4">
-          {/* Endpoint */}
+          {/* Endpoint — only editable for Custom Compatible providers */}
+          {!provider.isBuiltIn && (
           <section aria-labelledby={endpointSectionId} className="flex flex-col gap-2">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <h4 id={endpointSectionId} className="text-sm font-semibold text-text-main">
-                {provider.id === "jina-reader" ? "Jina Reader Base URL" : t("providers.endpoint")}
+                {t("providers.endpoint")}
               </h4>
               <div className="flex flex-wrap items-center gap-2">
-                {endpointEditOpen ? (
-                  // First click opened the editor; this turns the (empty)
-                  // editor into a custom override.
+                {!endpointEditOpen && (
                   <Button
                     size="sm"
                     variant="secondary"
                     icon="edit"
                     onClick={() => {
-                      setEndpointOverridden(true);
-                      if (!endpointDraft.trim()) setEndpointDraft(provider.defaultBaseUrl || "");
-                    }}
-                  >
-                    {t("providers.customOverride")}
-                  </Button>
-                ) : (
-                  <Button
-                    size="sm"
-                    variant="secondary"
-                    icon="edit"
-                    onClick={() => {
-                      setEndpointDraft(customBaseUrl);
+                      setEndpointDraft(provider.baseUrl || "");
                       setEndpointOverridden(false);
                       setEndpointEditOpen(true);
                     }}
@@ -1747,12 +1749,7 @@ export default function ProviderDetailPage({
             {endpointEditOpen ? (
               <Input
                 label={t("providers.endpointEffective")}
-                placeholder={provider.defaultBaseUrl || "https://api.example.com/v1"}
-                hint={
-                  provider.defaultBaseUrl
-                    ? `Default: ${provider.defaultBaseUrl} · ${t("providers.endpointDefaultHint")}`
-                    : t("providers.endpointDefaultHint")
-                }
+                placeholder="https://api.example.com/v1"
                 value={endpointDraft}
                 onChange={(e) => {
                   setEndpointDraft(e.target.value);
@@ -1762,39 +1759,34 @@ export default function ProviderDetailPage({
               />
             ) : (
               <p className="text-sm font-mono break-all text-text-main bg-surface-2/40 rounded-[10px] px-3 py-2.5">
-                {customBaseUrl || provider.defaultBaseUrl || "—"}
+                {provider.baseUrl || "—"}
               </p>
             )}
-            {!endpointEditOpen && !provider.hasCustomEndpoint && provider.defaultBaseUrl && (
-              <p className="text-xs text-text-muted">{t("providers.endpointDefaultHint")}</p>
-            )}
-            {!endpointEditOpen && provider.hasCustomEndpoint && (
-              <p className="text-xs text-text-muted">
-                Default: <span className="font-mono">{provider.defaultBaseUrl || "—"}</span>
-              </p>
-            )}
-            {/* Save only for a real change of the stored override. Comparing
-                against the default as well would hide Save when both are empty
-                (custom providers with no default URL), leaving no way to
-                commit "revert to default". */}
-            {endpointEditOpen && endpointOverridden && endpointDraft.trim() !== customBaseUrl && (
+            {endpointEditOpen && (
               <div className="flex flex-wrap items-center gap-2">
-                <Button size="sm" onClick={handleSaveEndpoint} loading={savingEndpoint}>
+                <Button
+                  size="sm"
+                  onClick={handleSaveEndpoint}
+                  loading={savingEndpoint}
+                  disabled={!endpointDraft.trim() || endpointDraft.trim() === (provider.baseUrl || "")}
+                >
                   {t("common.save")}
                 </Button>
-                {provider.hasCustomEndpoint && (
-                  <Button
-                    size="sm"
-                    variant="secondary"
-                    onClick={handleResetEndpoint}
-                    loading={savingEndpoint}
-                  >
-                    {t("providers.resetEndpoint")}
-                  </Button>
-                )}
+                <Button
+                  size="sm"
+                  variant="ghost"
+                  onClick={() => {
+                    setEndpointDraft(provider.baseUrl || "");
+                    setEndpointOverridden(false);
+                    setEndpointEditOpen(false);
+                  }}
+                >
+                  {t("common.cancel")}
+                </Button>
               </div>
             )}
           </section>
+          )}
 
           {/* Key Rotation strategy */}
           <details className="pt-4 border-t border-border-subtle" data-config-section="key-strategy">
@@ -2022,65 +2014,21 @@ export default function ProviderDetailPage({
       </Card>
       )}
 
-      {/* Web Search / Web Fetch configuration (search & fetch providers only) */}
-      {isSearchProvider && (
+      {/* Example Request & Playground (search & fetch providers only; ordering lives in Settings) */}
+      {isSearchProvider && (() => {
+        const roles = provider.roles && provider.roles.length > 0
+          ? provider.roles
+          : provider.category === "fetch"
+            ? ["fetch"]
+            : ["search"];
+        const hasSearchRole = roles.includes("search");
+        const hasFetchRole = roles.includes("fetch");
+        return (
         <Card
-          title={t("providers.searchConfigTitle")}
+          title="Example Request & Playground"
           icon="travel_explore"
-          action={
-            <div className="flex flex-col items-end gap-1">
-              <Button
-                size="sm"
-                variant={isThisSearchActive ? "secondary" : "primary"}
-                icon={isThisSearchActive ? "check_circle" : "offline_pin"}
-                onClick={handleMakeActiveSearch}
-                disabled={isThisSearchActive || searchNeedsConnection}
-              >
-                {isThisSearchActive ? t("providers.searchActive") : t("providers.makeActiveSearch")}
-              </Button>
-              {searchNeedsConnection && !isThisSearchActive && (
-                <p className="text-[11px] text-amber-600 dark:text-amber-400">
-                  {t("providers.addConnectionFirst")}
-                </p>
-              )}
-            </div>
-          }
         >
-          <div className="flex flex-col gap-4 text-sm">
-            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
-              <div className="rounded-xl border border-border-subtle bg-surface-2/40 px-3 py-2">
-                <p className="text-[11px] uppercase tracking-wide text-text-muted">
-                  {provider.category === "fetch" ? t("providers.searchModeFetch") : t("providers.searchModeSearch")}
-                </p>
-                <p className="mt-1 font-mono text-xs text-text-main">
-                  {provider.category === "fetch" ? "POST /v1/web/fetch" : "POST /v1/search"}
-                </p>
-              </div>
-              <div className="rounded-xl border border-border-subtle bg-surface-2/40 px-3 py-2">
-                <p className="text-[11px] uppercase tracking-wide text-text-muted">
-                  {t("providers.searchActiveEngine")}
-                </p>
-                <p className="mt-1 flex flex-wrap items-center gap-1.5 text-xs text-text-main">
-                  <span className="font-medium">
-                    {searchConfig?.engines?.find((e) => e.id === activeSearchEngine)?.name || "Auto (cascade)"}
-                  </span>
-                  {isThisSearchActive && (
-                    <Badge variant="success" size="sm">
-                      {t("common.active")}
-                    </Badge>
-                  )}
-                </p>
-              </div>
-              <div className="rounded-xl border border-border-subtle bg-surface-2/40 px-3 py-2">
-                <p className="text-[11px] uppercase tracking-wide text-text-muted">
-                  {t("providers.searchCascade")}
-                </p>
-                <p className="mt-1 text-xs text-text-main">
-                  {(searchConfig?.order ?? []).join(" → ") || "tavily → exa → firecrawl → serper"}
-                </p>
-              </div>
-            </div>
-
+          <div className="flex flex-col gap-5 text-sm">
             {(provider.apiKeyUrl || provider.website) && (
               <p className="text-xs text-text-muted">
                 {t("providers.searchPricingHint")}{" "}
@@ -2100,11 +2048,11 @@ export default function ProviderDetailPage({
               </p>
             )}
 
-            {searchConfig?.example && (
+            {hasSearchRole && searchConfig?.example && (
               <div className="flex flex-col gap-2">
                 <div className="flex items-center justify-between">
                   <p className="text-xs font-semibold uppercase tracking-wide text-text-muted">
-                    {t("providers.searchExample")}
+                    {t("providers.searchExample")} (POST /v1/search)
                   </p>
                   <button
                     type="button"
@@ -2124,56 +2072,130 @@ export default function ProviderDetailPage({
               </div>
             )}
 
-            <div className="flex flex-col gap-2 pt-2 border-t border-border-subtle">
-              <p className="text-xs font-semibold uppercase tracking-wide text-text-muted">
-                {t("settings.testSearch")}
-              </p>
-              <div className="flex flex-col sm:flex-row gap-2">
-                <Input
-                  className="flex-1"
-                  placeholder={t("settings.testQueryPlaceholder")}
-                  value={searchQuery}
-                  onChange={(e) => setSearchQuery(e.target.value)}
-                />
-                <div className="flex gap-2">
-                  <Button
-                    variant="secondary"
-                    icon="search"
-                    onClick={handleTestSearch}
-                    loading={searchTesting}
-                    disabled={!searchQuery.trim()}
+            {hasFetchRole && searchConfig?.fetchExample && (
+              <div className="flex flex-col gap-2">
+                <div className="flex items-center justify-between">
+                  <p className="text-xs font-semibold uppercase tracking-wide text-text-muted">
+                    {t("providers.searchExample")} (POST /v1/web/fetch)
+                  </p>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      void navigator.clipboard.writeText(searchConfig?.fetchExample?.curl ?? "");
+                      notify("success", t("common.copied"));
+                    }}
+                    className="inline-flex items-center gap-1 text-[11px] text-text-muted hover:text-text-main cursor-pointer"
                   >
-                    {t("settings.testSearch")}
-                  </Button>
-                  {(searchResult || searchQuery) && (
-                    <Button variant="ghost" onClick={handleClearSearchTest}>
-                      {t("settings.clearTestResults")}
-                    </Button>
-                  )}
+                    <span className="material-symbols-outlined text-[14px]">content_copy</span>
+                    {t("common.copy")}
+                  </button>
                 </div>
+                <pre className="overflow-auto rounded-xl border border-border-subtle bg-bg p-3 text-[11px] leading-relaxed font-mono text-text-main whitespace-pre-wrap break-all">
+                  {searchConfig?.fetchExample?.curl ?? ""}
+                </pre>
               </div>
-              {searchResult && (
-                <div className="p-3 rounded-xl bg-bg border border-border-subtle flex flex-col gap-2">
-                  <div className="flex items-center gap-2 text-xs text-text-muted">
-                    <Badge variant="primary" size="sm">
-                      {searchResult.engine}
-                    </Badge>
-                    {searchResult.took_ms !== undefined && <span>{searchResult.took_ms}ms</span>}
-                    <span>· {searchResult.results.length} result(s)</span>
+            )}
+
+            {hasSearchRole && (
+              <div className="flex flex-col gap-2 pt-2 border-t border-border-subtle">
+                <p className="text-xs font-semibold uppercase tracking-wide text-text-muted">
+                  {t("settings.testSearch")}
+                </p>
+                <div className="flex flex-col sm:flex-row gap-2">
+                  <Input
+                    className="flex-1"
+                    placeholder={t("settings.testQueryPlaceholder")}
+                    value={searchQuery}
+                    onChange={(e) => setSearchQuery(e.target.value)}
+                  />
+                  <div className="flex gap-2">
+                    <Button
+                      variant="secondary"
+                      icon="search"
+                      onClick={handleTestSearch}
+                      loading={searchTesting}
+                      disabled={!searchQuery.trim()}
+                    >
+                      {t("settings.testSearch")}
+                    </Button>
+                    {(searchResult || searchQuery) && (
+                      <Button variant="ghost" onClick={handleClearSearchTest}>
+                        {t("settings.clearTestResults")}
+                      </Button>
+                    )}
                   </div>
-                  {searchResult.results.map((r, i) => (
-                    <div key={i} className="text-xs border-t border-border-subtle pt-2 first:border-t-0 first:pt-0">
-                      <div className="font-semibold text-text-main">{r.title}</div>
-                      <div className="font-mono text-[11px] text-primary truncate">{r.url}</div>
-                      <p className="text-text-muted line-clamp-2 mt-0.5">{r.content}</p>
-                    </div>
-                  ))}
                 </div>
-              )}
-            </div>
+                {searchResult && (
+                  <div className="p-3 rounded-xl bg-bg border border-border-subtle flex flex-col gap-2">
+                    <div className="flex items-center gap-2 text-xs text-text-muted">
+                      <Badge variant="primary" size="sm">
+                        {searchResult.engine}
+                      </Badge>
+                      {searchResult.took_ms !== undefined && <span>{searchResult.took_ms}ms</span>}
+                      <span>· {searchResult.results.length} result(s)</span>
+                    </div>
+                    {searchResult.results.map((r, i) => (
+                      <div key={i} className="text-xs border-t border-border-subtle pt-2 first:border-t-0 first:pt-0">
+                        <div className="font-semibold text-text-main">{r.title}</div>
+                        <div className="font-mono text-[11px] text-primary truncate">{r.url}</div>
+                        <p className="text-text-muted line-clamp-2 mt-0.5">{r.content}</p>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            )}
+
+            {hasFetchRole && (
+              <div className="flex flex-col gap-2 pt-2 border-t border-border-subtle">
+                <p className="text-xs font-semibold uppercase tracking-wide text-text-muted">
+                  Test Fetch
+                </p>
+                <div className="flex flex-col sm:flex-row gap-2">
+                  <Input
+                    className="flex-1"
+                    placeholder="https://example.com"
+                    value={fetchUrl}
+                    onChange={(e) => setFetchUrl(e.target.value)}
+                  />
+                  <div className="flex gap-2">
+                    <Button
+                      variant="secondary"
+                      icon="language"
+                      onClick={handleTestFetch}
+                      loading={fetchTesting}
+                      disabled={!fetchUrl.trim()}
+                    >
+                      Test Fetch
+                    </Button>
+                    {(fetchResult || fetchUrl) && (
+                      <Button variant="ghost" onClick={handleClearFetchTest}>
+                        {t("settings.clearTestResults")}
+                      </Button>
+                    )}
+                  </div>
+                </div>
+                {fetchResult && (
+                  <div className="p-3 rounded-xl bg-bg border border-border-subtle flex flex-col gap-2">
+                    <div className="flex items-center gap-2 text-xs text-text-muted">
+                      <Badge variant="primary" size="sm">
+                        {fetchResult.provider}
+                      </Badge>
+                      {fetchResult.took_ms !== undefined && <span>{fetchResult.took_ms}ms</span>}
+                    </div>
+                    <div className="text-xs font-semibold text-text-main">{fetchResult.title}</div>
+                    <div className="font-mono text-[11px] text-primary truncate">{fetchResult.url}</div>
+                    <pre className="text-[11px] text-text-muted whitespace-pre-wrap max-h-48 overflow-auto rounded-lg bg-surface-2/40 p-2 font-mono">
+                      {fetchResult.content.slice(0, 1500)}
+                    </pre>
+                  </div>
+                )}
+              </div>
+            )}
           </div>
         </Card>
-      )}
+        );
+      })()}
 
       {/* Available Models Card — search/fetch providers have no models. */}
       {!isSearchProvider && (
@@ -2352,45 +2374,56 @@ export default function ProviderDetailPage({
                             discovered
                           </Badge>
                         )}
-                        {meta && (
-                          <button
-                            type="button"
-                            onClick={() =>
-                              setOverrideTarget({
-                                modelId: m,
-                                kind: meta.kind,
-                                caps: meta.caps,
-                                ctx: meta.ctx > 0 ? String(meta.ctx) : "",
-                              })
-                            }
-                            title={t("providers.editOverride")}
-                            className="inline-flex items-center gap-1 rounded-full border border-border-subtle bg-surface-2 px-2 py-0.5 text-[10px] font-mono text-text-muted hover:border-primary/40 hover:text-primary cursor-pointer"
-                          >
-                            <span className="font-semibold text-text-main">{metaKindLabel(realMeta)}</span>
-                            {!supportsKind(provider, meta.kind) && tr?.success !== true && (
+                        {realMeta && (
+                          <span className="inline-flex items-center gap-1.5">
+                            {(realMeta.caps & CAP_BITS.vision) !== 0 && (
                               <span
-                                className="rounded px-1 bg-surface-3 text-text-muted"
-                                title={t("providers.kindNotTested")}
+                                title="Vision"
+                                aria-label="Vision"
+                                className="inline-flex items-center text-sky-400"
                               >
-                                not tested
+                                <svg className="w-[15px] h-[15px]" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+                                  <path d="M2.062 12.348a1 1 0 0 1 0-.696 10.75 10.75 0 0 1 19.876 0 1 1 0 0 1 0 .696 10.75 10.75 0 0 1-19.876 0" />
+                                  <circle cx="12" cy="12" r="3" />
+                                </svg>
                               </span>
                             )}
-                            <span>· ctx {ctxLabel(meta.ctx)}</span>
-                            {capsList(meta.caps).length > 0 && (
-                              <span>· {capsList(meta.caps).join(",")}</span>
+                            {(realMeta.caps & CAP_BITS.reasoning) !== 0 && (
+                              <span
+                                title="Reasoning"
+                                aria-label="Reasoning"
+                                className="inline-flex items-center text-amber-400"
+                              >
+                                <svg className="w-[15px] h-[15px]" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+                                  <path d="M12 5a3 3 0 1 0-5.997.125 4 4 0 0 0-2.526 5.77 4 4 0 0 0 .556 6.588A4 4 0 1 0 12 18Z" />
+                                  <path d="M12 5a3 3 0 1 1 5.997.125 4 4 0 0 1 2.526 5.77 4 4 0 0 1-.556 6.588A4 4 0 1 1 12 18Z" />
+                                  <path d="M15 13a4.5 4.5 0 0 1-3-4 4.5 4.5 0 0 1-3 4" />
+                                  <path d="M17.599 6.5a3 3 0 0 0 .399-1.375" />
+                                  <path d="M6.003 5.125A3 3 0 0 0 6.401 6.5" />
+                                  <path d="M3.477 10.896a4 4 0 0 1 .585-.396" />
+                                  <path d="M19.938 10.5a4 4 0 0 1 .585.396" />
+                                  <path d="M6 18a4 4 0 0 1-1.967-.516" />
+                                  <path d="M19.967 17.484A4 4 0 0 1 18 18" />
+                                </svg>
+                              </span>
                             )}
-                            <span
-                              className={`rounded px-1 ${
-                                meta.src === 0
-                                  ? "bg-amber-500/15 text-amber-600 dark:text-amber-400"
-                                  : meta.src === SRC_UNCLASSIFIED
-                                    ? "bg-surface-3 text-text-muted italic"
-                                    : "bg-surface-3 text-text-muted"
-                              }`}
-                            >
-                              {["override", "dict", "family", "regex", "default", "unclassified"][meta.src] ?? "?"}
-                            </span>
-                          </button>
+                            {(realMeta.caps & CAP_BITS.tools) !== 0 && (
+                              <span
+                                title="Tool calling"
+                                aria-label="Tool calling"
+                                className="inline-flex items-center text-emerald-400"
+                              >
+                                <svg className="w-[14px] h-[14px]" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+                                  <path d="M14.7 6.3a1 1 0 0 0 0 1.4l1.6 1.6a1 1 0 0 0 1.4 0l3.77-3.77a6 6 0 0 1-7.94 7.94l-6.91 6.91a2.12 2.12 0 0 1-3-3l6.91-6.91a6 6 0 0 1 7.94-7.94l-3.76 3.76z" />
+                                </svg>
+                              </span>
+                            )}
+                            {realMeta.kind !== KIND_BITS.chat && (
+                              <Badge variant="default" size="sm">
+                                {metaKindLabel(realMeta)}
+                              </Badge>
+                            )}
+                          </span>
                         )}
                         {tr ? (
                           <Badge variant={tr.success ? "success" : "error"} size="sm">
@@ -2560,118 +2593,6 @@ export default function ProviderDetailPage({
           </div>
         </Modal>
       )}
-
-      {/* Manual classification override (src = 0) */}
-      <Modal
-        isOpen={Boolean(overrideTarget)}
-        onClose={() => setOverrideTarget(null)}
-        title={t("providers.overrideTitle")}
-        size="lg"
-      >
-        {overrideTarget && (
-          <div className="flex flex-col gap-4 text-sm">
-            <p className="text-xs text-text-muted">
-              <code className="font-mono text-text-main">{overrideTarget.modelId}</code> ·{" "}
-              {t("providers.overrideHint")}
-            </p>
-
-            <div className="grid grid-cols-2 gap-2">
-              {(
-                [
-                  ["chat", KIND_BITS.chat],
-                  ["embedding", KIND_BITS.embedding],
-                  ["image", KIND_BITS.image],
-                  ["stt", KIND_BITS.stt],
-                  ["tts", KIND_BITS.tts],
-                  ["decision", KIND_BITS.decision],
-                  ["rerank", KIND_BITS.rerank],
-                  ["moderation", KIND_BITS.moderation],
-                  ["not routable", 0],
-                ] as const
-              ).map(([label, value]) => (
-                <label
-                  key={label}
-                  className={`flex items-center gap-2 rounded-lg border px-2.5 py-1.5 text-xs cursor-pointer ${
-                    overrideTarget.kind === value
-                      ? "border-primary bg-primary/10 text-primary"
-                      : "border-border-subtle hover:bg-surface-2"
-                  }`}
-                >
-                  <input
-                    type="radio"
-                    name="override-kind"
-                    className="accent-[var(--color-primary)]"
-                    checked={overrideTarget.kind === value}
-                    onChange={() => setOverrideTarget((cur) => (cur ? { ...cur, kind: value } : cur))}
-                  />
-                  {t(`providers.kind.${label.replace(/ /g, "_")}` as never)}
-                </label>
-              ))}
-            </div>
-
-            <div className="flex flex-wrap gap-3">
-              {(
-                [
-                  ["tools", CAP_BITS.tools],
-                  ["vision", CAP_BITS.vision],
-                  ["reasoning", CAP_BITS.reasoning],
-                  ["coding", CAP_BITS.coding],
-                  ["structured_output", CAP_BITS.structured_output],
-                ] as const
-              ).map(([label, bit]) => (
-                <label key={label} className="flex items-center gap-1.5 text-xs cursor-pointer">
-                  <input
-                    type="checkbox"
-                    className="accent-[var(--color-primary)]"
-                    checked={(overrideTarget.caps & bit) !== 0}
-                    onChange={(e) =>
-                      // Toggling a known bit keeps every unknown bit intact.
-                      setOverrideTarget((cur) => (cur ? { ...cur, caps: setCapBit(cur.caps, bit, e.target.checked) } : cur))
-                    }
-                  />
-                  {label === "structured_output" ? t("providers.structuredOutput") : label}
-                </label>
-              ))}
-            </div>
-              {(() => {
-                const known =
-                  CAP_BITS.tools | CAP_BITS.vision | CAP_BITS.reasoning | CAP_BITS.coding | CAP_BITS.structured_output;
-                const extra = unknownCaps(overrideTarget.caps, known);
-                if (!extra) return null;
-                // Unknown bits are not editable here; they are preserved on save.
-                return (
-                  <p className="text-[11px] text-text-muted">{t("providers.unknownCaps", { bits: String(extra) })}</p>
-                );
-              })()}
-
-            <Input
-              label={t("providers.overrideCtx")}
-              placeholder="32768"
-              inputMode="numeric"
-              value={overrideTarget.ctx}
-              onChange={(e) =>
-                setOverrideTarget((cur) =>
-                  cur ? { ...cur, ctx: e.target.value.replace(/[^0-9]/g, "") } : cur,
-                )
-              }
-            />
-
-            <div className="flex justify-between gap-2 pt-1">
-              <Button variant="ghost" onClick={handleResetOverride} loading={savingOverride}>
-                {t("providers.overrideReset")}
-              </Button>
-              <div className="flex gap-2">
-                <Button variant="ghost" onClick={() => setOverrideTarget(null)}>
-                  {t("common.cancel")}
-                </Button>
-                <Button onClick={handleSaveOverride} loading={savingOverride}>
-                  {t("common.save")}
-                </Button>
-              </div>
-            </div>
-          </div>
-        )}
-      </Modal>
 
       {/* Disable models that failed the last test */}
       <Modal

@@ -29,6 +29,7 @@ export default function ModelSelectModal({
   addedModelValues = [],
   closeOnSelect = false,
   allowProviderWildcard = true,
+  expandProviderModels = false,
 }: {
   isOpen: boolean;
   onClose: () => void;
@@ -42,6 +43,7 @@ export default function ModelSelectModal({
   addedModelValues?: string[];
   closeOnSelect?: boolean;
   allowProviderWildcard?: boolean;
+  expandProviderModels?: boolean;
 }) {
   const [searchQuery, setSearchQuery] = useState("");
   const parsedQuery = useMemo(() => parseSearchQuery(searchQuery), [searchQuery]);
@@ -277,7 +279,9 @@ export default function ModelSelectModal({
         <span>
           {allowProviderWildcard
             ? "Click to add/remove a model, or click a provider name for wildcard (e.g. gemini/*). Search supports exclusions (e.g. claude -haiku) and RegEx (/pattern/)."
-            : "Click to add, click again to remove. Search supports exclusions (e.g. claude -haiku) and RegEx (/pattern/)."}
+            : expandProviderModels
+              ? "Click to add/remove a model, or click a provider name to select all models of that provider. Search supports exclusions (e.g. claude -haiku) and RegEx (/pattern/)."
+              : "Click to add, click again to remove. Search supports exclusions (e.g. claude -haiku) and RegEx (/pattern/)."}
         </span>
       </div>
 
@@ -433,6 +437,50 @@ export default function ModelSelectModal({
                       {wildcardValue}
                     </span>
                   </button>
+                ) : expandProviderModels ? (
+                  (() => {
+                    const allSelected = models.length > 0 && models.every((m) => isAddedValue(m.value));
+                    const handleToggleProviderAll = () => {
+                      if (allSelected) {
+                        if (onDeselectBatch) onDeselectBatch(models);
+                        else if (onDeselect) models.forEach((m) => onDeselect(m));
+                      } else {
+                        const toAdd = models.filter((m) => !isAddedValue(m.value));
+                        if (onSelectBatch) onSelectBatch(toAdd);
+                        else toAdd.forEach((m) => onSelect(m));
+                      }
+                    };
+                    return (
+                      <button
+                        type="button"
+                        onClick={handleToggleProviderAll}
+                        title={
+                          allSelected
+                            ? `Remove all ${models.length} models from ${provider.name}`
+                            : `Add all ${models.length} models from ${provider.name}`
+                        }
+                        className={`inline-flex items-center gap-1.5 px-2 py-0.5 rounded-md text-xs font-medium transition-all cursor-pointer border ${
+                          allSelected
+                            ? "bg-primary text-white border-primary hover:bg-primary-hover"
+                            : "text-primary border-transparent hover:bg-primary/10 hover:border-primary/20"
+                        }`}
+                      >
+                        {allSelected && (
+                          <span className="material-symbols-outlined leading-none text-[12px]">check</span>
+                        )}
+                        <span>{provider.name}</span>
+                        <span
+                          className={`text-[10px] px-1 py-0.2 rounded ${
+                            allSelected
+                              ? "bg-white/20 text-white"
+                              : "text-text-muted bg-surface-2 border border-border-subtle"
+                          }`}
+                        >
+                          {allSelected ? "all selected" : "select all"}
+                        </span>
+                      </button>
+                    );
+                  })()
                 ) : (
                   <span className="text-xs font-semibold text-primary">{provider.name}</span>
                 )}

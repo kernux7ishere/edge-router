@@ -30,7 +30,7 @@ export async function fetchWithFirecrawl(
   if (!apiKey) throw new Error("Firecrawl requires an API key");
 
   const baseUrl = (options.baseUrl || "https://api.firecrawl.dev").replace(/\/+$/, "");
-  const res = await fetch(`${baseUrl}/v1/scrape`, {
+  const res = await fetch(`${baseUrl}/v2/scrape`, {
     method: "POST",
     headers: { "Content-Type": "application/json", Authorization: `Bearer ${apiKey}` },
     body: JSON.stringify({

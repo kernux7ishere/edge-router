@@ -92,6 +92,14 @@ export interface AdminSearchConfig {
     | "linkup"
     | "searchapi"
     | "ydc";
+  /** Ordered cascade list for Web Search providers (Settings). */
+  searchOrder?: string[];
+  /** Providers disabled specifically for Web Search (even if enabled globally). */
+  disabledSearchProviders?: string[];
+  /** Ordered cascade list for Web Fetch providers (Settings). */
+  fetchOrder?: string[];
+  /** Providers disabled specifically for Web Fetch (even if enabled globally). */
+  disabledFetchProviders?: string[];
   searxngUrl?: string;
   tavilyApiKey?: string;
   serperApiKey?: string;

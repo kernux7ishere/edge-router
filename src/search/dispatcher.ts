@@ -58,10 +58,37 @@ export function invalidSearchProvider(requested: string | undefined): Response |
   );
 }
 
-function resolveCascadeOrder(requested: string | undefined): string[] {
+export function normalizeSearchOrder(configured?: string[]): string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const raw of configured || []) {
+    const id = String(raw || "").trim().toLowerCase();
+    if (!SEARCH_PROVIDER_ORDER.includes(id) || seen.has(id)) continue;
+    seen.add(id);
+    out.push(id);
+  }
+  for (const id of SEARCH_PROVIDER_ORDER) {
+    if (!seen.has(id)) out.push(id);
+  }
+  return out;
+}
+
+function resolveCascadeOrder(
+  requested: string | undefined,
+  cfg?: AdminConfig,
+  explicitRequest?: boolean,
+): string[] {
+  const baseOrder = normalizeSearchOrder(cfg?.searchConfig?.searchOrder);
+  const disabledSet = new Set(
+    (cfg?.searchConfig?.disabledSearchProviders || []).map((id) => String(id || "").trim().toLowerCase()),
+  );
+  const filteredBase = baseOrder.filter((id) => !disabledSet.has(id));
   const target = requestedSearchProvider(requested);
-  if (!target || invalidSearchProvider(target)) return SEARCH_PROVIDER_ORDER;
-  return [target, ...SEARCH_PROVIDER_ORDER.filter((id) => id !== target)];
+  if (!target || invalidSearchProvider(target)) return filteredBase;
+  if (explicitRequest) {
+    return [target, ...filteredBase.filter((id) => id !== target)];
+  }
+  return [target, ...filteredBase.filter((id) => id !== target)];
 }
 
 async function executeSearchEngine(
@@ -119,7 +146,7 @@ export async function dispatchSearch(
 
   const adminCfg = await getAdminConfigShared(env);
   const preferred = req.provider || adminCfg.searchConfig?.activeProvider || "auto";
-  const order = resolveCascadeOrder(preferred);
+  const order = resolveCascadeOrder(preferred, adminCfg, Boolean(req.provider));
 
   let results: SearchResultItem[] = [];
   let activeProvider = preferred.toLowerCase();

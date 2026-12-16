@@ -213,6 +213,9 @@ export interface SearchConfigResponse {
   ok: boolean;
   activeProvider: string;
   order: string[];
+  fetchOrder?: string[];
+  disabledSearchProviders?: string[];
+  disabledFetchProviders?: string[];
   engines: SearchEngineInfo[];
   example: {
     endpoint: string;
@@ -220,6 +223,12 @@ export interface SearchConfigResponse {
     request: Record<string, unknown>;
     curl: string;
     sampleResponse: Record<string, unknown>;
+  };
+  fetchExample?: {
+    endpoint: string;
+    method: string;
+    request: Record<string, unknown>;
+    curl: string;
   };
 }
 
@@ -555,6 +564,10 @@ export interface GatewaySettings {
 
 export interface SearchConfig {
   activeProvider: string;
+  searchOrder?: string[];
+  disabledSearchProviders?: string[];
+  fetchOrder?: string[];
+  disabledFetchProviders?: string[];
   searxngUrl: string;
   serperApiKey: string;
   braveApiKey: string;

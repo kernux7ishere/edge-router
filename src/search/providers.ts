@@ -39,14 +39,11 @@ export function isProviderEnabled(cfg: AdminConfig, providerId: string): boolean
 }
 
 export function getSearchProviderBaseUrl(
-  env: EnvBindings,
-  cfg: AdminConfig,
+  _env: EnvBindings,
+  _cfg: AdminConfig,
   providerId: string
 ): string {
   const definition = SEARCH_PROVIDERS[providerId];
-  const custom = cfg.providerBaseUrls?.[providerId]?.trim();
-  if (custom) return custom.replace(/\/+$/, "");
-
   return (definition?.defaultBaseUrl || "").replace(/\/+$/, "");
 }
 

@@ -25,21 +25,39 @@ export type FetchProviderId = "jina-reader" | "firecrawl";
 
 export const FETCH_CASCADE_ORDER: FetchProviderId[] = FETCH_PROVIDER_ORDER;
 
+export function normalizeFetchOrder(configured?: string[]): FetchProviderId[] {
+  const seen = new Set<FetchProviderId>();
+  const out: FetchProviderId[] = [];
+  for (const raw of configured || []) {
+    const id = String(raw || "").trim().toLowerCase() as FetchProviderId;
+    if (!FETCH_CASCADE_ORDER.includes(id) || seen.has(id)) continue;
+    seen.add(id);
+    out.push(id);
+  }
+  for (const id of FETCH_CASCADE_ORDER) {
+    if (!seen.has(id)) out.push(id);
+  }
+  return out;
+}
+
 /**
  * Cascade order for one request: the caller's explicit preference first, then
- * the default order (mirrors `normalizeProviderOrder` in the search dispatcher).
- * Unknown/absent preferences keep the default order.
+ * the configured (or default) order. Unknown/absent preferences keep the order.
  */
-export function orderFetchProviders(preferred?: string): FetchProviderId[] {
+export function orderFetchProviders(
+  preferred?: string,
+  configuredOrder?: string[],
+): FetchProviderId[] {
+  const baseOrder = normalizeFetchOrder(configuredOrder);
   const wanted = (preferred || "").trim().toLowerCase();
-  // "auto" / absent: the default order. A named-but-unknown provider used to
+  // "auto" / absent: the configured order. A named-but-unknown provider used to
   // silently run the default cascade; the HTTP handler now answers 400.
   if (!wanted || wanted === "auto" || !FETCH_CASCADE_ORDER.includes(wanted as FetchProviderId)) {
-    return [...FETCH_CASCADE_ORDER];
+    return baseOrder;
   }
   return [
     wanted as FetchProviderId,
-    ...FETCH_CASCADE_ORDER.filter((id) => id !== wanted),
+    ...baseOrder.filter((id) => id !== wanted),
   ];
 }
 
@@ -65,8 +83,13 @@ export async function resolveFetchProviders(
 ): Promise<{ enabled: FetchProviderId[]; unusable: Array<{ id: FetchProviderId; reason: string }> }> {
   const enabled: FetchProviderId[] = [];
   const unusable: Array<{ id: FetchProviderId; reason: string }> = [];
-  for (const id of FETCH_CASCADE_ORDER) {
+  const disabledForFetch = new Set(
+    (cfg.searchConfig?.disabledFetchProviders || []).map((id) => String(id || "").trim().toLowerCase()),
+  );
+  const ordered = normalizeFetchOrder(cfg.searchConfig?.fetchOrder);
+  for (const id of ordered) {
     if (!isProviderEnabled(cfg, id)) continue;
+    if (disabledForFetch.has(id)) continue;
     if (id === "firecrawl") {
       const apiKey = await getSearchProviderKey(env, cfg, id);
       if (!apiKey) {
@@ -112,7 +135,7 @@ export async function dispatchFetchCascade(
   const prepared: PreparedProvider[] = [];
   // A search provider named as the preference cannot scrape pages: the
   // cascade falls through to the fetch providers in that case.
-  for (const id of orderFetchProviders(preferred)) {
+  for (const id of orderFetchProviders(preferred, cfg.searchConfig?.fetchOrder)) {
     if (!enabled.includes(id)) continue;
     prepared.push({
       id,

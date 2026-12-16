@@ -599,9 +599,7 @@ export async function dispatchWithCascade(
       const apiKey = credential.apiKey;
 
       try {
-        const customBaseUrl =
-          adminCfg.providerBaseUrls?.[candidate.provider] ||
-          adminCfg.customProviders?.[candidate.provider]?.baseUrl;
+        const customBaseUrl = adminCfg.customProviders?.[candidate.provider]?.baseUrl;
         const { relayUrl: proxyUrl, upstreamProxyUrl } = resolveRequestProxy(
           adminCfg,
           candidate.provider,

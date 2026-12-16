@@ -341,19 +341,8 @@ describe("Audit Phase 1 — Routes & Admin hardening", () => {
     );
     expect(fileRes.status).toBe(400);
 
-    // Localhost blocked for non-ollama providers, allowed for ollama.
-    const openaiLocal = await app.request(
-      "/api/admin/providers/openai/endpoint",
-      {
-        method: "POST",
-        headers: authHeaders,
-        body: JSON.stringify({ baseUrl: "http://127.0.0.1:8080/v1" }),
-      },
-      env,
-    );
-    expect(openaiLocal.status).toBe(400);
-
-    const ollamaLocal = await app.request(
+    // Built-in providers reject endpoint overrides with 400.
+    const ollamaRes = await app.request(
       "/api/admin/providers/ollama/endpoint",
       {
         method: "POST",
@@ -362,7 +351,7 @@ describe("Audit Phase 1 — Routes & Admin hardening", () => {
       },
       env,
     );
-    expect(ollamaLocal.status).toBe(200);
+    expect(ollamaRes.status).toBe(400);
   });
 
   it("H3: GET /api/admin/config makes <= 5 KV get calls total", async () => {

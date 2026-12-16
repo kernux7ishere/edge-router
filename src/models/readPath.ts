@@ -437,7 +437,6 @@ async function forwardNative(
   if (!credential) return errorBody(503, `No usable credential for ${providerId}.`, "no_credential");
   const token = credential.apiKey;
   const base = (
-    adminCfg.providerBaseUrls?.[providerId] ||
     adminCfg.customProviders?.[providerId]?.baseUrl ||
     config?.baseUrl ||
     ""
@@ -696,7 +695,7 @@ export async function dispatchRoutedTargets(
           providerId,
           apiKey: credential.apiKey,
           modelName: upstream,
-          customBaseUrl: adminCfg.providerBaseUrls?.[providerId] ?? adminCfg.customProviders?.[providerId]?.baseUrl,
+          customBaseUrl: adminCfg.customProviders?.[providerId]?.baseUrl,
           customProtocol: adminCfg.customProviders?.[providerId]?.protocol,
           proxyUrl: relayUrl,
           upstreamProxyUrl,

@@ -714,7 +714,6 @@ export async function fetchConnectionQuota(
   const cred = stored[idx];
   const connectionId = `${normId}:${cred.id || `idx_${idx}`}`;
   const customBaseUrl =
-    cfg.providerBaseUrls?.[normId] ||
     cfg.customProviders?.[normId]?.baseUrl ||
     PROVIDER_REGISTRY[normId]?.baseUrl ||
     "";

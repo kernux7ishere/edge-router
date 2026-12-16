@@ -117,7 +117,7 @@ async function collectVisibleProviders(
         {
           id,
           name: custom?.name || id,
-          baseUrl: cfg.providerBaseUrls?.[id] || custom?.baseUrl,
+          baseUrl: custom?.baseUrl,
           protocol: custom?.protocol || "openai",
           models: entry.models,
         },

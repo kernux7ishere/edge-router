@@ -351,7 +351,7 @@ async function dispatchFastPath(opts: LargeFastPathOptions): Promise<Response | 
   const providerId = normalizeProviderId(candidate.provider);
   const provider = getProviderConfig(providerId);
   const custom = adminCfg.customProviders?.[providerId];
-  const customBaseUrl = adminCfg.providerBaseUrls?.[providerId] || custom?.baseUrl;
+  const customBaseUrl = custom?.baseUrl;
   const protocol =
     custom?.protocol ||
     provider?.protocol ||

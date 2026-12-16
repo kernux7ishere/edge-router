@@ -101,7 +101,7 @@ describe("Workstream C — /v1/web/fetch Firecrawl fallback", () => {
 
     // Firecrawl was called with the scrape contract.
     const fcCall = calls.find((call) => call.url.includes("api.firecrawl.dev"));
-    expect(fcCall?.url).toBe("https://api.firecrawl.dev/v1/scrape");
+    expect(fcCall?.url).toBe("https://api.firecrawl.dev/v2/scrape");
     expect(new Headers(fcCall?.init?.headers).get("authorization")).toBe("Bearer fc-test-key");
     const body = JSON.parse(String(fcCall?.init?.body));
     expect(body).toMatchObject({ url: "https://example.com", formats: ["markdown"] });

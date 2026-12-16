@@ -66,9 +66,12 @@ import { EGRESS_REGIONS, isEgressRegion, isEgressMode, resolveEgress } from "@/r
 import {
   SEARCH_PROVIDERS,
   SEARCH_PROVIDER_ORDER,
+  FETCH_PROVIDER_ORDER,
   isSearchProviderId,
   getSearchProviderDefinition,
 } from "@/config/searchProviders";
+import { normalizeSearchOrder } from "@/search/dispatcher";
+import { normalizeFetchOrder } from "@/search/fetchCascade";
 import {
   encodeRelayProxy,
   isValidProxyUrl,
@@ -191,7 +194,7 @@ async function buildSearchProviderItems(
         keyStrategy: cfg.providerSettings?.[id]?.keyStrategy ?? "priority",
         baseUrl,
         defaultBaseUrl: definition.defaultBaseUrl || "",
-        hasCustomEndpoint: Boolean(cfg.providerBaseUrls?.[id] || (id === "searxng" && cfg.searchConfig?.searxngUrl)),
+        hasCustomEndpoint: false,
         proxyUrl: cfg.providerProxyUrls?.[id] || "",
         hasProxy: Boolean(cfg.providerProxyUrls?.[id]),
         supportsProxy: false,
@@ -299,9 +302,7 @@ async function buildConfigResponse(c: any) {
       const storedCreds = await getStoredProviderCredentials(c.env, id);
       const effectiveCreds = await getProviderCredentials(c.env, id);
       const keys = storedCreds.map((item) => item.apiKey);
-      const customBaseUrl =
-        cfg.providerBaseUrls?.[id] || undefined;
-      const effectiveBaseUrl = customBaseUrl || staticCfg.baseUrl || "";
+      const effectiveBaseUrl = staticCfg.baseUrl || "";
       return {
         id,
         name: staticCfg.name,
@@ -311,7 +312,7 @@ async function buildConfigResponse(c: any) {
         egress: egressView(cfg, id),
         baseUrl: effectiveBaseUrl,
         defaultBaseUrl: staticCfg.baseUrl || "",
-        hasCustomEndpoint: Boolean(customBaseUrl),
+        hasCustomEndpoint: false,
         proxyUrl: cfg.providerProxyUrls?.[id] || "",
         hasProxy: Boolean(cfg.providerProxyUrls?.[id]),
         supportsProxy: supportsUpstreamProxy(id, staticCfg.protocol),
@@ -627,47 +628,56 @@ adminRouter.post("/providers/:id/key-strategy", async (c) => {
 
 adminRouter.post("/providers/:id/endpoint", async (c) => {
   const id = normalizeProviderId(c.req.param("id"));
+  if (PROVIDER_REGISTRY[id] || SEARCH_PROVIDERS[id]) {
+    return c.json(
+      { error: { message: "Endpoint override is disabled for built-in providers.", type: "validation" } },
+      400,
+    );
+  }
   const parsed = await readBodyStrict(c);
   if (!parsed.ok) return parsed.response;
   const body = parsed.body as { baseUrl?: string };
   const rawUrl = (body.baseUrl || "").trim();
-  if (rawUrl) {
-    const safeUrl = validateSafeOutboundUrl(rawUrl, {
-      allowHttp: true,
-      allowLocalhost: id === "ollama",
-    });
-    if (!safeUrl.ok) {
-      return c.json(
-        { error: { message: `Invalid baseUrl: ${safeUrl.reason}`, type: "validation" } },
-        400,
-      );
-    }
+  if (!rawUrl) {
+    return c.json(
+      { error: { message: "baseUrl is required for custom providers.", type: "validation" } },
+      400,
+    );
   }
-  const cfg = await setProviderBaseUrl(c.env, id, rawUrl);
-  const staticCfg = PROVIDER_REGISTRY[id];
-  const effectiveBaseUrl =
-    cfg.providerBaseUrls?.[id] ||
-    staticCfg?.baseUrl ||
-    SEARCH_PROVIDERS[id]?.defaultBaseUrl ||
-    "";
+  const safeUrl = validateSafeOutboundUrl(rawUrl, {
+    allowHttp: true,
+    allowLocalhost: true,
+  });
+  if (!safeUrl.ok) {
+    return c.json(
+      { error: { message: `Invalid baseUrl: ${safeUrl.reason}`, type: "validation" } },
+      400,
+    );
+  }
+  const existing = await getAdminConfig(c.env);
+  if (!existing.customProviders?.[id]) {
+    return c.json({ error: { message: `Custom provider "${id}" not found.`, type: "not_found" } }, 404);
+  }
+  await mutateAdminConfig(c.env, (cfg) => {
+    if (cfg.customProviders?.[id]) {
+      cfg.customProviders[id] = { ...cfg.customProviders[id], baseUrl: rawUrl };
+    }
+    if (cfg.providerBaseUrls?.[id]) delete cfg.providerBaseUrls[id];
+  });
   return c.json({
     ok: true,
     id,
-    baseUrl: effectiveBaseUrl,
-    hasCustomEndpoint: Boolean(cfg.providerBaseUrls?.[id]),
+    baseUrl: rawUrl,
+    hasCustomEndpoint: false,
   });
 });
 
 adminRouter.delete("/providers/:id/endpoint", async (c) => {
   const id = normalizeProviderId(c.req.param("id"));
-  await setProviderBaseUrl(c.env, id, undefined);
-  const staticCfg = PROVIDER_REGISTRY[id];
-  return c.json({
-    ok: true,
-    id,
-    baseUrl: staticCfg?.baseUrl || SEARCH_PROVIDERS[id]?.defaultBaseUrl || "",
-    hasCustomEndpoint: false,
-  });
+  return c.json(
+    { error: { message: `Endpoint override is disabled for "${id}".`, type: "validation" } },
+    400,
+  );
 });
 
 adminRouter.post("/providers/:id/proxy", async (c) => {
@@ -2596,10 +2606,18 @@ const SEARCH_KEY_ROUTES: Array<{ id: string; field: keyof AdminSearchConfig }> =
 async function serializeSearchConfig(
   env: EnvBindings,
   cfg: Awaited<ReturnType<typeof getAdminConfig>>
-): Promise<Record<string, string>> {
-  const out: Record<string, string> = {
+): Promise<Record<string, unknown>> {
+  const out: Record<string, unknown> = {
     engine: cfg.searchConfig.activeProvider || "auto",
     activeProvider: cfg.searchConfig.activeProvider || "auto",
+    searchOrder: normalizeSearchOrder(cfg.searchConfig.searchOrder),
+    disabledSearchProviders: (cfg.searchConfig.disabledSearchProviders || []).filter((id) =>
+      SEARCH_PROVIDER_ORDER.includes(id)
+    ),
+    fetchOrder: normalizeFetchOrder(cfg.searchConfig.fetchOrder),
+    disabledFetchProviders: (cfg.searchConfig.disabledFetchProviders || []).filter((id) =>
+      FETCH_PROVIDER_ORDER.includes(id as any)
+    ),
     searxngUrl: cfg.providerBaseUrls?.searxng || cfg.searchConfig.searxngUrl || "",
   };
 
@@ -2640,10 +2658,18 @@ adminRouter.get("/search/config", async (c) => {
     isActive: activeProvider === definition.id,
   }));
   const origin = new URL(c.req.url).origin;
+  const searchOrder = normalizeSearchOrder(cfg.searchConfig?.searchOrder);
+  const fetchOrder = normalizeFetchOrder(cfg.searchConfig?.fetchOrder);
+  const fetchProviderExample = FETCH_PROVIDER_ORDER.includes(requestedProvider as any)
+    ? requestedProvider
+    : fetchOrder[0] || "jina-reader";
   return c.json({
     ok: true,
     activeProvider,
-    order: SEARCH_PROVIDER_ORDER,
+    order: searchOrder,
+    fetchOrder,
+    disabledSearchProviders: cfg.searchConfig?.disabledSearchProviders || [],
+    disabledFetchProviders: cfg.searchConfig?.disabledFetchProviders || [],
     engines,
     example: {
       endpoint: `${origin}/v1/search`,
@@ -2674,6 +2700,20 @@ adminRouter.get("/search/config", async (c) => {
         ],
       },
     },
+    fetchExample: {
+      endpoint: `${origin}/v1/web/fetch`,
+      method: "POST",
+      request: {
+        provider: fetchProviderExample,
+        url: "https://example.com",
+      },
+      curl: [
+        `curl -sS ${origin}/v1/web/fetch \\`,
+        "  -H \"Authorization: Bearer $EDGEROUTER_KEY\" \\",
+        "  -H \"Content-Type: application/json\" \\",
+        `  -d '${JSON.stringify({ provider: fetchProviderExample, url: "https://example.com" })}'`,
+      ].join("\n"),
+    },
   });
 });
 
@@ -2689,8 +2729,13 @@ adminRouter.get("/search", async (c) => {
 adminRouter.post("/search", async (c) => {
   const parsed = await readBodyStrict(c);
   if (!parsed.ok) return parsed.response;
-  const body = parsed.body as Record<string, string>;
-  const activeProvider = body.engine || body.activeProvider;
+  const body = parsed.body as Record<string, unknown>;
+  const activeProvider =
+    typeof body.engine === "string"
+      ? body.engine
+      : typeof body.activeProvider === "string"
+        ? body.activeProvider
+        : undefined;
 
   // Never activate a search engine that cannot serve a request: a provider
   // whose definition requires a key needs at least one enabled credential
@@ -2723,11 +2768,36 @@ adminRouter.post("/search", async (c) => {
   }
 
   await mutateAdminConfig(c.env, (cfg) => {
-    cfg.searchConfig = {
+    const nextSearchConfig = {
       ...cfg.searchConfig,
-      activeProvider: (activeProvider || cfg.searchConfig?.activeProvider || "auto") as any,
+      activeProvider: (activeProvider || (Array.isArray(body.searchOrder) ? "auto" : cfg.searchConfig?.activeProvider) || "auto") as any,
     };
-    if (body.searxngUrl !== undefined) {
+    if (Array.isArray(body.searchOrder)) {
+      nextSearchConfig.searchOrder = normalizeSearchOrder(body.searchOrder.map(String));
+    }
+    if (Array.isArray(body.disabledSearchProviders)) {
+      nextSearchConfig.disabledSearchProviders = Array.from(
+        new Set(
+          body.disabledSearchProviders
+            .map((id) => String(id || "").trim().toLowerCase())
+            .filter((id) => SEARCH_PROVIDER_ORDER.includes(id))
+        )
+      );
+    }
+    if (Array.isArray(body.fetchOrder)) {
+      nextSearchConfig.fetchOrder = normalizeFetchOrder(body.fetchOrder.map(String));
+    }
+    if (Array.isArray(body.disabledFetchProviders)) {
+      nextSearchConfig.disabledFetchProviders = Array.from(
+        new Set(
+          body.disabledFetchProviders
+            .map((id) => String(id || "").trim().toLowerCase())
+            .filter((id) => FETCH_PROVIDER_ORDER.includes(id as any))
+        )
+      );
+    }
+    cfg.searchConfig = nextSearchConfig;
+    if (typeof body.searxngUrl === "string") {
       if (!cfg.providerBaseUrls) cfg.providerBaseUrls = {};
       const trimmed = body.searxngUrl.trim();
       if (trimmed) cfg.providerBaseUrls.searxng = trimmed;
@@ -2759,6 +2829,38 @@ adminRouter.post("/search/test", async (c) => {
   try {
     const rr = await dispatchSearch({ query: body.query, provider: body.provider as any }, c.env);
     return c.json({ ok: true, engine: rr.provider, took_ms: rr.took_ms, results: rr.results || [], total_results: rr.total_results });
+  } catch (err: unknown) {
+    return c.json({ ok: false, error: err instanceof Error ? err.message : String(err) }, 500);
+  }
+});
+
+adminRouter.post("/fetch/test", async (c) => {
+  const { resolveFetchProviders, dispatchFetchCascade } = await import("@/search/fetchCascade");
+  const parsed = await readBodyStrict(c, { allowEmpty: true });
+  if (!parsed.ok) return parsed.response;
+  const body = parsed.body as { url?: string; provider?: string };
+  const targetUrl = String(body.url || "").trim();
+  if (!targetUrl) return c.json({ ok: false, error: "url is required" }, 400);
+  try {
+    const startedAt = Date.now();
+    const cfg = await getAdminConfig(c.env);
+    const { enabled, unusable } = await resolveFetchProviders(c.env, cfg);
+    const targetList = body.provider && FETCH_PROVIDER_ORDER.includes(body.provider as any)
+      ? [body.provider as "jina-reader" | "firecrawl"]
+      : enabled;
+    if (targetList.length === 0) {
+      const notes = unusable.map((u) => `${u.id} (${u.reason})`).join(", ");
+      return c.json({ ok: false, error: `No enabled fetch providers available.${notes ? ` (${notes})` : ""}` }, 400);
+    }
+    const result = await dispatchFetchCascade(c.env, cfg, targetUrl, targetList, body.provider);
+    return c.json({
+      ok: true,
+      provider: result.provider,
+      took_ms: Date.now() - startedAt,
+      title: result.response.title,
+      url: result.response.url,
+      content: result.response.content,
+    });
   } catch (err: unknown) {
     return c.json({ ok: false, error: err instanceof Error ? err.message : String(err) }, 500);
   }

@@ -5,7 +5,6 @@ import { useI18n } from "@web/i18n";
 import Modal from "@web/components/ui/Modal";
 import Input from "@web/components/ui/Input";
 import Button from "@web/components/ui/Button";
-import Toggle from "@web/components/ui/Toggle";
 
 export default function AddCompatibleModal({
   variant,
@@ -30,8 +29,6 @@ export default function AddCompatibleModal({
   const [apiKeysText, setApiKeysText] = useState("");
   const [modelsText, setModelsText] = useState("");
   const [iconUrl, setIconUrl] = useState("");
-  const [supportsTools, setSupportsTools] = useState(true);
-  const [supportsVision, setSupportsVision] = useState(false);
   const [submitting, setSubmitting] = useState(false);
 
   const handleSubmit = async () => {
@@ -58,8 +55,8 @@ export default function AddCompatibleModal({
           models,
           freeTier: false,
           supportsStreaming: true,
-          supportsTools,
-          supportsVision,
+          supportsTools: true,
+          supportsVision: false,
           iconUrl: iconUrl.trim() || undefined,
         }),
       });
@@ -143,10 +140,6 @@ export default function AddCompatibleModal({
           value={modelsText}
           onChange={(e) => setModelsText(e.target.value)}
         />
-        <div className="flex flex-wrap gap-4 pt-1">
-          <Toggle size="sm" checked={supportsTools} onChange={setSupportsTools} label="Tools" />
-          <Toggle size="sm" checked={supportsVision} onChange={setSupportsVision} label="Vision" />
-        </div>
       </div>
     </Modal>
   );
