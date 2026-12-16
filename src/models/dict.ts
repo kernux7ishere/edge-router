@@ -164,8 +164,9 @@ export function dictLookupKeys(raw: string, providerIds: string[] = []): string[
 }
 
 /**
- * Finds every top-level `"<key>"` occurrence in a JSON text and returns the
- * object that starts right after the key. Only the matched slice is parsed.
+ * Finds every top-level `"<key>"` (or `"<any-vendor>/<key>"` when `key` has no
+ * slash) occurrence in a JSON text and returns the object that starts right
+ * after the key. Only the matched slice is parsed.
  *
  * Options:
  *  - `maxCandidates`: stop after this many matches (bounds the CPU on a
@@ -179,33 +180,68 @@ export function extractObjectsByKey(
   const out: Array<{ key: string; object: string }> = [];
   if (!text || keys.length === 0) return out;
   let found = 0;
+
+  const tryExtractAfterKey = (keyStart: number, keyEnd: number, matchedKey: string): boolean => {
+    // Must be an object member key: `{"<key>":{…}` or `,"<key>":{…`.
+    let before = keyStart - 1;
+    while (before >= 0 && /\s/.test(text[before])) before--;
+    if (before >= 0 && text[before] !== "{" && text[before] !== ",") return false;
+
+    let colon = keyEnd;
+    while (colon < text.length && /\s/.test(text[colon])) colon++;
+    if (text[colon] !== ":") return false;
+    let start = colon + 1;
+    while (start < text.length && /\s/.test(text[start])) start++;
+    // Only object values are interesting; strings/numbers cannot describe a model.
+    if (text[start] !== "{") return false;
+
+    const end = matchObjectEnd(text, start);
+    if (end < 0) return false;
+    out.push({ key: matchedKey, object: text.slice(start, end + 1) });
+    found++;
+    return true;
+  };
+
   for (const key of keys) {
-    if (!key) continue;
-    const needle = `"${key}"`;
+    if (!key || found >= maxCandidates) continue;
+
+    // 1. Exact `"<key>"` match.
+    const exactNeedle = `"${key}"`;
+    let matchedExact = false;
     let from = 0;
     while (found < maxCandidates) {
-      const at = text.indexOf(needle, from);
+      const at = text.indexOf(exactNeedle, from);
       if (at < 0) break;
-      from = at + needle.length;
+      from = at + exactNeedle.length;
+      if (tryExtractAfterKey(at, from, key)) {
+        matchedExact = true;
+        break;
+      }
+    }
 
-      // Must be an object member key: `{"<key>":{…}` or `,"<key>":{…`.
-      let before = at - 1;
-      while (before >= 0 && /\s/.test(text[before])) before--;
-      if (before >= 0 && text[before] !== "{" && text[before] !== ",") continue;
+    // 2. For bare model names (no `/`), also match `"<vendor>/<key>"` so
+    // `gemini-2.5-pro` matches `"google/gemini-2.5-pro"` and
+    // `minimaxai/minimax-m3.1-flash` (whose canonical bare name is
+    // `minimax-m3.1-flash`) matches `"minimax/minimax-m3.1-flash"`.
+    if (!matchedExact && !key.includes("/") && found < maxCandidates) {
+      const suffixNeedle = `/${key}"`;
+      let sFrom = 0;
+      while (found < maxCandidates) {
+        const at = text.indexOf(suffixNeedle, sFrom);
+        if (at < 0) break;
+        sFrom = at + suffixNeedle.length;
 
-      let colon = from;
-      while (colon < text.length && /\s/.test(text[colon])) colon++;
-      if (text[colon] !== ":") continue;
-      let start = colon + 1;
-      while (start < text.length && /\s/.test(text[start])) start++;
-      // Only object values are interesting; strings/numbers cannot describe a model.
-      if (text[start] !== "{") continue;
+        // Walk back across the vendor prefix to the opening quote (bounded).
+        let q = at - 1;
+        const limit = Math.max(0, at - 64);
+        while (q >= limit && /[a-zA-Z0-9._@-]/.test(text[q])) q--;
+        if (q < 0 || text[q] !== '"' || q === at - 1) continue;
 
-      const end = matchObjectEnd(text, start);
-      if (end < 0) continue;
-      out.push({ key, object: text.slice(start, end + 1) });
-      found++;
-      break; // first valid match for this key
+        const fullKey = text.slice(q + 1, sFrom - 1);
+        if (tryExtractAfterKey(q, sFrom, fullKey)) {
+          break;
+        }
+      }
     }
   }
   return out;

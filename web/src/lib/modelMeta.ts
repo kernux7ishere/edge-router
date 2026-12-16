@@ -83,6 +83,38 @@ export function capsList(caps: number): string[] {
   return out;
 }
 
+const NON_CHAT_RE =
+  /(^|[-_/:])(tts|stt|whisper|embed|embedding|embedqa|rerank|guard|safeguard|moderation|aqa|image|imagen|veo|lyria|nano-banana|riva|gliner|nvclip|orpheus|decider|content-safety|pii)($|[-_/:])/i;
+
+const VISION_RE =
+  /(gemini-(?:1\.5|2|3|4|flash|pro)|gemma-[34]|claude-(?:3|4|5|opus|sonnet|haiku)|gpt-(?:4o|4\.1|4\.5|5)|(^|[-_/])o[134]($|[-_/])|(^|[-_/])vl($|[-_/])|[-_]vl\b|vision|omni|pixtral|llama-4|kimi-k(?:2\.5|3)|glm-(?:4\.[56]v|5)|qwen(?:2\.5|3)-vl)/i;
+
+const REASONING_RE =
+  /(reasoning|thinking|think|(^|[-_/])r1($|[-_/])|qwq|(^|[-_/])o[134]($|[-_/])|gpt-5|gpt-oss|gemini-(?:2\.5|3|4)|claude-(?:3\.7|4|5|opus-4|sonnet-4)|deepseek-v3\.[12]|qwen3|kimi-k(?:2\.5|3)|minimax-m[23]|glm-(?:4\.[5-9]|5)|step-[2345])/i;
+
+const TOOLS_RE =
+  /(gemini-|gemma-[34]|claude-|gpt-(?:4|5|oss)|(^|[-_/])o[134]($|[-_/])|deepseek|qwen|kimi|glm|mistral|minimax|llama-[34]|nemotron|command-r|grok|step-|laguna)/i;
+
+/**
+ * Effective capability bitmask for UI icon display.
+ * Uses dictionary/override `meta.caps` when present; falls back to name-based
+ * inference for chat models when the dictionary hasn't classified `caps` yet.
+ */
+export function effectiveModelCaps(
+  modelId: string,
+  meta: { kind: number; caps: number } | null
+): number {
+  if (meta && meta.kind !== 0 && (meta.kind & KIND_BITS.chat) === 0) return 0;
+  if (NON_CHAT_RE.test(modelId)) return 0;
+  if (meta && meta.caps > 0) return meta.caps;
+
+  let caps = 0;
+  if (VISION_RE.test(modelId)) caps |= CAP_BITS.vision;
+  if (REASONING_RE.test(modelId)) caps |= CAP_BITS.reasoning;
+  if (TOOLS_RE.test(modelId)) caps |= CAP_BITS.tools;
+  return caps;
+}
+
 /** Human context window: unknown is shown as "?" (never a guessed 128k). */
 export function ctxLabel(ctx: number): string {
   if (!ctx || ctx <= 0) return "?";

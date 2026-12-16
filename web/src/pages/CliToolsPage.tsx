@@ -6,7 +6,6 @@ import {
   hasConcreteModel,
   isKeyRestricted,
   keyOptionLabel,
-  keepValidModels,
   listCliModelOptions,
   restrictedModelOptionsWithKnown,
   type CliModelOption,
@@ -19,6 +18,12 @@ import Modal from "@web/components/ui/Modal";
 import ProviderIcon from "@web/components/ui/ProviderIcon";
 import ModelSelectModal, { type SelectableModelItem } from "@web/components/endpoint/ModelSelectModal";
 
+interface CliSlotDef {
+  key: string;
+  label: string;
+  envName?: string;
+}
+
 interface CliToolDef {
   id: string;
   iconId: string;
@@ -26,16 +31,27 @@ interface CliToolDef {
   description: string;
   protocol: "openai" | "anthropic";
   configPath: string;
+  /** Fixed model slots for tools that map explicit tiers/single model. */
+  slots?: CliSlotDef[];
   /**
-   * Builds the config for the selected models (selection order). Every tool gets
-   * the whole list; a tool whose config has a single model slot uses the first
-   * and the page tells the user when more were selected.
+   * Builds the config for the selected models (selection order or slot order).
    */
   buildSnippet: (opts: { baseUrl: string; rootUrl: string; apiKey: string; models: string[] }) => string;
 }
 
-/** Tools whose config holds exactly one model (`model = "…"`). */
-const SINGLE_MODEL_TOOLS = new Set(["codex", "deepseek-tui"]);
+interface ToolConfigState {
+  keyId: string;
+  /** Multi-model selection (may contain `provider/*` which expands in snippet). */
+  models: string[];
+  /** Explicit per-slot model mapping for fixed-slot tools. */
+  slots: string[];
+}
+
+function maskTokenForDisplay(token: string): string {
+  const t = (token || "").trim();
+  if (!t || t.length <= 10) return "••••••••";
+  return `${t.slice(0, 6)}••••••••${t.slice(-4)}`;
+}
 
 /** clef-omni is called through POST /v1/decisions, not the chat endpoint. */
 const DECIDE_MODEL = "@cf/cloudflare/clef-omni";
@@ -95,20 +111,23 @@ const CLI_TOOLS: CliToolDef[] = [
     description: "Anthropic Claude Code CLI via native /v1/messages",
     protocol: "anthropic",
     configPath: "~/.claude/settings.json",
+    slots: [
+      { key: "model", label: "Default Model", envName: "ANTHROPIC_MODEL" },
+      { key: "opus", label: "Opus Model", envName: "ANTHROPIC_DEFAULT_OPUS_MODEL" },
+      { key: "sonnet", label: "Sonnet Model", envName: "ANTHROPIC_DEFAULT_SONNET_MODEL" },
+      { key: "haiku", label: "Haiku Model", envName: "ANTHROPIC_DEFAULT_HAIKU_MODEL" },
+    ],
     buildSnippet: ({ rootUrl, apiKey, models }) => {
-      // Four singular model slots, filled in selection order. Missing slots
-      // repeat the first model so the CLI never sees an empty tier; extras
-      // beyond four cannot be expressed here (the page warns about them).
-      const pick = (index: number) => models[index] ?? models[0];
+      const pick = (index: number) => models[index] || models[0];
       return JSON.stringify(
         {
           env: {
             ANTHROPIC_BASE_URL: rootUrl,
             ANTHROPIC_AUTH_TOKEN: apiKey,
             ANTHROPIC_MODEL: pick(0),
-            ANTHROPIC_DEFAULT_OPUS_MODEL: pick(0),
-            ANTHROPIC_DEFAULT_SONNET_MODEL: pick(1),
-            ANTHROPIC_DEFAULT_HAIKU_MODEL: pick(2),
+            ANTHROPIC_DEFAULT_OPUS_MODEL: pick(1),
+            ANTHROPIC_DEFAULT_SONNET_MODEL: pick(2),
+            ANTHROPIC_DEFAULT_HAIKU_MODEL: pick(3),
           },
         },
         null,
@@ -123,6 +142,7 @@ const CLI_TOOLS: CliToolDef[] = [
     description: "DeepSeek terminal coding agent (OpenAI-compatible)",
     protocol: "openai",
     configPath: "~/.deepseek/config.toml",
+    slots: [{ key: "model", label: "Model" }],
     buildSnippet: ({ baseUrl, apiKey, models }) =>
       `provider = "openai"
 base_url = "${baseUrl}"
@@ -136,6 +156,7 @@ model = "${models[0]}"`,
     description: "OpenAI Codex CLI / App via the OpenAI-compatible provider",
     protocol: "openai",
     configPath: "~/.codex/config.toml",
+    slots: [{ key: "model", label: "Model" }],
     buildSnippet: ({ baseUrl, apiKey, models }) =>
       `model = "${models[0]}"
 model_provider = "edgerouter"
@@ -161,12 +182,13 @@ export default function CliToolsPage() {
   const [providers, setProviders] = useState<AdminConfigResponse["providers"]>([]);
 
   const [selectedTool, setSelectedTool] = useState<CliToolDef | null>(null);
-  /** Selected virtual key id (only existing API keys are selectable). */
-  const [selectedKeyId, setSelectedKeyId] = useState("");
-  // Selection ORDER matters (Claude/Codex map it positionally).
-  const [selectedModels, setSelectedModels] = useState<string[]>([]);
+  /** Independent configuration state per CLI tool id (`opencode`, `claude`, `deepseek-tui`, `codex`). */
+  const [toolConfigs, setToolConfigs] = useState<Record<string, ToolConfigState>>({});
   const [modelPickerOpen, setModelPickerOpen] = useState(false);
-  const [copied, setCopied] = useState(false);
+  /** Which slot index is currently being picked for fixed-slot tools (null = multi-model picker). */
+  const [activeSlotIndex, setActiveSlotIndex] = useState<number | null>(null);
+  const [copiedKey, setCopiedKey] = useState("");
+  const [revealToken, setRevealToken] = useState(false);
   /** The key/model pickers are empty until this succeeds: show why. */
   const [dataError, setDataError] = useState<string | null>(null);
   const [dataLoading, setDataLoading] = useState(true);
@@ -179,11 +201,7 @@ export default function CliToolsPage() {
         apiFetch<{ combos: ComboConfig[] }>("/api/admin/combos"),
         apiFetch<AdminConfigResponse>("/api/admin/config"),
       ]);
-      const loadedKeys = vkRes.keys || [];
-      setKeyItems(loadedKeys);
-      setSelectedKeyId((cur) =>
-        cur && loadedKeys.some((k) => k.id === cur) ? cur : loadedKeys[0]?.id || ""
-      );
+      setKeyItems(vkRes.keys || []);
       setCombos(comboRes.combos || []);
       setProviders(cfgRes.providers || []);
     } catch (err) {
@@ -198,15 +216,29 @@ export default function CliToolsPage() {
     void loadData();
   }, [loadData]);
 
+  const activeToolId = selectedTool?.id || "";
+  const defaultKeyId = keyItems[0]?.id || "";
+  const currentConfig: ToolConfigState = useMemo(() => {
+    const stored = activeToolId ? toolConfigs[activeToolId] : undefined;
+    const keyId =
+      stored?.keyId && keyItems.some((k) => k.id === stored.keyId)
+        ? stored.keyId
+        : defaultKeyId;
+    return {
+      keyId,
+      models: stored?.models || [],
+      slots: stored?.slots || [],
+    };
+  }, [activeToolId, toolConfigs, keyItems, defaultKeyId]);
+
+  const selectedKeyId = currentConfig.keyId;
   const selectedKey = useMemo(
     () => keyItems.find((k) => k.id === selectedKeyId) || null,
     [keyItems, selectedKeyId]
   );
   const keyRestricted = isKeyRestricted(selectedKey);
 
-  // Providers & combos filtered to what the currently selected API key allows.
-  // A wildcard allowlist entry (`provider/*`) expands to all concrete models of
-  // that provider so the user never ends up with a broken `provider/*` in CLI config.
+  // Providers & combos strictly scoped to what the currently selected API key allows.
   const pickerProviders = useMemo(() => {
     if (!keyRestricted) return providers;
     const allowed = new Set((selectedKey?.allowedModels || []).map((m) => m.trim().toLowerCase()));
@@ -245,13 +277,162 @@ export default function CliToolsPage() {
     [restrictedOptions]
   );
 
-  const catalogueKey = `${keyItems.length}:${combos.length}:${providers.length}`;
-  const modelOptionsRef = useRef(modelOptions);
-  modelOptionsRef.current = modelOptions;
-  useEffect(() => {
-    setSelectedModels((current) => keepValidModels(modelOptionsRef.current, current));
-  }, [selectedKeyId, keyRestricted, catalogueKey]);
+  const updateCurrentTool = useCallback(
+    (updater: (prev: ToolConfigState) => ToolConfigState) => {
+      if (!activeToolId) return;
+      setToolConfigs((all) => {
+        const base: ToolConfigState = all[activeToolId] || {
+          keyId: defaultKeyId,
+          models: [],
+          slots: [],
+        };
+        return { ...all, [activeToolId]: updater(base) };
+      });
+    },
+    [activeToolId, defaultKeyId]
+  );
 
+  /** Build the initial model list for a key (auto-loads restricted key's allowed entries). */
+  const buildDefaultSelectionForKey = useCallback(
+    (
+      tool: CliToolDef,
+      key: ApiKeyItem | null,
+      scopedProviders: AdminConfigResponse["providers"],
+      scopedCombos: ComboConfig[],
+      scopedOptions: CliModelOption[]
+    ): { models: string[]; slots: string[] } => {
+      const firstConcrete = scopedOptions.find((o) => !o.wildcard && !o.unknown)?.value || "";
+      if (tool.slots && tool.slots.length > 0) {
+        const concreteList = scopedOptions.filter((o) => !o.wildcard && !o.unknown).map((o) => o.value);
+        const slots = tool.slots.map((_, idx) => concreteList[idx] || firstConcrete || "");
+        return { models: [], slots };
+      }
+      // Multi-model tool: if key is restricted, auto-load all its allowed models/wildcards!
+      if (isKeyRestricted(key)) {
+        const allowedRaw = (key?.allowedModels || []).map((s) => s.trim()).filter(Boolean);
+        const validProviderIds = new Set(scopedProviders.map((p) => p.id.toLowerCase()));
+        const validComboIds = new Map(scopedCombos.map((c) => [c.id.toLowerCase(), c.id]));
+        const validConcreteMap = new Map(
+          scopedOptions.filter((o) => !o.wildcard && !o.unknown).map((o) => [o.value.toLowerCase(), o.value])
+        );
+        const loaded: string[] = [];
+        for (const raw of allowedRaw) {
+          const lower = raw.toLowerCase();
+          if (lower.endsWith("/*")) {
+            const pid = lower.slice(0, -2);
+            if (validProviderIds.has(pid) && !loaded.includes(`${pid}/*`)) {
+              loaded.push(`${pid}/*`);
+            }
+            continue;
+          }
+          const comboId = validComboIds.get(lower);
+          if (comboId && !loaded.includes(comboId)) {
+            loaded.push(comboId);
+            continue;
+          }
+          const exact = validConcreteMap.get(lower);
+          if (exact && !loaded.includes(exact)) {
+            loaded.push(exact);
+            continue;
+          }
+          // Bare model id matching a scoped provider model
+          for (const p of scopedProviders) {
+            for (const m of p.models || []) {
+              const bare = m.startsWith(`${p.id}/`) ? m.slice(p.id.length + 1) : m;
+              if (bare.toLowerCase() === lower) {
+                const full = `${p.id}/${bare}`;
+                if (!loaded.includes(full)) loaded.push(full);
+              }
+            }
+          }
+        }
+        return { models: loaded.length > 0 ? loaded : firstConcrete ? [firstConcrete] : [], slots: [] };
+      }
+      return { models: firstConcrete ? [firstConcrete] : [], slots: [] };
+    },
+    []
+  );
+
+  // Re-validate or initialize the active tool's selection when the tool, key, or catalogue changes.
+  const catalogueKey = `${keyItems.length}:${combos.length}:${providers.length}`;
+  const scopedRef = useRef({ pickerProviders, pickerCombos, modelOptions });
+  scopedRef.current = { pickerProviders, pickerCombos, modelOptions };
+
+  useEffect(() => {
+    if (!selectedTool) return;
+    const { pickerProviders: sp, pickerCombos: sc, modelOptions: opts } = scopedRef.current;
+    if (opts.length === 0) return;
+
+    const validProviderWildcards = new Set(sp.map((p) => `${p.id.toLowerCase()}/*`));
+    const validOptionSet = new Set(opts.filter((o) => !o.unknown).map((o) => o.value));
+
+    updateCurrentTool((prev) => {
+      if (selectedTool.slots && selectedTool.slots.length > 0) {
+        const defaults = buildDefaultSelectionForKey(selectedTool, selectedKey, sp, sc, opts);
+        const nextSlots = selectedTool.slots.map((_, idx) => {
+          const cur = prev.slots[idx];
+          return cur && validOptionSet.has(cur) ? cur : defaults.slots[idx] || "";
+        });
+        const changed =
+          nextSlots.length !== prev.slots.length ||
+          nextSlots.some((v, i) => v !== prev.slots[i]);
+        return changed ? { ...prev, keyId: selectedKeyId, slots: nextSlots } : prev;
+      }
+
+      // Multi-model tool: keep only valid concrete models, combos, or `provider/*` wildcards.
+      const kept = prev.models.filter((v) => {
+        if (v.endsWith("/*")) return validProviderWildcards.has(v.toLowerCase());
+        return validOptionSet.has(v);
+      });
+      if (kept.length > 0) {
+        const same = kept.length === prev.models.length && kept.every((v, i) => v === prev.models[i]);
+        return same ? prev : { ...prev, keyId: selectedKeyId, models: kept };
+      }
+      const defaults = buildDefaultSelectionForKey(selectedTool, selectedKey, sp, sc, opts);
+      return { ...prev, keyId: selectedKeyId, models: defaults.models };
+    });
+  }, [activeToolId, selectedKeyId, keyRestricted, catalogueKey, selectedTool, selectedKey, updateCurrentTool, buildDefaultSelectionForKey]);
+
+  const handleSelectKey = (nextKeyId: string) => {
+    if (!selectedTool) return;
+    const nextKey = keyItems.find((k) => k.id === nextKeyId) || null;
+    const nextRestricted = isKeyRestricted(nextKey);
+    const allowed = new Set((nextKey?.allowedModels || []).map((m) => m.trim().toLowerCase()));
+    const nextProviders = !nextRestricted
+      ? providers
+      : providers
+          .map((p) => {
+            const pid = p.id.toLowerCase();
+            const hasWildcard = allowed.has(`${pid}/*`) || allowed.has("*");
+            const models = (p.models || []).filter((m) => {
+              if (hasWildcard) return true;
+              const bare = m.startsWith(`${p.id}/`) ? m.slice(p.id.length + 1) : m;
+              return allowed.has(`${pid}/${bare.toLowerCase()}`) || allowed.has(bare.toLowerCase());
+            });
+            return { ...p, models };
+          })
+          .filter((p) => (p.models || []).length > 0);
+    const nextCombos = !nextRestricted
+      ? combos
+      : combos.filter((c) => allowed.has(c.id.toLowerCase()));
+    const nextOptions = listCliModelOptions(nextProviders, nextCombos);
+    const defaults = buildDefaultSelectionForKey(
+      selectedTool,
+      nextKey,
+      nextProviders,
+      nextCombos,
+      nextOptions
+    );
+    // Immediately load the new key's scoped models/slots.
+    updateCurrentTool(() => ({
+      keyId: nextKeyId,
+      models: defaults.models,
+      slots: defaults.slots,
+    }));
+  };
+
+  const selectedModels = currentConfig.models;
+  const selectedSlots = currentConfig.slots;
   const keyValue = selectedKey ? selectedKey.id : "";
   const noApiKeys = !dataLoading && keyItems.length === 0;
 
@@ -259,14 +440,46 @@ export default function CliToolsPage() {
   const noUsableModel = modelOptions.length === 0 || !hasConcreteModel(modelOptions);
   const selectedUnknown = selectedModels.some((v) => unknownOptions.some((o) => o.value === v));
 
-  const usableModels = useMemo(
-    () =>
-      selectedModels
-        .map((v) => modelOptions.find((o) => o.value === v))
-        .filter((o): o is CliModelOption => Boolean(o) && !o!.unknown && !o!.wildcard)
-        .map((o) => o.value),
-    [selectedModels, modelOptions]
-  );
+  /**
+   * Concrete models sent to `buildSnippet`:
+   * - For fixed-slot tools: exact slot array `[slot0, slot1, ...]`.
+   * - For multi-model tools: expands any `provider/*` wildcard into all concrete
+   *   models of that provider allowed by the selected key (never emits `provider/*`).
+   */
+  const usableModels = useMemo(() => {
+    if (!selectedTool) return [];
+    const validSet = new Set(
+      modelOptions.filter((o) => !o.unknown && !o.wildcard).map((o) => o.value)
+    );
+    if (selectedTool.slots && selectedTool.slots.length > 0) {
+      const resolved = selectedSlots.map((v) => (v && validSet.has(v) ? v : ""));
+      const firstValid = resolved.find(Boolean);
+      if (!firstValid) return [];
+      return resolved.map((v) => v || firstValid);
+    }
+    const expanded: string[] = [];
+    const seen = new Set<string>();
+    const pushUnique = (val: string) => {
+      if (!val || seen.has(val) || !validSet.has(val)) return;
+      seen.add(val);
+      expanded.push(val);
+    };
+    for (const entry of selectedModels) {
+      if (entry.endsWith("/*")) {
+        const pid = entry.slice(0, -2).toLowerCase();
+        const prov = pickerProviders.find((p) => p.id.toLowerCase() === pid);
+        if (prov) {
+          for (const m of prov.models || []) {
+            const bare = m.startsWith(`${prov.id}/`) ? m.slice(prov.id.length + 1) : m;
+            pushUnique(`${prov.id}/${bare}`);
+          }
+        }
+      } else {
+        pushUnique(entry);
+      }
+    }
+    return expanded;
+  }, [selectedTool, selectedSlots, selectedModels, modelOptions, pickerProviders]);
 
   const snippet = useMemo(() => {
     if (!selectedTool || !selectedKey || noUsableModel || selectedUnknown || usableModels.length === 0) return "";
@@ -276,18 +489,14 @@ export default function CliToolsPage() {
       apiKey: keyValue,
       models: usableModels,
     });
-  }, [selectedTool, selectedKey, origin, keyValue, usableModels, noUsableModel]);
+  }, [selectedTool, selectedKey, origin, keyValue, usableModels, noUsableModel, selectedUnknown]);
 
-  /** Models the current tool's config cannot hold (beyond its model slots). */
-  const droppedNote = useMemo(() => {
-    if (!selectedTool || usableModels.length === 0) return "";
-    const slots = SINGLE_MODEL_TOOLS.has(selectedTool.id) ? 1 : selectedTool.id === "claude" ? 4 : Infinity;
-    if (usableModels.length <= slots) return "";
-    const dropped = usableModels.slice(slots);
-    return `This tool's config has ${slots === 1 ? "a single model slot" : `${slots} model slots`}: only ${usableModels
-      .slice(0, slots)
-      .join(", ")} ${slots === 1 ? "is" : "are"} written. Not included: ${dropped.join(", ")}.`;
-  }, [selectedTool, usableModels]);
+  /** Masked preview of the snippet (hides the real API key on screen; Copy uses `snippet`). */
+  const displaySnippet = useMemo(() => {
+    if (!snippet) return "";
+    if (revealToken || !keyValue) return snippet;
+    return snippet.split(keyValue).join(maskTokenForDisplay(keyValue));
+  }, [snippet, revealToken, keyValue]);
 
   /** A combo tick adds all of its target models (and vice versa). */
   const handleToggleCombo = (comboId: string, nextSelected: boolean) => {
@@ -295,46 +504,80 @@ export default function CliToolsPage() {
     const targets = (combo?.targets || [])
       .map((target) => `${target.provider}/${target.model}`)
       .filter((value) => modelOptions.some((o) => o.value === value && !o.unknown));
-    setSelectedModels((current) => {
+    updateCurrentTool((prev) => {
       if (!nextSelected) {
-        return current.filter((v) => v !== comboId && !targets.includes(v));
+        return { ...prev, models: prev.models.filter((v) => v !== comboId && !targets.includes(v)) };
       }
-      const next = [...current];
+      const next = [...prev.models];
       if (!next.includes(comboId)) next.push(comboId);
       for (const target of targets) if (!next.includes(target)) next.push(target);
-      return next;
+      return { ...prev, models: next };
     });
   };
 
   const handlePickerSelect = (item: SelectableModelItem) => {
+    if (activeSlotIndex !== null && selectedTool?.slots) {
+      updateCurrentTool((prev) => {
+        const nextSlots = selectedTool.slots!.map((_, idx) => prev.slots[idx] || "");
+        nextSlots[activeSlotIndex] = item.value;
+        return { ...prev, slots: nextSlots };
+      });
+      setModelPickerOpen(false);
+      setActiveSlotIndex(null);
+      return;
+    }
+    if (item.value.endsWith("/*")) {
+      // Selecting a whole provider highlights ONLY the provider header (stores `provider/*`)
+      // and drops individual child entries of that provider; snippet expands it to real models.
+      const prefix = `${item.value.slice(0, -2).toLowerCase()}/`;
+      updateCurrentTool((prev) => {
+        const filtered = prev.models.filter(
+          (v) => v.toLowerCase() !== item.value.toLowerCase() && !v.toLowerCase().startsWith(prefix)
+        );
+        return { ...prev, models: [...filtered, item.value] };
+      });
+      return;
+    }
     if (pickerCombos.some((c) => c.id === item.value)) {
       handleToggleCombo(item.value, true);
       return;
     }
-    setSelectedModels((cur) => (cur.includes(item.value) ? cur : [...cur, item.value]));
+    updateCurrentTool((prev) => ({
+      ...prev,
+      models: prev.models.includes(item.value) ? prev.models : [...prev.models, item.value],
+    }));
   };
 
   const handlePickerDeselect = (item: SelectableModelItem) => {
+    if (activeSlotIndex !== null) return;
     if (pickerCombos.some((c) => c.id === item.value)) {
       handleToggleCombo(item.value, false);
       return;
     }
-    setSelectedModels((cur) => cur.filter((v) => v !== item.value));
+    updateCurrentTool((prev) => ({
+      ...prev,
+      models: prev.models.filter((v) => v.toLowerCase() !== item.value.toLowerCase()),
+    }));
   };
 
   const handlePickerSelectBatch = (items: SelectableModelItem[]) => {
-    setSelectedModels((cur) => {
-      const next = [...cur];
+    if (activeSlotIndex !== null) return;
+    updateCurrentTool((prev) => {
+      const next = [...prev.models];
       for (const item of items) {
         if (!next.includes(item.value)) next.push(item.value);
       }
-      return next;
+      return { ...prev, models: next };
     });
   };
 
   const handlePickerDeselectBatch = (items: SelectableModelItem[]) => {
-    const remove = new Set(items.map((i) => i.value));
-    setSelectedModels((cur) => cur.filter((v) => !remove.has(v)));
+    if (activeSlotIndex !== null) return;
+    const remove = new Set(items.map((i) => i.value.toLowerCase()));
+    updateCurrentTool((prev) => ({
+      ...prev,
+      models: prev.models.filter((v) => !remove.has(v.toLowerCase())),
+    }));
   };
 
   // Decision endpoint (POST /v1/decisions): not a chat model, so it has its own
@@ -352,12 +595,16 @@ export default function CliToolsPage() {
     () => buildDecideCurl(keyValue || "<YOUR_API_KEY>", origin),
     [keyValue, origin]
   );
+  const displayDecideCurl = useMemo(() => {
+    if (revealToken || !keyValue) return decideCurl;
+    return decideCurl.split(keyValue).join(maskTokenForDisplay(keyValue));
+  }, [decideCurl, revealToken, keyValue]);
 
-  const handleCopy = async () => {
+  const handleCopyText = async (text: string, kind: "snippet" | "decide") => {
     try {
-      await navigator.clipboard.writeText(snippet);
-      setCopied(true);
-      setTimeout(() => setCopied(false), 1800);
+      await navigator.clipboard.writeText(text);
+      setCopiedKey(kind);
+      setTimeout(() => setCopiedKey(""), 1800);
     } catch {
       notify("warning", "Clipboard access blocked");
     }
@@ -393,7 +640,11 @@ export default function CliToolsPage() {
             key={tool.id}
             hover
             padding="sm"
-            onClick={() => setSelectedTool(tool)}
+            onClick={() => {
+              setSelectedTool(tool);
+              setRevealToken(false);
+              setActiveSlotIndex(null);
+            }}
             className="flex flex-col justify-between gap-4"
           >
             <div className="flex items-start justify-between gap-3">
@@ -423,7 +674,11 @@ export default function CliToolsPage() {
 
       <Modal
         isOpen={Boolean(selectedTool)}
-        onClose={() => setSelectedTool(null)}
+        onClose={() => {
+          setSelectedTool(null);
+          setActiveSlotIndex(null);
+          setModelPickerOpen(false);
+        }}
         title={selectedTool ? `${selectedTool.name} — ${t("cli.configure")}` : ""}
         size="lg"
       >
@@ -459,7 +714,7 @@ export default function CliToolsPage() {
                   label={t("cli.selectKey")}
                   options={keyOptions}
                   value={selectedKeyId}
-                  onChange={(e) => setSelectedKeyId(e.target.value)}
+                  onChange={(e) => handleSelectKey(e.target.value)}
                   hint={
                     keyRestricted
                       ? t("cli.restrictedKeyHint", {
@@ -470,67 +725,116 @@ export default function CliToolsPage() {
                 />
               )}
 
-              {/* Models / Combos picker (opens ModelSelectModal like Restricted Models) */}
-              <div className="flex flex-col gap-2">
-                <div className="flex items-center justify-between gap-2">
-                  <div className="flex items-center gap-2">
-                    <label className="text-sm font-medium text-text-main">{t("cli.selectModel")}</label>
-                    {selectedModels.length > 0 && (
-                      <span className="text-[11px] font-medium text-primary">
-                        ({selectedModels.length} selected)
-                      </span>
-                    )}
-                  </div>
-                  <div className="flex items-center gap-1.5">
-                    {selectedModels.length > 0 && (
-                      <Button
-                        size="xs"
-                        variant="ghost"
-                        onClick={() => setSelectedModels([])}
-                      >
-                        Clear
-                      </Button>
-                    )}
-                    <Button
-                      size="xs"
-                      variant="secondary"
-                      icon="add"
-                      onClick={() => setModelPickerOpen(true)}
-                      disabled={noApiKeys || modelOptions.length === 0}
-                    >
-                      Select Models
-                    </Button>
+              {/* Fixed-slot tools (Claude Code 4 slots, DeepSeek TUI / Codex 1 slot) vs Multi-model (OpenCode) */}
+              {selectedTool.slots && selectedTool.slots.length > 0 ? (
+                <div className="flex flex-col gap-2">
+                  <label className="text-sm font-medium text-text-main">{t("cli.selectModel")}</label>
+                  <div className="flex flex-col gap-2 rounded-xl border border-border-subtle bg-surface-2/30 p-2.5">
+                    {selectedTool.slots.map((slot, idx) => {
+                      const mapped = selectedSlots[idx] || "";
+                      return (
+                        <div
+                          key={slot.key}
+                          className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 rounded-lg border border-border-subtle bg-bg px-3 py-2"
+                        >
+                          <div className="min-w-0 flex flex-col">
+                            <span className="text-xs font-semibold text-text-main">{slot.label}</span>
+                            {slot.envName && (
+                              <code className="text-[10px] font-mono text-text-muted">{slot.envName}</code>
+                            )}
+                          </div>
+                          <div className="flex items-center justify-between sm:justify-end gap-2 min-w-0">
+                            <code className="text-xs font-mono text-primary truncate max-w-[220px] sm:max-w-[260px]">
+                              {mapped || "—"}
+                            </code>
+                            <Button
+                              size="xs"
+                              variant="secondary"
+                              icon="tune"
+                              disabled={noApiKeys || modelOptions.length === 0}
+                              onClick={() => {
+                                setActiveSlotIndex(idx);
+                                setModelPickerOpen(true);
+                              }}
+                            >
+                              Select
+                            </Button>
+                          </div>
+                        </div>
+                      );
+                    })}
                   </div>
                 </div>
-
-                {selectedModels.length > 0 ? (
-                  <div
-                    className="flex flex-wrap gap-1.5 max-h-28 overflow-y-auto rounded-xl border border-border-subtle bg-surface-2/40 p-2"
-                    data-cli-selected-models
-                  >
-                    {selectedModels.map((v) => (
-                      <span
-                        key={v}
-                        className="inline-flex items-center gap-1 rounded-lg border border-primary/30 bg-primary/10 px-2 py-0.5 text-[11px] font-mono text-primary"
-                      >
-                        <span className="break-all">{v}</span>
-                        <button
-                          type="button"
-                          aria-label={`Remove ${v}`}
-                          onClick={() => setSelectedModels((cur) => cur.filter((x) => x !== v))}
-                          className="material-symbols-outlined text-[13px] leading-none hover:text-red-500 cursor-pointer"
+              ) : (
+                <div className="flex flex-col gap-2">
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="flex items-center gap-2">
+                      <label className="text-sm font-medium text-text-main">{t("cli.selectModel")}</label>
+                      {usableModels.length > 0 && (
+                        <span className="text-[11px] font-medium text-primary">
+                          ({usableModels.length} models)
+                        </span>
+                      )}
+                    </div>
+                    <div className="flex items-center gap-1.5">
+                      {selectedModels.length > 0 && (
+                        <Button
+                          size="xs"
+                          variant="ghost"
+                          onClick={() => updateCurrentTool((prev) => ({ ...prev, models: [] }))}
                         >
-                          close
-                        </button>
-                      </span>
-                    ))}
+                          Clear
+                        </Button>
+                      )}
+                      <Button
+                        size="xs"
+                        variant="secondary"
+                        icon="add"
+                        onClick={() => {
+                          setActiveSlotIndex(null);
+                          setModelPickerOpen(true);
+                        }}
+                        disabled={noApiKeys || modelOptions.length === 0}
+                      >
+                        Select Models
+                      </Button>
+                    </div>
                   </div>
-                ) : (
-                  <p className="text-xs text-text-muted">
-                    {modelOptions.length === 0 ? t("cli.noModelsForKey") : "Click Select Models to pick models or combos."}
-                  </p>
-                )}
-              </div>
+
+                  {selectedModels.length > 0 ? (
+                    <div
+                      className="flex flex-wrap gap-1.5 max-h-28 overflow-y-auto rounded-xl border border-border-subtle bg-surface-2/40 p-2"
+                      data-cli-selected-models
+                    >
+                      {selectedModels.map((v) => (
+                        <span
+                          key={v}
+                          className="inline-flex items-center gap-1 rounded-lg border border-primary/30 bg-primary/10 px-2 py-0.5 text-[11px] font-mono text-primary"
+                        >
+                          <span className="break-all">{v}</span>
+                          <button
+                            type="button"
+                            aria-label={`Remove ${v}`}
+                            onClick={() =>
+                              updateCurrentTool((prev) => ({
+                                ...prev,
+                                models: prev.models.filter((x) => x !== v),
+                              }))
+                            }
+                            className="material-symbols-outlined text-[13px] leading-none hover:text-red-500 cursor-pointer"
+                          >
+                            close
+                          </button>
+                        </span>
+                      ))}
+                    </div>
+                  ) : (
+                    <p className="text-xs text-text-muted">
+                      {modelOptions.length === 0 ? t("cli.noModelsForKey") : "Click Select Models to pick models or combos."}
+                    </p>
+                  )}
+                </div>
+              )}
             </div>
 
             {unknownOptions.length > 0 && (
@@ -546,19 +850,32 @@ export default function CliToolsPage() {
             )}
 
             <div className="flex flex-col gap-1.5">
-              <div className="flex items-center justify-between">
+              <div className="flex items-center justify-between gap-2">
                 <label className="text-sm font-medium text-text-main">{t("cli.snippet")}</label>
-                <Button
-                  size="xs"
-                  variant="secondary"
-                  icon={copied ? "check" : "content_copy"}
-                  onClick={handleCopy}
-                  disabled={noApiKeys || !selectedKey || noUsableModel || usableModels.length === 0}
-                >
-                  {copied ? t("common.copied") : t("common.copy")}
-                </Button>
+                <div className="flex items-center gap-1.5">
+                  {keyValue && (
+                    <Button
+                      size="xs"
+                      variant="ghost"
+                      icon={revealToken ? "visibility_off" : "visibility"}
+                      onClick={() => setRevealToken((v) => !v)}
+                      title={revealToken ? "Hide token" : "Show token"}
+                    >
+                      {revealToken ? "Hide" : "Show"}
+                    </Button>
+                  )}
+                  <Button
+                    size="xs"
+                    variant="secondary"
+                    icon={copiedKey === "snippet" ? "check" : "content_copy"}
+                    onClick={() => void handleCopyText(snippet, "snippet")}
+                    disabled={noApiKeys || !selectedKey || noUsableModel || selectedUnknown || usableModels.length === 0}
+                  >
+                    {copiedKey === "snippet" ? t("common.copied") : t("common.copy")}
+                  </Button>
+                </div>
               </div>
-              {noApiKeys || !selectedKey || noUsableModel || usableModels.length === 0 ? (
+              {noApiKeys || !selectedKey || noUsableModel || selectedUnknown || usableModels.length === 0 ? (
                 <div className="rounded-xl border border-amber-500/40 bg-amber-500/10 p-3 text-xs text-amber-600 dark:text-amber-400 flex items-start gap-2">
                   <span className="material-symbols-outlined text-[16px] shrink-0">warning</span>
                   <span>
@@ -570,31 +887,30 @@ export default function CliToolsPage() {
                   </span>
                 </div>
               ) : (
-                <>
-                  <pre className="max-h-72 overflow-auto rounded-xl border border-border-subtle bg-bg p-3 text-[11px] leading-relaxed font-mono text-text-main whitespace-pre-wrap break-all">
-                    {snippet}
-                  </pre>
-                  {droppedNote && (
-                    <div
-                      className="rounded-xl border border-amber-500/40 bg-amber-500/10 p-3 text-xs text-amber-600 dark:text-amber-400 flex items-start gap-2"
-                      data-cli-dropped-note
-                    >
-                      <span className="material-symbols-outlined text-[16px] shrink-0">info</span>
-                      <span>{droppedNote}</span>
-                    </div>
-                  )}
-                </>
+                <pre className="max-h-72 overflow-auto rounded-xl border border-border-subtle bg-bg p-3 text-[11px] leading-relaxed font-mono text-text-main whitespace-pre-wrap break-all">
+                  {displaySnippet}
+                </pre>
               )}
             </div>
 
             {!noApiKeys && selectedKey && (decideAllowed ? (
               <div className="flex flex-col gap-2 rounded-xl border border-border-subtle bg-surface-2/40 p-3">
-                <div>
-                  <p className="text-sm font-semibold text-text-main">{t("cli.decideSection")}</p>
-                  <p className="text-xs text-text-muted mt-0.5">{t("cli.decideDesc")}</p>
+                <div className="flex items-start justify-between gap-2">
+                  <div>
+                    <p className="text-sm font-semibold text-text-main">{t("cli.decideSection")}</p>
+                    <p className="text-xs text-text-muted mt-0.5">{t("cli.decideDesc")}</p>
+                  </div>
+                  <Button
+                    size="xs"
+                    variant="secondary"
+                    icon={copiedKey === "decide" ? "check" : "content_copy"}
+                    onClick={() => void handleCopyText(decideCurl, "decide")}
+                  >
+                    {copiedKey === "decide" ? t("common.copied") : t("common.copy")}
+                  </Button>
                 </div>
                 <pre className="max-h-56 overflow-auto rounded-lg border border-border-subtle bg-bg p-3 text-[11px] leading-relaxed font-mono text-text-main whitespace-pre-wrap break-all">
-                  {decideCurl}
+                  {displayDecideCurl}
                 </pre>
               </div>
             ) : (
@@ -609,13 +925,26 @@ export default function CliToolsPage() {
 
       <ModelSelectModal
         isOpen={modelPickerOpen}
-        onClose={() => setModelPickerOpen(false)}
-        title={t("cli.selectModel")}
+        onClose={() => {
+          setModelPickerOpen(false);
+          setActiveSlotIndex(null);
+        }}
+        title={
+          activeSlotIndex !== null && selectedTool?.slots?.[activeSlotIndex]
+            ? `${selectedTool.name} — ${selectedTool.slots[activeSlotIndex].label}`
+            : t("cli.selectModel")
+        }
         providers={pickerProviders}
         combos={pickerCombos}
-        addedModelValues={selectedModels}
-        allowProviderWildcard={false}
-        expandProviderModels
+        addedModelValues={
+          activeSlotIndex !== null
+            ? selectedSlots[activeSlotIndex]
+              ? [selectedSlots[activeSlotIndex]]
+              : []
+            : selectedModels
+        }
+        closeOnSelect={activeSlotIndex !== null}
+        allowProviderWildcard={activeSlotIndex === null}
         onSelect={handlePickerSelect}
         onDeselect={handlePickerDeselect}
         onSelectBatch={handlePickerSelectBatch}

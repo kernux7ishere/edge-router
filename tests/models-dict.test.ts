@@ -138,6 +138,16 @@ describe("models.dev extraction (indexOf + small parse)", () => {
     expect(extractManyByKeys(DICT_BODY, Array.from({ length: 60 }, (_, i) => `k${i}`)).length).toBe(0);
   });
 
+  it("matches bare model names and mismatched vendor prefixes against vendor/model entries", () => {
+    // Bare model name `vision-pro` matches `acme/vision-pro` without needing the prefix.
+    const bare = dictEntryFromText(DICT_BODY, "vision-pro");
+    expect(bare).toMatchObject({ ctx: 200000, toolCall: true, reasoning: true });
+
+    // Mismatched vendor `other-vendor/vision-pro` falls back to bare `vision-pro` → `acme/vision-pro`.
+    const mismatched = dictEntryFromText(DICT_BODY, "other-vendor/vision-pro");
+    expect(mismatched).toMatchObject({ ctx: 200000, toolCall: true, reasoning: true });
+  });
+
   it("maps modalities and limits to our bits", () => {
     const tts = toDictEntry({
       modalities: { input: ["text"], output: ["audio"] },
@@ -170,8 +180,8 @@ describe("models.dev extraction (indexOf + small parse)", () => {
     // The canonical id strips the vendor prefix, so the vendor-qualified key is
     // also searched.
     expect(dictEntryFromText(DICT_BODY, "stt-whisper-large-v3")?.ctx).toBeUndefined();
-    // Bare names search only the canonical key (one indexOf).
-    expect(dictEntryFromText(DICT_BODY, "whisper-large-v3")).toBeUndefined();
+    // Bare names match `"<any-vendor>/<canon>"` in models.dev.
+    expect(dictEntryFromText(DICT_BODY, "whisper-large-v3")?.ctx).toBe(448);
     expect(dictEntryFromText(DICT_BODY, "openai/whisper-large-v3")?.ctx).toBe(448);
     expect(dictEntryFromText(DICT_BODY, "not-in-dict")).toBeUndefined();
   });
@@ -216,8 +226,8 @@ describe("dict state + cooldown", () => {
     // parser must keep the real entry and resolve both requested models.
     expect(result.resolved).toBeGreaterThanOrEqual(1);
     expect(entries["vision-pro"]?.ctx).toBe(200000);
-    // A bare name has no vendor, so the vendor-qualified key is not searched.
-    expect(entries["whisper-large-v3"]).toBeUndefined();
+    // Bare names also match vendor-qualified entries in models.dev.
+    expect(entries["whisper-large-v3"]?.ctx).toBe(448);
     const state = await readDictState(kv);
     expect(state.lastDictStatus).toBe("ok");
     expect(state.lastDictAttempt).toBeGreaterThan(0);
