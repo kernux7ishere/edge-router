@@ -228,7 +228,7 @@ describe("P2-R1 deriveChatList uses the kind bitmask", () => {
 // P2-S3 + CLI Tools default model
 // ---------------------------------------------------------------------------
 describe("P2-S3 defaultOutputStyle is validated", () => {
-  const src = read("src/admin/routes.ts");
+  const src = read("src/admin/routesSystem.ts");
 
   it("rejects an unknown output style with 400", () => {
     expect(src).toContain("GATEWAY_OUTPUT_STYLES");

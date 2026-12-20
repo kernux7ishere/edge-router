@@ -3,249 +3,60 @@ import { ANTIGRAVITY_PUBLIC_CONFIG } from "@/config/constants";
 import { normalizeProviderId } from "@/config/providerAliases";
 import { getProviderModelSet, getStaticCatalog } from "@/config/modelRegistry";
 import { PROVIDER_REGISTRY } from "@/config/providers";
-import { getMany, type BulkKvGet } from "@/models/kvBatch";
-
-export interface ProviderCredential {
-  id?: string;
-  apiKey: string;
-  name?: string;
-  priority?: number;
-  enabled?: boolean;
-  createdAt?: string;
-  /** Why the credential is disabled (set whenever it is switched off). */
-  disabledReason?: string;
-  /** ISO timestamp of when it was disabled. */
-  disabledAt?: string;
-  /**
-   * Per-connection proxy pool override.
-   *   - undefined → inherit the provider assignment
-   *   - "none"    → force a direct connection (ignore provider assignment/relay)
-   *   - "<poolId>" → use this proxy pool
-   */
-  proxyPoolId?: string;
-}
-
-export type ProxyStrategy = "none" | "round-robin" | "random";
-
-export interface ProxyEntry {
-  id: string;
-  url: string;
-  label?: string;
-  enabled: boolean;
-}
-
-export interface ProxyPool {
-  id: string;
-  name: string;
-  entries: ProxyEntry[];
-  enabled: boolean;
-  /**
-   * Relay URL for this pool only (a template with `{url}` or a prefix). A
-   * relay close to the pool's region keeps latency down; empty falls back to
-   * the provider relay, then the global `gatewaySettings.proxyRelayUrl`.
-   */
-  relayUrl?: string;
-  createdAt?: string;
-  updatedAt?: string;
-}
-
-export interface ProxyAssignment {
-  /** Proxy pool id, "none" for explicit direct, or empty for unassigned. */
-  poolId: string;
-  strategy: ProxyStrategy;
-}
-
-// =============================================================================
-// EdgeRouter Admin Store (persisted in Cloudflare KV OMNI_KEYS)
-// =============================================================================
-
-export interface CustomProvider {
-  id: string;
-  name: string;
-  baseUrl: string;
-  apiKeys: string[];
-  protocol: "openai" | "anthropic";
-  models: string[];
-  freeTier: boolean;
-  costPerMillionInput: number;
-  costPerMillionOutput: number;
-  supportsStreaming: boolean;
-  supportsTools: boolean;
-  supportsVision: boolean;
-  /** Explicit icon URL; when empty the icon is discovered from `baseUrl`. */
-  iconUrl?: string;
-  /** Timestamp of the last stored icon, used for cache busting. */
-  iconUpdatedAt?: number;
-}
-
-export interface AdminSearchConfig {
-  activeProvider:
-    | "auto"
-    | "searxng"
-    | "duckduckgo"
-    | "tavily"
-    | "serper"
-    | "brave"
-    | "firecrawl"
-    | "exa"
-    | "context7"
-    | "linkup"
-    | "searchapi"
-    | "ydc";
-  /** Ordered cascade list for Web Search providers (Settings). */
-  searchOrder?: string[];
-  /** Providers disabled specifically for Web Search (even if enabled globally). */
-  disabledSearchProviders?: string[];
-  /** Ordered cascade list for Web Fetch providers (Settings). */
-  fetchOrder?: string[];
-  /** Providers disabled specifically for Web Fetch (even if enabled globally). */
-  disabledFetchProviders?: string[];
-  searxngUrl?: string;
-  tavilyApiKey?: string;
-  serperApiKey?: string;
-  braveApiKey?: string;
-  firecrawlApiKey?: string;
-  exaApiKey?: string;
-  context7ApiKey?: string;
-  linkupApiKey?: string;
-  searchapiApiKey?: string;
-  ydcApiKey?: string;
-}
-
-export interface VirtualApiKey {
-  id: string;
-  name: string;
-  createdAt: string;
-  restricted?: boolean;
-  allowedModels: string[];
-  rpmLimit?: number;
-  dailyBudgetUsd?: number;
-  monthlyBudgetUsd?: number;
-  totalRequests: number;
-  lastUsedAt?: string;
-  enabled: boolean;
-}
-
-export interface ComboTarget {
-  provider: string;
-  model: string;
-  weight?: number;
-  priority?: number;
-}
-
-export interface ComboConfig {
-  id: string;
-  name: string;
-  description?: string;
-  strategy:
-    | "priority"
-    | "round-robin"
-    | "p2c"
-    | "lowest-cost"
-    | "random"
-    /** Latency-aware: lowest measured TTFT first (priority order until data exists). */
-    | "auto-combo";
-  targets: ComboTarget[];
-  enabled: boolean;
-  createdAt?: string;
-  updatedAt?: string;
-}
-
-export interface AntigravityOAuthConfig {
-  clientId: string;
-  clientSecret: string;
-  updatedAt?: string;
-}
-
-export interface GatewaySettings {
-  defaultRoutingStrategy?: string;
-  defaultOutputStyle?: string;
-  enableModalityBridge?: boolean;
-  enableContextCompression?: boolean;
-  enableJinaReader?: boolean;
-  enableMcpServer?: boolean;
-  enableQuotaSharing?: boolean;
-  enableCircuitBreaker?: boolean;
-  disabledCircuitProviders?: string[];
-  /**
-   * Global relay URL used to dial HTTP/SOCKS5 proxy pools.
-   * Cloudflare Workers cannot dial those proxies directly, so requests go
-   * through a relay deployment which performs the upstream dial.
-   */
-  proxyRelayUrl?: string;
-}
-
-/**
- * How multiple API keys for one provider are chosen per request.
- *  - priority:    exhaust the highest-priority tier first (round-robin inside).
- *  - round-robin: rotate across all enabled keys evenly.
- *  - random:      pick a random enabled key.
- *  - least-used:  pick the key used least often by this isolate.
- */
-export type KeyStrategy = "priority" | "round-robin" | "random" | "least-used";
-
-export interface ProviderSettings {
-  /** Key rotation strategy. Defaults to "priority". */
-  keyStrategy?: KeyStrategy;
-  /** Sticky-session window (minutes) for least-used/round-robin balancing. */
-  stickySessionMinutes?: number;
-  /**
-   * How this provider reaches its upstream: direct from the Worker, or through
-   * the Egress Durable Object. Unset keeps the historical default
-   * (`gemini` → "do", every other provider → "direct").
-   */
-  egressMode?: "direct" | "do";
-  /**
-   * Durable Object location hint (a Cloudflare hint such as `wnam`/`weur`).
-   * Only meaningful with `egressMode: "do"`; defaults to `wnam`.
-   */
-  egressRegion?: string;
-}
-
-/**
- * Structural view of the stored config. The admin mutators need the full type;
- * the request hot path (registered provider clone, candidate resolution) only
- * reads a subset, so narrowing here is safe and keeps those caches honest.
- */
-export type AdminConfigView = Pick<
+import type {
   AdminConfig,
-  | "providerStates"
-  | "modelStates"
-  | "customModels"
-  | "removedModels"
-  | "customProviders"
-  | "combos"
->;
+  AdminConfigView,
+  AdminSearchConfig,
+  AntigravityOAuthConfig,
+  ComboConfig,
+  ComboTarget,
+  CustomProvider,
+  GatewaySettings,
+  KeyStrategy,
+  ProviderCredential,
+  ProviderSettings,
+  ProxyAssignment,
+  ProxyEntry,
+  ProxyPool,
+  ProxyStrategy,
+  VirtualApiKey,
+} from "./storeTypes";
+import {
+  batchGetStoredProviderCredentials,
+  clearCredentialCaches,
+  createCredentialMutators,
+  getStoredProviderCredentials,
+  inMemoryCredentials,
+  notifyCredentialsChanged,
+  onCredentialsChanged,
+  slugifyProviderId,
+} from "./storeCredentials";
 
-export interface AdminConfig {
-  version: number;
-  /** Monotonic counter incremented on every save — used for optimistic-concurrency retry. */
-  _seq: number;
-  providerStates: Record<string, { enabled: boolean }>;
-  /** Per-provider runtime settings (e.g. key rotation strategy). */
-  providerSettings?: Record<string, ProviderSettings>;
-  customProviders: Record<string, CustomProvider>;
-  modelStates: Record<string, { enabled: boolean }>;
-  customModels: Record<string, string[]>;
-  removedModels: Record<string, string[]>;
-  searchConfig: AdminSearchConfig;
-  virtualKeys: Record<string, VirtualApiKey>;
-  combos: Record<string, ComboConfig>;
-  antigravityConfig?: AntigravityOAuthConfig;
-  providerBaseUrls?: Record<string, string>;
-  /** Per-provider egress relay URL (see src/config/upstreamProxy.ts). */
-  providerProxyUrls?: Record<string, string>;
-  /** Named proxy pools containing HTTP/SOCKS5 upstream proxies. */
-  proxyPools?: Record<string, ProxyPool>;
-  /** Provider → proxy pool assignment plus rotation strategy. */
-  proxyAssignments?: Record<string, ProxyAssignment>;
-  gatewaySettings?: GatewaySettings;
-  /**
-   * AUTH_TOKEN persisted in KV by the admin via the dashboard.
-   * When present, overrides wrangler.toml / env.AUTH_TOKEN and survives redeploys.
-   */
-  authToken?: string;
-}
+export type {
+  AdminConfig,
+  AdminConfigView,
+  AdminSearchConfig,
+  AntigravityOAuthConfig,
+  ComboConfig,
+  ComboTarget,
+  CustomProvider,
+  GatewaySettings,
+  KeyStrategy,
+  ProviderCredential,
+  ProviderSettings,
+  ProxyAssignment,
+  ProxyEntry,
+  ProxyPool,
+  ProxyStrategy,
+  VirtualApiKey,
+};
+export {
+  batchGetStoredProviderCredentials,
+  getStoredProviderCredentials,
+  notifyCredentialsChanged,
+  onCredentialsChanged,
+  slugifyProviderId,
+};
 
 
 const DEFAULT_ADMIN_CONFIG: AdminConfig = {
@@ -310,32 +121,7 @@ function cloneConfig(cfg: AdminConfig): AdminConfig {
 
 export function invalidateCache(): void {
   cache = null;
-}
-
-/**
- * Credential-change subscribers. `keyPool` registers a listener so its short
- * TTL credential cache is dropped whenever keys are written, keeping reads
- * fresh within the same isolate. Decoupled via a hook to avoid a
- * store <-> keyPool circular import.
- */
-const credentialChangeListeners = new Set<(providerId: string) => void>();
-
-export function onCredentialsChanged(listener: (providerId: string) => void): void {
-  credentialChangeListeners.add(listener);
-}
-
-export function notifyCredentialsChanged(providerId: string): void {
-  // Drop this isolate's raw stored-credential cache so reads are fresh.
-  for (const cache of knownStoredCredCaches) {
-  cache.delete(normalizeProviderId(providerId));
-  }
-  for (const listener of credentialChangeListeners) {
-  try {
-  listener(providerId);
-  } catch {
-  // never let a listener break a write
-  }
-  }
+  clearCredentialCaches();
 }
 
 /**
@@ -1258,448 +1044,27 @@ export async function getAntigravityOAuthCredentials(
   return { clientId, clientSecret, isConfigured: Boolean(clientId && clientSecret) };
 }
 
-export function slugifyProviderId(name: string): string {
-  return (
-    name
-      .toLowerCase()
-      .trim()
-      .replace(/[^a-z0-9]+/g, "-")
-      .replace(/^-+|-+$/g, "")
-      .slice(0, 32) || "provider"
-  );
-}
-
-const inMemoryCredentials: Record<string, ProviderCredential[]> = {};
-
-function normalizeCredentialEntry(item: Partial<ProviderCredential>, fallbackIndex?: number): ProviderCredential | null {
-  const apiKey = typeof item?.apiKey === "string" ? item.apiKey.trim() : "";
-  if (!apiKey) return null;
-  const priority =
-    typeof item.priority === "number" && Number.isFinite(item.priority)
-      ? Math.max(1, Math.floor(item.priority))
-      : fallbackIndex !== undefined
-        ? fallbackIndex + 1
-        : undefined;
-  return {
-    ...(item.id ? { id: String(item.id).trim() } : {}),
-    apiKey,
-    ...(typeof item.name === "string" && item.name.trim() ? { name: item.name.trim() } : {}),
-    ...(priority !== undefined ? { priority } : {}),
-    enabled: item.enabled !== false,
-    ...(typeof item.createdAt === "string" && item.createdAt ? { createdAt: item.createdAt } : {}),
-    ...(typeof item.proxyPoolId === "string" && item.proxyPoolId.trim()
-      ? { proxyPoolId: item.proxyPoolId.trim() }
-      : {}),
-  };
-}
-
-// Short TTL cache for raw stored credentials. `/config` reads credentials for
-// every provider; without this each provider costs up to two KV round-trips.
-// Scoped per env (WeakMap) and invalidated whenever credentials are written.
-const STORED_CRED_TTL_MS = 2_000;
-const storedCredCaches = new WeakMap<object, Map<string, { data: ProviderCredential[]; ts: number }>>();
-const knownStoredCredCaches = new Set<Map<string, { data: ProviderCredential[]; ts: number }>>();
-
-function storedCredCache(env: EnvBindings): Map<string, { data: ProviderCredential[]; ts: number }> {
-  let m = storedCredCaches.get(env as unknown as object);
-  if (!m) {
-  m = new Map();
-  storedCredCaches.set(env as unknown as object, m);
-  knownStoredCredCaches.add(m);
-  }
-  return m;
-}
-
-export async function getStoredProviderCredentials(env: EnvBindings, providerId: string): Promise<ProviderCredential[]> {
-  providerId = normalizeProviderId(providerId);
-  const kv = env.OMNI_KEYS;
-  if (!kv) return (inMemoryCredentials[providerId] || []).map((c) => ({ ...c }));
-
-  const cache = storedCredCache(env);
-  const hit = cache.get(providerId);
-  if (hit && Date.now() - hit.ts < STORED_CRED_TTL_MS) return hit.data;
-
-  const raw = await kv.get("credentials_" + providerId);
-  let result: ProviderCredential[] = [];
-  if (raw) {
-  try {
-  const parsed = JSON.parse(raw) as ProviderCredential[];
-  if (Array.isArray(parsed)) {
-  result = parsed
-  .map((item, idx) => normalizeCredentialEntry(item, idx))
-  .filter((item): item is ProviderCredential => Boolean(item));
-  cache.set(providerId, { data: result, ts: Date.now() });
-  return result;
-  }
-  } catch {}
-  }
-  const legacy = await kv.get(KV_CUSTOM_KEYS_PREFIX + providerId);
-  result = (legacy || "")
-  .split(",")
-  .map((apiKey) => apiKey.trim())
-  .filter(Boolean)
-  .map((apiKey, idx) => ({ apiKey, priority: idx + 1, enabled: true }));
-  cache.set(providerId, { data: result, ts: Date.now() });
-  return result;
-}
-
-/**
- * Batch-fetches stored credentials for many providers in at most two KV bulk
- * reads (`credentials_<id>`, plus legacy `keys_<id>` only for missing IDs) and
- * warms the per-env `storedCredCaches` so subsequent `getStoredProviderCredentials`
- * / `getProviderCredentials` calls hit memory with 0 extra KV reads.
- */
-export async function batchGetStoredProviderCredentials(
-  env: EnvBindings,
-  providerIds: string[],
-): Promise<Map<string, ProviderCredential[]>> {
-  const result = new Map<string, ProviderCredential[]>();
-  const normalizedIds = Array.from(
-    new Set(providerIds.map((id) => normalizeProviderId(id)).filter(Boolean)),
-  );
-  if (normalizedIds.length === 0) return result;
-
-  const kv = env.OMNI_KEYS;
-  if (!kv) {
-    for (const id of normalizedIds) {
-      result.set(id, (inMemoryCredentials[id] || []).map((c) => ({ ...c })));
-    }
-    return result;
-  }
-
-  const credCache = storedCredCache(env);
-  const now = Date.now();
-  const toFetch: string[] = [];
-  for (const id of normalizedIds) {
-    const hit = credCache.get(id);
-    if (hit && now - hit.ts < STORED_CRED_TTL_MS) {
-      result.set(id, hit.data);
-    } else {
-      toFetch.push(id);
-    }
-  }
-  if (toFetch.length === 0) return result;
-
-  const bulkKv = kv as unknown as BulkKvGet;
-  try {
-    const first = await getMany(
-      bulkKv,
-      toFetch.map((id) => "credentials_" + id),
-    );
-    // Real KV bulk get returns a Map with every requested key (string | null).
-    // If a stub KV only supports single-key get(), `first` is empty — leave
-    // cache untouched so callers fall back to `getStoredProviderCredentials`.
-    if (first.size === 0) return result;
-
-    const fetchedAt = Date.now();
-    const missingForLegacy: string[] = [];
-    for (const id of toFetch) {
-      const raw = first.get("credentials_" + id);
-      if (raw) {
-        try {
-          const parsed = JSON.parse(raw) as ProviderCredential[];
-          if (Array.isArray(parsed)) {
-            const creds = parsed
-              .map((item, idx) => normalizeCredentialEntry(item, idx))
-              .filter((item): item is ProviderCredential => Boolean(item));
-            credCache.set(id, { data: creds, ts: fetchedAt });
-            result.set(id, creds);
-            continue;
-          }
-        } catch {}
-      }
-      missingForLegacy.push(id);
-    }
-
-    if (missingForLegacy.length > 0) {
-      const legacy = await getMany(
-        bulkKv,
-        missingForLegacy.map((id) => KV_CUSTOM_KEYS_PREFIX + id),
-      );
-      if (legacy.size > 0) {
-        const legacyTs = Date.now();
-        for (const id of missingForLegacy) {
-          const rawLegacy = legacy.get(KV_CUSTOM_KEYS_PREFIX + id);
-          const creds: ProviderCredential[] = (rawLegacy || "")
-            .split(",")
-            .map((apiKey) => apiKey.trim())
-            .filter(Boolean)
-            .map((apiKey, idx) => ({ apiKey, priority: idx + 1, enabled: true }));
-          credCache.set(id, { data: creds, ts: legacyTs });
-          result.set(id, creds);
-        }
-      }
-    }
-  } catch {
-    // Bulk read unavailable or failed: leave uncached so individual reads fall back safely.
-  }
-
-  return result;
-}
-
-function normalizeCredentialPriorities(
-  list: ProviderCredential[],
-  preferredIds: Set<string> = new Set()
-): ProviderCredential[] {
-  return list
-    .map((item, idx) => ({
-      item,
-      idx,
-      priority:
-        typeof item.priority === "number" && Number.isFinite(item.priority)
-          ? Math.max(1, Math.floor(item.priority))
-          : idx + 1,
-      preferred: Boolean(
-        (item.id && preferredIds.has(item.id)) || preferredIds.has(item.apiKey)
-      ),
-    }))
-    .sort((a, b) => {
-      if (a.priority !== b.priority) return a.priority - b.priority;
-      if (a.preferred !== b.preferred) return a.preferred ? -1 : 1;
-      return a.idx - b.idx;
-    })
-    .map((entry, idx) => ({
-      ...entry.item,
-      priority: idx + 1,
-    }));
-}
-
-export async function setStoredProviderCredentials(
-  env: EnvBindings,
-  providerId: string,
-  credentials: ProviderCredential[],
-  preferredIds: Set<string> = new Set()
-): Promise<void> {
-  providerId = normalizeProviderId(providerId);
-  notifyCredentialsChanged(providerId);
-  const kv = env.OMNI_KEYS;
-  const clean = credentials
-    .map((item, idx): ProviderCredential | null => {
-      const norm = normalizeCredentialEntry(item, idx);
-      if (!norm) return null;
-      return {
-        ...norm,
-        id: norm.id || crypto.randomUUID().replace(/-/g, "").slice(0, 12),
-        createdAt: norm.createdAt || new Date().toISOString(),
-      };
-    })
-    .filter((item): item is ProviderCredential => Boolean(item));
-  const deduped = Array.from(new Map(clean.map((item) => [item.apiKey, item])).values());
-  const unique = normalizeCredentialPriorities(deduped, preferredIds);
-  if (!kv) {
-    inMemoryCredentials[providerId] = unique;
-  } else if (unique.length === 0) {
-    inMemoryCredentials[providerId] = [];
-    await Promise.all([kv.delete("credentials_" + providerId), kv.delete(KV_CUSTOM_KEYS_PREFIX + providerId)]);
-  } else {
-    inMemoryCredentials[providerId] = unique;
-    await Promise.all([
-      kv.put("credentials_" + providerId, JSON.stringify(unique)),
-      kv.put(KV_CUSTOM_KEYS_PREFIX + providerId, Array.from(new Set(unique.map((item) => item.apiKey))).join(",")),
-    ]);
-  }
-  const isCustomProvider = Boolean(cache?.data?.customProviders?.[providerId]);
-  if (isCustomProvider) {
+const credMutators = createCredentialMutators({
+  isCustomProvider: (providerId) => Boolean(cache?.data?.customProviders?.[providerId]),
+  syncCustomProviderKeys: async (env, providerId, keys) => {
     await mutateAdminConfig(env, (cfg) => {
-      if (cfg.customProviders[providerId]) cfg.customProviders[providerId].apiKeys = unique.map((item) => item.apiKey);
+      if (cfg.customProviders[providerId]) cfg.customProviders[providerId].apiKeys = keys;
     });
-  } else {
-    invalidateCache();
-  }
-}
+  },
+  invalidateConfigCache: invalidateCache,
+});
 
-export async function getCustomProviderKeys(env: EnvBindings, providerId: string): Promise<string[]> {
-  return (await getStoredProviderCredentials(env, providerId)).map((item) => item.apiKey);
-}
-
-export async function setCustomProviderKeys(env: EnvBindings, providerId: string, keys: string[]): Promise<void> {
-  await setStoredProviderCredentials(env, providerId, keys.map((apiKey) => ({ apiKey })));
-}
-
-export async function appendProviderCredentials(
-  env: EnvBindings,
-  providerId: string,
-  newCredentials: ProviderCredential[]
-): Promise<ProviderCredential[]> {
-  providerId = normalizeProviderId(providerId);
-  const ownCredentials: ProviderCredential[] = [];
-  const rerouted: Record<string, ProviderCredential[]> = {};
-
-  for (const item of newCredentials) {
-    let key = (item.apiKey || "").trim();
-    if (!key) continue;
-    if (/^Q\.Ab8/i.test(key)) {
-      key = "A" + key;
-    }
-    const entry: ProviderCredential = {
-      ...item,
-      apiKey: key,
-      enabled: item.enabled !== false,
-    };
-    if (providerId === "gemini" && key.startsWith("gsk_")) {
-      (rerouted["groq"] ||= []).push(entry);
-      continue;
-    }
-    if (providerId === "groq" && (/^AQ\./i.test(key) || key.startsWith("AIza"))) {
-      (rerouted["gemini"] ||= []).push(entry);
-      continue;
-    }
-    ownCredentials.push(entry);
-  }
-
-  for (const [targetProvider, creds] of Object.entries(rerouted)) {
-    await appendProviderCredentials(env, targetProvider, creds);
-  }
-
-  const existing = await getStoredProviderCredentials(env, providerId);
-  if (ownCredentials.length === 0) {
-    return existing;
-  }
-  const maxPriority = existing.reduce((max, c, idx) => Math.max(max, c.priority ?? idx + 1), 0);
-  const byKey = new Map<string, ProviderCredential>();
-  existing.forEach((item, idx) => {
-    byKey.set(item.apiKey, {
-      ...item,
-      priority: item.priority ?? idx + 1,
-      enabled: item.enabled !== false,
-    });
-  });
-  let nextPriority = maxPriority + 1;
-  const preferredIds = new Set<string>();
-  for (const item of ownCredentials) {
-    const prev = byKey.get(item.apiKey);
-    if (prev) {
-      if (typeof item.priority === "number") preferredIds.add(prev.id || prev.apiKey);
-      byKey.set(item.apiKey, {
-        ...prev,
-        ...(item.name ? { name: item.name } : {}),
-        ...(typeof item.priority === "number" ? { priority: item.priority } : {}),
-        ...(typeof item.enabled === "boolean" ? { enabled: item.enabled } : {}),
-        ...(typeof item.proxyPoolId === "string"
-          ? item.proxyPoolId.trim()
-            ? { proxyPoolId: item.proxyPoolId.trim() }
-            : { proxyPoolId: undefined }
-          : {}),
-      });
-    } else {
-      const id = item.id || crypto.randomUUID().replace(/-/g, "").slice(0, 12);
-      if (typeof item.priority === "number") preferredIds.add(id);
-      byKey.set(item.apiKey, {
-        ...item,
-        id,
-        priority: typeof item.priority === "number" ? item.priority : nextPriority++,
-        enabled: item.enabled !== false,
-        createdAt: item.createdAt || new Date().toISOString(),
-      });
-    }
-  }
-  const merged = Array.from(byKey.values());
-  await setStoredProviderCredentials(env, providerId, merged, preferredIds);
-  return await getStoredProviderCredentials(env, providerId);
-}
-
-export async function updateProviderCredential(
-  env: EnvBindings,
-  providerId: string,
-  target: { id?: string; index?: number },
-  patch: {
-    name?: string;
-    priority?: number;
-    enabled?: boolean;
-    apiKey?: string;
-    proxyPoolId?: string;
-    disabledReason?: string;
-  }
-): Promise<ProviderCredential[] | null> {
-  providerId = normalizeProviderId(providerId);
-  const existing = await getStoredProviderCredentials(env, providerId);
-  const targetIdx = existing.findIndex((item, idx) => {
-    if (target.id && (item.id === target.id || `idx_${idx}` === target.id)) return true;
-    if (typeof target.index === "number" && idx === target.index) return true;
-    return false;
-  });
-  if (targetIdx === -1) return null;
-
-  const current = existing[targetIdx];
-  const nextApiKey = typeof patch.apiKey === "string" && patch.apiKey.trim() ? patch.apiKey.trim() : current.apiKey;
-  const preferredIds = new Set<string>();
-  if (typeof patch.priority === "number" && Number.isFinite(patch.priority)) {
-    preferredIds.add(current.id || nextApiKey);
-  }
-  const updated = existing.map((item, idx) => {
-    if (idx !== targetIdx) return item;
-    // Record why/when a connection was switched off so the UI can explain a
-    // disabled credential instead of showing a bare "Disabled" switch.
-    const disabledFields =
-      typeof patch.enabled === "boolean"
-        ? patch.enabled
-          ? { disabledReason: undefined, disabledAt: undefined }
-          : {
-              disabledReason: patch.disabledReason?.trim() || "Disabled manually",
-              disabledAt: new Date().toISOString(),
-            }
-        : {};
-    return {
-      ...item,
-      apiKey: nextApiKey,
-      ...(patch.name !== undefined ? { name: patch.name.trim() || undefined } : {}),
-      ...(typeof patch.priority === "number" && Number.isFinite(patch.priority)
-        ? { priority: Math.max(1, Math.floor(patch.priority)) }
-        : {}),
-      ...(typeof patch.enabled === "boolean" ? { enabled: patch.enabled } : {}),
-      ...disabledFields,
-      ...(patch.proxyPoolId !== undefined
-        ? patch.proxyPoolId.trim()
-          ? { proxyPoolId: patch.proxyPoolId.trim() }
-          : { proxyPoolId: undefined }
-        : {}),
-    };
-  });
-  await setStoredProviderCredentials(env, providerId, updated, preferredIds);
-  return await getStoredProviderCredentials(env, providerId);
-}
-
-export async function reorderProviderCredentials(
-  env: EnvBindings,
-  providerId: string,
-  updates: Array<{ id?: string; index?: number; priority: number }>
-): Promise<ProviderCredential[]> {
-  providerId = normalizeProviderId(providerId);
-  const existing = await getStoredProviderCredentials(env, providerId);
-  const next = existing.map((item, idx) => {
-    const match = updates.find(
-      (u) => (u.id && (item.id === u.id || `idx_${idx}` === u.id)) || (typeof u.index === "number" && u.index === idx)
-    );
-    if (!match) return item;
-    return {
-      ...item,
-      priority: Math.max(1, Math.floor(match.priority)),
-    };
-  });
-  next.sort((a, b) => (a.priority ?? 999) - (b.priority ?? 999));
-  await setStoredProviderCredentials(env, providerId, next);
-  return await getStoredProviderCredentials(env, providerId);
-}
-
-export async function appendProviderKeys(env: EnvBindings, providerId: string, newKeys: string[]): Promise<string[]> {
-  return (await appendProviderCredentials(env, providerId, newKeys.map((apiKey) => ({ apiKey })))).map((item) => item.apiKey);
-}
-
-export async function removeProviderKeys(env: EnvBindings, providerId: string, keysToRemove: string[]): Promise<string[]> {
-  providerId = normalizeProviderId(providerId);
-  const removeSet = new Set(keysToRemove.map((key) => key.trim()));
-  const remaining = (await getStoredProviderCredentials(env, providerId)).filter((item) => !removeSet.has(item.apiKey));
-  await setStoredProviderCredentials(env, providerId, remaining);
-  return remaining.map((item) => item.apiKey);
-}
-
-export async function removeProviderKeyByIndex(env: EnvBindings, providerId: string, index: number): Promise<string[]> {
-  providerId = normalizeProviderId(providerId);
-  const existing = await getStoredProviderCredentials(env, providerId);
-  const remaining = existing.filter((_, idx) => idx !== index);
-  await setStoredProviderCredentials(env, providerId, remaining);
-  return remaining.map((item) => item.apiKey);
-}
+export const {
+  setStoredProviderCredentials,
+  getCustomProviderKeys,
+  setCustomProviderKeys,
+  appendProviderCredentials,
+  updateProviderCredential,
+  reorderProviderCredentials,
+  appendProviderKeys,
+  removeProviderKeys,
+  removeProviderKeyByIndex,
+} = credMutators;
 
 export async function setProviderBaseUrl(
   env: EnvBindings,

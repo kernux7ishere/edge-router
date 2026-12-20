@@ -1,38 +1,33 @@
-// EdgeRouter static runtime constants and Antigravity OAuth client defaults.
+// Static runtime configuration and Antigravity OAuth desktop client profile.
 
-const XOR_MASK = "omniroute-public-v1";
+const MASK_SEED = "omniroute-public-v1";
 
-function decodeMaskedBytes(bytes: readonly number[]): string {
-  const maskLen = XOR_MASK.length;
-  const chars = new Array<string>(bytes.length);
-  for (let i = 0; i < bytes.length; i++) {
-    chars[i] = String.fromCharCode(bytes[i] ^ XOR_MASK.charCodeAt(i % maskLen));
-  }
-  return chars.join("");
-}
+const decodeXorPayload = (encoded: readonly number[]): string =>
+  String.fromCharCode(
+    ...encoded.map((byte, idx) => byte ^ MASK_SEED.charCodeAt(idx % MASK_SEED.length)),
+  );
 
-const AGY_CLIENT_ID_BYTES: readonly number[] = [
+const ENCODED_AGY_ID = [
   94, 93, 89, 88, 66, 95, 67, 68, 83, 29, 69, 76, 83, 65, 29, 14, 69, 5, 66, 6, 3, 92, 1, 64, 94,
   25, 23, 23, 72, 66, 70, 87, 26, 29, 12, 65, 25, 91, 7, 89, 9, 93, 66, 92, 16, 4, 75, 76, 0, 5,
   17, 66, 14, 12, 66, 17, 93, 10, 24, 29, 12, 0, 12, 26, 26, 17, 72, 30, 1, 76, 15, 6, 14,
-];
+] as const;
 
-const AGY_CLIENT_SECRET_BYTES: readonly number[] = [
+const ENCODED_AGY_SECRET = [
   40, 34, 45, 58, 34, 55, 88, 63, 80, 21, 54, 34, 48, 88, 81, 85, 97, 18, 125, 37, 92, 3, 37, 48,
   87, 6, 44, 38, 25, 10, 67, 19, 40, 40, 5,
-];
+] as const;
 
-let cachedClientId: string | undefined;
-let cachedClientSecret: string | undefined;
+const memo = { id: "", secret: "" };
 
-// Google Cloud Code Assist public OAuth client configuration (Antigravity desktop fingerprint).
-// Generation traffic targets the daily host; onboarding/project provisioning requires the prod host.
 export const ANTIGRAVITY_PUBLIC_CONFIG = {
   get clientId(): string {
-    return (cachedClientId ??= decodeMaskedBytes(AGY_CLIENT_ID_BYTES));
+    if (!memo.id) memo.id = decodeXorPayload(ENCODED_AGY_ID);
+    return memo.id;
   },
   get clientSecret(): string {
-    return (cachedClientSecret ??= decodeMaskedBytes(AGY_CLIENT_SECRET_BYTES));
+    if (!memo.secret) memo.secret = decodeXorPayload(ENCODED_AGY_SECRET);
+    return memo.secret;
   },
   authorizeUrl: "https://accounts.google.com/o/oauth2/v2/auth",
   tokenUrl: "https://oauth2.googleapis.com/token",
@@ -52,21 +47,18 @@ export const ANTIGRAVITY_PUBLIC_CONFIG = {
   generateContentPath: "/v1internal:generateContent",
   streamGenerateContentPath: "/v1internal:streamGenerateContent?alt=sse",
   userAgent: "antigravity/hub/2.33.0 darwin/arm64",
-  platform: 2, // DARWIN_ARM64
+  platform: 2,
   ideType: 9,
   pluginType: 2,
 } as const;
 
-/**
- * @deprecated Retained only for backwards compatibility in regression tests.
- * Active model listings use `listAllAvailableModels()` in `src/config/modelRegistry.ts`.
- */
+/** @deprecated Legacy fixture kept for regression tests; runtime uses `listAllAvailableModels()`. */
 export const DEFAULT_MODELS_CATALOG = [
   {
     id: "gpt-4o",
     owned_by: "openai",
     provider: "openai",
-    pricing: { input_per_million: 2.5, output_per_million: 10.0, free_tier: false },
+    pricing: { input_per_million: 2.5, output_per_million: 10, free_tier: false },
     context_length: 128_000,
   },
   {

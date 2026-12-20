@@ -1,61 +1,60 @@
-// Tavily web search driver.
-
 import type { SearchRequest, SearchResultItem } from "@/types/search";
-import { postSearchJson } from "./http";
+import { sendJsonPost } from "./http";
 import { clampSearchLimit } from "./providers";
 
-const TAVILY_ENDPOINT = "https://api.tavily.com/search";
+interface TavilyHit {
+  title?: string;
+  url: string;
+  content?: string;
+  score?: number;
+}
 
-type TavilyResponse = {
+interface TavilyPayload {
   answer?: string;
-  results?: Array<{ title?: string; url: string; content?: string; score?: number }>;
-};
+  results?: TavilyHit[];
+}
 
 export async function searchWithTavily(
-  req: SearchRequest,
-  apiKey: string,
+  request: SearchRequest,
+  token: string,
 ): Promise<SearchResultItem[]> {
-  if (!apiKey) throw new Error("Tavily API key is not configured");
+  if (!token) throw new Error("Tavily API key is not configured");
 
-  const data = await postSearchJson<TavilyResponse>(
-    TAVILY_ENDPOINT,
-    {
-      api_key: apiKey,
-      query: req.query,
+  const payload = await sendJsonPost<TavilyPayload>({
+    url: "https://api.tavily.com/search",
+    label: "Tavily",
+    withBodyOnError: true,
+    body: {
+      api_key: token,
+      query: request.query,
       search_depth: "basic",
       include_answer: true,
-      max_results: clampSearchLimit(req.limit),
-      include_domains: req.filters?.include_domains,
-      exclude_domains: req.filters?.exclude_domains,
+      max_results: clampSearchLimit(request.limit),
+      include_domains: request.filters?.include_domains,
+      exclude_domains: request.filters?.exclude_domains,
     },
-    {},
-    "Tavily",
-    true,
-  );
+  });
 
-  const hits: SearchResultItem[] = [];
-  if (data.answer) {
-    hits.push({
-      title: "Search Summary (Tavily AI)",
-      url: "https://tavily.com",
-      content: data.answer,
-      engine: "tavily-ai",
-    });
-  }
+  const summaryItem: SearchResultItem[] = payload.answer
+    ? [
+        {
+          title: "Search Summary (Tavily AI)",
+          url: "https://tavily.com",
+          content: payload.answer,
+          engine: "tavily-ai",
+        },
+      ]
+    : [];
 
-  const rawResults = data.results;
-  if (Array.isArray(rawResults)) {
-    for (let i = 0; i < rawResults.length; i++) {
-      const entry = rawResults[i];
-      hits.push({
-        title: entry.title || "Result",
-        url: entry.url,
-        content: entry.content || "",
-        score: entry.score,
+  const organicItems: SearchResultItem[] = Array.isArray(payload.results)
+    ? payload.results.map((hit) => ({
+        title: hit.title || "Result",
+        url: hit.url,
+        content: hit.content || "",
+        score: hit.score,
         engine: "tavily",
-      });
-    }
-  }
+      }))
+    : [];
 
-  return hits;
+  return [...summaryItem, ...organicItems];
 }

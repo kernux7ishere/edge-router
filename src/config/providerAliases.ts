@@ -1,104 +1,88 @@
-// Provider alias resolution and upstream endpoint/catalog URL helpers.
+// Canonical provider ID normalization and discovery endpoint utilities.
 
 export const GEMINI_NATIVE_BASE_URL = "https://generativelanguage.googleapis.com/v1beta";
 export const GEMINI_OPENAI_COMPAT_BASE_URL = "https://generativelanguage.googleapis.com/v1beta/openai";
 
-const ALIAS_MAP = new Map<string, string>([
-  ["ag", "antigravity"],
-  ["agy", "antigravity"],
-  ["antigravity-cli", "antigravity"],
-  ["gh", "github"],
-  ["kgw", "kilo-gateway"],
-  ["kilogateway", "kilo-gateway"],
-  ["ds", "deepseek"],
-  ["hf", "huggingface"],
-  ["cf", "cloudflare-ai"],
-  ["kimi-coding", "kimi"],
-  ["kmc", "kimi"],
-  ["samba", "sambanova"],
-  ["sambanova-ai", "sambanova"],
-  ["openrouter-free", "openrouter"],
-  ["openrouter-free-models", "openrouter"],
-  ["groq-lpu-ultra-fast-inference", "groq"],
-  ["cerebras-wse-3", "cerebras"],
-  ["cloudflare-workers-ai-native", "cloudflare-ai"],
-]);
+const PROVIDER_SYNONYMS: Readonly<Record<string, string>> = {
+  ag: "antigravity",
+  agy: "antigravity",
+  "antigravity-cli": "antigravity",
+  gh: "github",
+  kgw: "kilo-gateway",
+  kilogateway: "kilo-gateway",
+  ds: "deepseek",
+  hf: "huggingface",
+  cf: "cloudflare-ai",
+  "kimi-coding": "kimi",
+  kmc: "kimi",
+  samba: "sambanova",
+  "sambanova-ai": "sambanova",
+  "openrouter-free": "openrouter",
+  "openrouter-free-models": "openrouter",
+  "groq-lpu-ultra-fast-inference": "groq",
+  "cerebras-wse-3": "cerebras",
+  "cloudflare-workers-ai-native": "cloudflare-ai",
+};
 
-const TRAILING_SLASHES_RE = /\/+$/;
-const OPENAI_VERSIONED_RE = /\/openai\/v\d+$/;
-const AI_STUDIO_AQ_KEY_RE = /^aq\./i;
-const ENDPOINT_TAIL_RE = /\/(?:chat\/completions|responses|messages)$/;
-const MODELS_PREFIX_RE = /^models\//;
-
-/** Maps known short/legacy aliases to canonical EdgeRouter provider IDs. */
-export function normalizeProviderId(providerId: string): string {
-  const trimmed = providerId ? providerId.trim() : "";
-  if (!trimmed) return trimmed;
-  return ALIAS_MAP.get(trimmed.toLowerCase()) ?? trimmed;
+export function normalizeProviderId(rawId: string): string {
+  const clean = (rawId ?? "").trim();
+  if (!clean) return clean;
+  return PROVIDER_SYNONYMS[clean.toLowerCase()] ?? clean;
 }
 
-/** Removes trailing forward slashes after trimming whitespace. */
-export function stripTrailingSlashes(url: string): string {
-  return url ? url.trim().replace(TRAILING_SLASHES_RE, "") : "";
+export function stripTrailingSlashes(rawUrl: string): string {
+  return (rawUrl ?? "").trim().replace(/\/+$/, "");
 }
 
-/** Returns true when a base URL points at an OpenAI-compatible path suffix. */
 export function isOpenAICompatBaseUrl(baseUrl: string): boolean {
-  const normalized = stripTrailingSlashes(baseUrl).toLowerCase();
-  if (!normalized) return false;
-  return normalized.endsWith("/openai") || OPENAI_VERSIONED_RE.test(normalized);
+  const clean = stripTrailingSlashes(baseUrl).toLowerCase();
+  return clean.endsWith("/openai") || /\/openai\/v\d+$/.test(clean);
 }
 
-/** Identifies Google AI Studio `AQ.*` keys that require the Bearer OpenAI-compat surface. */
-export function isGoogleAiStudioKey(apiKey: string): boolean {
-  return apiKey ? AI_STUDIO_AQ_KEY_RE.test(apiKey.trim()) : false;
+export function isGoogleAiStudioKey(token: string): boolean {
+  return /^aq\./i.test((token ?? "").trim());
 }
 
-/** Chooses between Gemini's OpenAI-compatible Bearer surface and its native `?key=` surface. */
-export function resolveGeminiSurface(baseUrl: string, apiKey: string): "openai" | "native" {
-  return isOpenAICompatBaseUrl(baseUrl) || isGoogleAiStudioKey(apiKey) ? "openai" : "native";
+export function resolveGeminiSurface(baseUrl: string, token: string): "openai" | "native" {
+  return isOpenAICompatBaseUrl(baseUrl) || isGoogleAiStudioKey(token) ? "openai" : "native";
 }
 
-/** Derives a provider's `/models` discovery endpoint from its configured base URL. */
 export function buildModelsUrl(baseUrl: string): string {
-  const trimmed = stripTrailingSlashes(baseUrl);
-  if (!trimmed) return "";
-  if (trimmed.endsWith("/models")) return trimmed;
-  return `${trimmed.replace(ENDPOINT_TAIL_RE, "")}/models`;
+  const clean = stripTrailingSlashes(baseUrl);
+  if (!clean) return "";
+  if (clean.endsWith("/models")) return clean;
+  return `${clean.replace(/\/(?:chat\/completions|responses|messages)$/, "")}/models`;
 }
 
-/** Normalizes heterogeneous `/models` responses into clean, unprefixed model ID strings. */
+function pickModelIdFromEntry(entry: unknown): string | null {
+  if (typeof entry === "string") return entry.length > 0 ? entry : null;
+  if (!entry || typeof entry !== "object") return null;
+  const obj = entry as Record<string, unknown>;
+  const candidate = obj.id ?? obj.name ?? obj.model;
+  return typeof candidate === "string" && candidate.length > 0 ? candidate : null;
+}
+
 export function extractModelIds(payload: unknown): string[] {
   if (!payload || typeof payload !== "object") return [];
 
-  const container = Array.isArray(payload)
+  const source = Array.isArray(payload)
     ? payload
     : (() => {
-        const obj = payload as Record<string, unknown>;
-        return obj.data ?? obj.models ?? obj.availableModels ?? obj.available_models ?? obj.candidates;
+        const map = payload as Record<string, unknown>;
+        return map.data ?? map.models ?? map.availableModels ?? map.available_models ?? map.candidates;
       })();
 
-  if (Array.isArray(container)) {
-    const out: string[] = [];
-    for (let i = 0; i < container.length; i++) {
-      const item = container[i];
-      let raw: unknown;
-      if (typeof item === "string") {
-        raw = item;
-      } else if (item && typeof item === "object") {
-        const rec = item as Record<string, unknown>;
-        raw = rec.id || rec.name || rec.model;
-      }
-      if (typeof raw === "string" && raw.length > 0) {
-        out.push(raw.replace(MODELS_PREFIX_RE, ""));
-      }
+  if (Array.isArray(source)) {
+    const ids: string[] = [];
+    for (const entry of source) {
+      const id = pickModelIdFromEntry(entry);
+      if (id) ids.push(id.replace(/^models\//, ""));
     }
-    return out;
+    return ids;
   }
 
-  if (container && typeof container === "object") {
-    return Object.keys(container as Record<string, unknown>).filter((k) => k.length > 0);
+  if (source && typeof source === "object") {
+    return Object.keys(source as Record<string, unknown>).filter(Boolean);
   }
-
   return [];
 }

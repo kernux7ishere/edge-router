@@ -1,113 +1,108 @@
 import type { WebFetchResponse } from "@/types/search";
 import { validateSafeOutboundUrl } from "@/config/urlSafety";
+import { extractMarkdownHeading, SEARCH_REQUEST_TIMEOUT_MS } from "./http";
 
-const TEXT_DECODER = new TextDecoder();
+export const JINA_MAX_CONTENT_CHARS = 200_000;
 
 export interface JinaReaderOptions {
   apiKey?: string;
   baseUrl?: string;
-  /** Response byte cap (default `JINA_MAX_CONTENT_CHARS`). */
   maxBytes?: number;
 }
 
-/**
- * Jina Reader driver (converts URLs into clean Markdown).
- */
-/** Largest page body read from Jina Reader (chars). */
-export const JINA_MAX_CONTENT_CHARS = 200_000;
+const utf8 = new TextDecoder();
 
-/** True when `url` is an absolute http(s) URL (fetch targets only). */
-export function isHttpUrl(url: string): boolean {
+export function isHttpUrl(candidate: string): boolean {
   try {
-    const parsed = new URL(url);
-    return parsed.protocol === "http:" || parsed.protocol === "https:";
+    const u = new URL(candidate);
+    return u.protocol === "http:" || u.protocol === "https:";
   } catch {
     return false;
   }
 }
 
-/**
- * Reads at most `limit` bytes of a response body, then cancels the rest — a
- * huge page is never buffered whole.
- */
-export async function readBoundedText(res: Response, limit: number): Promise<{ text: string; truncated: boolean }> {
-  const reader = res.body?.getReader();
-  if (!reader) return { text: "", truncated: false };
-  const chunks: Uint8Array[] = [];
-  let total = 0;
-  let truncated = false;
+export async function readBoundedText(
+  response: Response,
+  byteCap: number,
+): Promise<{ text: string; truncated: boolean }> {
+  const stream = response.body?.getReader();
+  if (!stream) return { text: "", truncated: false };
+
+  const parts: Uint8Array[] = [];
+  let bytesRead = 0;
+  let clipped = false;
+
   try {
-    for (;;) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      if (!value) continue;
-      if (total + value.byteLength > limit) {
-        chunks.push(value.subarray(0, Math.max(0, limit - total)));
-        total = limit;
-        truncated = true;
+    while (true) {
+      const step = await stream.read();
+      if (step.done) break;
+      const chunk = step.value;
+      if (!chunk || chunk.byteLength === 0) continue;
+
+      const remaining = byteCap - bytesRead;
+      if (chunk.byteLength > remaining) {
+        if (remaining > 0) {
+          parts.push(chunk.subarray(0, remaining));
+          bytesRead = byteCap;
+        }
+        clipped = true;
         break;
       }
-      chunks.push(value);
-      total += value.byteLength;
+      parts.push(chunk);
+      bytesRead += chunk.byteLength;
     }
   } finally {
-    if (truncated) await reader.cancel().catch(() => {});
+    if (clipped) await stream.cancel().catch(() => {});
   }
-  const merged = new Uint8Array(total);
-  let offset = 0;
-  for (const chunk of chunks) {
-    merged.set(chunk, offset);
-    offset += chunk.byteLength;
+
+  const combined = new Uint8Array(bytesRead);
+  let cursor = 0;
+  for (const part of parts) {
+    combined.set(part, cursor);
+    cursor += part.byteLength;
   }
-  return { text: TEXT_DECODER.decode(merged), truncated };
+  return { text: utf8.decode(combined), truncated: clipped };
 }
 
-/**
- * Jina Reader driver (converts URLs into clean Markdown).
- *
- * Only absolute http(s) targets are fetched (the target is interpolated into
- * the Jina path), and the page is capped at `JINA_MAX_CONTENT_CHARS` so a
- * multi-MB page cannot exhaust the isolate.
- */
 export async function fetchWithJinaReader(
   targetUrl: string,
-  options: JinaReaderOptions = {}
+  opts: JinaReaderOptions = {},
 ): Promise<WebFetchResponse> {
-  const cleanTarget = targetUrl.trim();
-  if (!isHttpUrl(cleanTarget)) {
+  const normalizedTarget = targetUrl.trim();
+  if (!isHttpUrl(normalizedTarget)) {
     throw new Error("Jina Reader only fetches absolute http:// or https:// URLs");
   }
-  const safeCheck = validateSafeOutboundUrl(cleanTarget, { allowHttp: true });
-  if (!safeCheck.ok) {
-    throw new Error(`Jina Reader blocked unsafe target URL: ${safeCheck.reason}`);
+  const safety = validateSafeOutboundUrl(normalizedTarget, { allowHttp: true });
+  if (!safety.ok) {
+    throw new Error(`Jina Reader blocked unsafe target URL: ${safety.reason}`);
   }
-  const baseUrl = (options.baseUrl || "https://r.jina.ai").replace(/\/+$/, "");
-  const jinaUrl = `${baseUrl}/${cleanTarget}`;
 
+  const origin = (opts.baseUrl || "https://r.jina.ai").replace(/\/+$/, "");
   const headers: Record<string, string> = {
     Accept: "text/markdown",
     "X-Return-Format": "markdown",
     "User-Agent": "EdgeRouter/1.0",
   };
-  const apiKey = options.apiKey?.trim();
-  if (apiKey) headers.Authorization = `Bearer ${apiKey}`;
+  const token = opts.apiKey?.trim();
+  if (token) headers.Authorization = `Bearer ${token}`;
 
-  const res = await fetch(jinaUrl, { headers, signal: AbortSignal.timeout(8000) });
-
-  if (!res.ok) {
-    throw new Error(`Jina Reader HTTP error ${res.status}`);
+  const response = await fetch(`${origin}/${normalizedTarget}`, {
+    headers,
+    signal: AbortSignal.timeout(SEARCH_REQUEST_TIMEOUT_MS),
+  });
+  if (!response.ok) {
+    throw new Error(`Jina Reader HTTP error ${response.status}`);
   }
 
-  const { text, truncated } = await readBoundedText(res, options.maxBytes ?? JINA_MAX_CONTENT_CHARS);
-  const markdownContent = text;
-  const firstLine = markdownContent.split("\n")[0] || "Web Content";
-  const title = firstLine.replace(/^#+\s*/, "").slice(0, 80);
-
+  const { text, truncated } = await readBoundedText(
+    response,
+    opts.maxBytes ?? JINA_MAX_CONTENT_CHARS,
+  );
   return {
-    url: cleanTarget,
-    title,
-    content: markdownContent,
-    status: res.status,
+    url: normalizedTarget,
+    title: extractMarkdownHeading(text),
+    content: text,
+    status: response.status,
     ...(truncated ? { truncated: true } : {}),
   };
 }

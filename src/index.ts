@@ -7,11 +7,7 @@ import {
   createOpenAIToAnthropicTransformStream,
 } from "./adapters/anthropic";
 import { aggregateOpenAISseToJson } from "./adapters/sseAggregate";
-import {
-  startProviderOAuth,
-  exchangeProviderOAuth,
-  pollProviderOAuth,
-} from "./oauth/providers";
+import { registerOAuthRoutes } from "./routes/oauthRoutes";
 import { applyContextCompression } from "./compression/pipeline";
 import { applyModalityBridge, ModalityGateError } from "./modality/bridge";
 import { dispatchWithCascade, isRequestModelAllowed, recordRequestUsage } from "./routing/cascade";
@@ -30,16 +26,6 @@ import {
 import { dispatchFetchCascade, FETCH_CASCADE_ORDER, resolveFetchProviders } from "./search/fetchCascade";
 import { handleGenerateImages, handleEditImages } from "./adapters/images";
 import { handleAudioSpeech, handleAudioTranscriptions, handleAudioTranslations } from "./adapters/audio";
-import {
-  discoverCompanionProject,
-  exchangeAntigravityCode,
-  fetchGoogleUserEmail,
-  getAntigravityAuthUrl,
-  parseAntigravityCredential,
-  refreshAntigravityToken,
-  upsertAntigravityAccount,
-} from "./oauth/antigravity";
-import { resolveAntigravityEgress } from "./config/antigravityEgress";
 import { executeMcpTool, handleMcpSse, MCP_TOOLS_LIST } from "./mcp/server";
 import { adminRouter } from "./admin/routes";
 import { getSearchProviderDefinition } from "./config/searchProviders";
@@ -71,7 +57,6 @@ import {
 import {
   getAdminConfig,
   getAdminConfigShared,
-  getAntigravityOAuthCredentials,
   reloadAdminConfigKeys,
 } from "./admin/store";
 import { hasGatewayFields, rawBodyMayNeedLiteCompression } from "./routing/rawBody";
@@ -1031,217 +1016,8 @@ app.post("/v1/audio/speech", guardedMediaHandler(handleAudioSpeech));
 app.post("/v1/audio/transcriptions", guardedMediaHandler(handleAudioTranscriptions));
 app.post("/v1/audio/translations", guardedMediaHandler(handleAudioTranslations));
 
-// OAuth — Antigravity / Google Cloud Code Assist
-app.get("/api/oauth/antigravity/authorize-url", async (c) => {
-  const redirectUri = "http://127.0.0.1:443/callback";
-  const { clientId } = await getAntigravityOAuthCredentials(c.env);
-
-  const state = crypto.randomUUID();
-  if (c.env.OMNI_KEYS) {
-    await c.env.OMNI_KEYS.put(`oauth_state:${state}`, "1", { expirationTtl: 600 });
-  }
-
-  const authUrl = getAntigravityAuthUrl(redirectUri, state, clientId);
-  return c.json({ ok: true, authUrl, state, redirectUri });
-});
-
-app.get("/api/oauth/antigravity/authorize", async (c) => {
-  const redirectUri = "http://127.0.0.1:443/callback";
-  const { clientId } = await getAntigravityOAuthCredentials(c.env);
-
-  const state = crypto.randomUUID();
-  if (c.env.OMNI_KEYS) {
-    await c.env.OMNI_KEYS.put(`oauth_state:${state}`, "1", { expirationTtl: 600 });
-  }
-
-  const authUrl = getAntigravityAuthUrl(redirectUri, state, clientId);
-  return c.redirect(authUrl);
-});
-
-app.get("/api/oauth/antigravity/callback", async (c) => {
-  const code = c.req.query("code");
-  const state = c.req.query("state");
-
-  if (!code) return c.text("Authorization code not provided by Google.", 400);
-
-  if (c.env.OMNI_KEYS) {
-    if (!state) return c.text("Missing state parameter — possible CSRF attempt.", 400);
-    const stored = await c.env.OMNI_KEYS.get(`oauth_state:${state}`);
-    if (!stored) return c.text("Invalid or expired state. Please restart the OAuth flow.", 400);
-    await c.env.OMNI_KEYS.delete(`oauth_state:${state}`);
-  }
-
-  if (!c.env.OMNI_KEYS) {
-    return c.text("OMNI_KEYS KV namespace is not configured — cannot persist OAuth tokens.", 503);
-  }
-
-  const redirectUri = "http://127.0.0.1:443/callback";
-
-  try {
-    const { clientId, clientSecret } = await getAntigravityOAuthCredentials(c.env);
-    // Token exchange and the initial project discovery must use the same
-    // sticky proxy as generation, otherwise the account's refresh token shows
-    // up from a Cloudflare IP before moving to the residential proxy.
-    const egress = resolveAntigravityEgress(c.env);
-    const tokens = await exchangeAntigravityCode(
-      code,
-      redirectUri,
-      clientId,
-      clientSecret,
-      egress
-    );
-
-    await upsertAntigravityAccount(c.env, {
-      refreshToken: tokens.refresh_token,
-      projectId: tokens.project_id || "",
-      email: tokens.email || "",
-    });
-
-    return c.html(`<!DOCTYPE html><html><body style="font-family:Inter,system-ui,sans-serif;background:#1a1a1a;color:#ededed;padding:2.5rem;text-align:center">
-      <div style="max-width:440px;margin:0 auto;background:#262626;border:1px solid #333;border-radius:14px;padding:2rem">
-        <h2 style="color:#22c55e;margin:0 0 0.75rem">Google Account Connected</h2>
-        <p style="color:#9ca3af;margin:0 0 1.25rem;font-size:14px">${tokens.email ? `Account: <b style="color:#ededed">${tokens.email}</b> · ` : ""}GCP Project: <code>${tokens.project_id ?? "auto"}</code></p>
-        <a href="/providers/antigravity" style="display:inline-block;background:#E56A4A;color:#fff;text-decoration:none;padding:0.6rem 1.2rem;border-radius:10px;font-weight:600;font-size:14px">Back to Antigravity</a>
-      </div>
-      <script>try{window.opener&&window.opener.postMessage({type:"antigravity_oauth_success"},"*")}catch(e){}</script>
-    </body></html>`);
-  } catch (err: unknown) {
-    return c.text(`Token exchange error: ${err instanceof Error ? err.message : String(err)}`, 500);
-  }
-});
-
-app.post("/api/oauth/antigravity/import", async (c) => {
-  const body = (await c.req.json()) as { token: string };
-  if (!body.token) return c.json({ ok: false, error: "Empty token" }, 400);
-
-  const inputStr = body.token.trim();
-
-  if (inputStr.includes("code=") || inputStr.startsWith("http")) {
-    try {
-      const url = new URL(inputStr.startsWith("http") ? inputStr : `http://dummy?${inputStr}`);
-      const code = url.searchParams.get("code") || inputStr;
-      const state = url.searchParams.get("state");
-      if (state && c.env.OMNI_KEYS) {
-        await c.env.OMNI_KEYS.delete(`oauth_state:${state}`).catch(() => {});
-      }
-      const redirectUri = "http://127.0.0.1:443/callback";
-      const { clientId, clientSecret } = await getAntigravityOAuthCredentials(c.env);
-      const egress = resolveAntigravityEgress(c.env);
-      const tokens = await exchangeAntigravityCode(
-        code,
-        redirectUri,
-        clientId,
-        clientSecret,
-        egress
-      );
-
-      await upsertAntigravityAccount(c.env, {
-        refreshToken: tokens.refresh_token,
-        projectId: tokens.project_id || "",
-        email: tokens.email || "",
-      });
-
-      return c.json({
-        ok: true,
-        message: `Authenticated successfully!${tokens.email ? ` Account: ${tokens.email} ·` : ""} Project: ${tokens.project_id || "auto"}`,
-      });
-    } catch (err: unknown) {
-      return c.json(
-        { ok: false, error: `Code exchange failed: ${err instanceof Error ? err.message : String(err)}` },
-        400
-      );
-    }
-  }
-
-  const parsedCred = parseAntigravityCredential(inputStr);
-  const refreshToken = parsedCred.refreshToken;
-  let projectId = parsedCred.projectId;
-  let email = parsedCred.email;
-
-  if (!refreshToken) {
-    return c.json({ ok: false, error: "Missing or invalid refresh_token" }, 400);
-  }
-
-  try {
-    const { clientId, clientSecret } = await getAntigravityOAuthCredentials(c.env);
-    const egress = resolveAntigravityEgress(c.env);
-    const renewed = await refreshAntigravityToken(refreshToken, clientId, clientSecret, egress);
-    if (!projectId) {
-      projectId = await discoverCompanionProject(renewed.access_token, egress).catch(() => "");
-    }
-    if (!email) {
-      email = await fetchGoogleUserEmail(renewed.access_token, egress).catch(() => "");
-    }
-  } catch (err: unknown) {
-    return c.json(
-      { ok: false, error: `Invalid or rejected refresh token: ${err instanceof Error ? err.message : String(err)}` },
-      400
-    );
-  }
-
-  await upsertAntigravityAccount(c.env, { refreshToken, projectId, email });
-
-  return c.json({
-    ok: true,
-    message: `Antigravity credentials validated and saved.${email ? ` Account: ${email} ·` : ""} Project: ${projectId}`,
-  });
-});
-
-// Unified OAuth endpoints for all OAuth providers
-app.post("/api/oauth/:provider/start", async (c) => {
-  try {
-    const provider = c.req.param("provider");
-    const body = (await c.req.json().catch(() => ({}))) as {
-      region?: string;
-      startUrl?: string;
-      authMethod?: string;
-    };
-    const result = await startProviderOAuth(c.env, provider, body);
-    return c.json(result);
-  } catch (err: unknown) {
-    return c.json(
-      { ok: false, error: err instanceof Error ? err.message : String(err) },
-      400
-    );
-  }
-});
-
-app.post("/api/oauth/:provider/exchange", async (c) => {
-  try {
-    const provider = c.req.param("provider");
-    const body = (await c.req.json().catch(() => ({}))) as {
-      callbackUrl?: string;
-      token?: string;
-      code?: string;
-      state?: string;
-    };
-    const input = body.callbackUrl || body.token || body.code || "";
-    const result = await exchangeProviderOAuth(c.env, provider, input, body.state);
-    return c.json(result);
-  } catch (err: unknown) {
-    return c.json(
-      { ok: false, error: err instanceof Error ? err.message : String(err) },
-      400
-    );
-  }
-});
-
-app.post("/api/oauth/:provider/poll", async (c) => {
-  try {
-    const provider = c.req.param("provider");
-    const body = (await c.req.json().catch(() => ({}))) as { deviceCode?: string };
-    if (!body.deviceCode) {
-      return c.json({ ok: false, error: "deviceCode is required" }, 400);
-    }
-    const result = await pollProviderOAuth(c.env, provider, body.deviceCode);
-    return c.json(result);
-  } catch (err: unknown) {
-    return c.json(
-      { ok: false, error: err instanceof Error ? err.message : String(err) },
-      400
-    );
-  }
-});
+// OAuth routes (Antigravity + unified providers)
+registerOAuthRoutes(app);
 
 // MCP Server
 app.get("/api/mcp/sse", (c) => handleMcpSse(c.env));
