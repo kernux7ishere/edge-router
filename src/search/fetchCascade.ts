@@ -24,6 +24,33 @@ import { FETCH_PROVIDER_ORDER } from "@/config/searchProviders";
 export type FetchProviderId = "jina-reader" | "firecrawl";
 
 export const FETCH_CASCADE_ORDER: FetchProviderId[] = FETCH_PROVIDER_ORDER;
+export const FETCH_DEFAULT_MAX_CHARS = 50_000;
+export const FETCH_HARD_MAX_CHARS = 100_000;
+export const FETCH_MIN_MAX_CHARS = 1_000;
+
+export function clampFetchMaxChars(requested?: unknown): number {
+  if (requested === undefined || requested === null || requested === "") {
+    return FETCH_DEFAULT_MAX_CHARS;
+  }
+  const n = typeof requested === "number" ? requested : Number(requested);
+  if (!Number.isFinite(n) || n <= 0) return FETCH_DEFAULT_MAX_CHARS;
+  return Math.max(FETCH_MIN_MAX_CHARS, Math.min(FETCH_HARD_MAX_CHARS, Math.floor(n)));
+}
+
+function capFetchResponse(response: WebFetchResponse, maxChars: number): WebFetchResponse {
+  const originalLength = response.content.length;
+  if (originalLength <= maxChars) return response;
+  // Prefer breaking cleanly at a newline near the cap.
+  const slice = response.content.slice(0, maxChars);
+  const lastNewline = slice.lastIndexOf("\n");
+  const cut = lastNewline >= maxChars - 500 ? lastNewline : maxChars;
+  return {
+    ...response,
+    content: response.content.slice(0, cut).trimEnd(),
+    truncated: true,
+    original_length: originalLength,
+  };
+}
 
 export function normalizeFetchOrder(configured?: string[]): FetchProviderId[] {
   const seen = new Set<FetchProviderId>();
@@ -129,8 +156,10 @@ export async function dispatchFetchCascade(
   cfg: AdminConfig,
   targetUrl: string,
   enabled: FetchProviderId[],
-  preferred?: string
+  preferred?: string,
+  maxChars?: number,
 ): Promise<FetchCascadeResult> {
+  const effectiveCap = clampFetchMaxChars(maxChars);
   const attempts: FetchCascadeResult["attempts"] = [];
   const prepared: PreparedProvider[] = [];
   // A search provider named as the preference cannot scrape pages: the
@@ -148,7 +177,7 @@ export async function dispatchFetchCascade(
   // so a successful Jina request never calls Firecrawl.
   for (const provider of prepared) {
     try {
-      const response = await runProvider(provider, targetUrl);
+      const response = capFetchResponse(await runProvider(provider, targetUrl), effectiveCap);
       return { response, provider: provider.id, attempts };
     } catch (err) {
       attempts.push({ provider: provider.id, error: err instanceof Error ? err.message : String(err) });

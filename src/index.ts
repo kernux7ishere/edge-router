@@ -8,7 +8,6 @@ import {
 } from "./adapters/anthropic";
 import { aggregateOpenAISseToJson } from "./adapters/sseAggregate";
 import { registerOAuthRoutes } from "./routes/oauthRoutes";
-import { applyContextCompression } from "./compression/pipeline";
 import { applyModalityBridge, ModalityGateError } from "./modality/bridge";
 import { dispatchWithCascade, isRequestModelAllowed, recordRequestUsage } from "./routing/cascade";
 import { getProviderCredentials } from "./routing/keyPool";
@@ -59,7 +58,7 @@ import {
   getAdminConfigShared,
   reloadAdminConfigKeys,
 } from "./admin/store";
-import { hasGatewayFields, rawBodyMayNeedLiteCompression } from "./routing/rawBody";
+import { hasGatewayFields } from "./routing/rawBody";
 import { prepareChatRequestBody } from "./routing/largeBody";
 import { tryLargeBodyFastPath } from "./routing/largeFastPath";
 import type { AnthropicMessagesRequest } from "./types/anthropic";
@@ -78,6 +77,27 @@ const app = new Hono<{ Bindings: EnvBindings; Variables: Variables }>();
 const KEYLESS_PROVIDERS = KEYLESS_PROVIDER_IDS;
 /** Memoize custom-provider registration per AdminConfig object identity. */
 const registeredCustomConfigs = new WeakSet<object>();
+
+const OUTPUT_STYLE_DIRECTIVES: Readonly<Record<string, string>> = {
+  concise: "\n[STYLE: CONCISE PROSE] Be direct, clear, and economical with words. Avoid obvious introductions and conclusions.",
+  yagni: "\n[STYLE: YAGNI - MINIMAL CODE] Provide only the strictly necessary code. Avoid premature abstractions or unnecessary boilerplate.",
+  ponytail: "\n[STYLE: SENIOR PRAGMATIC] Focus 100% on the practical solution without fluff or unnecessary theory. Go straight to the file and command.",
+  "action-first": "\n[STYLE: ACTION FIRST] Start your response directly with the action or code. No greetings or preamble.",
+};
+
+function applyOutputStyleDirective(request: ChatCompletionRequest, style: string): ChatCompletionRequest {
+  const directive = OUTPUT_STYLE_DIRECTIVES[style];
+  if (!directive || !Array.isArray(request.messages)) return request;
+  const sysIdx = request.messages.findIndex((m) => m.role === "system");
+  if (sysIdx === -1) {
+    return { ...request, messages: [{ role: "system", content: directive.trim() }, ...request.messages] };
+  }
+  const sysMsg = request.messages[sysIdx];
+  const base = typeof sysMsg.content === "string" ? sysMsg.content : JSON.stringify(sysMsg.content);
+  const next = request.messages.slice();
+  next[sysIdx] = { ...sysMsg, content: base + directive };
+  return { ...request, messages: next };
+}
 
 function ensureCustomProvidersRegistered(adminCfg: import("./admin/store").AdminConfig | undefined): void {
   if (!adminCfg?.customProviders || registeredCustomConfigs.has(adminCfg)) return;
@@ -639,7 +659,6 @@ app.post("/v1/chat/completions", async (c) => {
     const parsedBody = body;
     const gs = adminCfg.gatewaySettings || {};
     const modalityEnabled = gs.enableModalityBridge ?? c.env.ENABLE_MODALITY_BRIDGE !== "false";
-    const compressionEnabled = gs.enableContextCompression ?? c.env.ENABLE_CONTEXT_COMPRESSION !== "false";
     const defaultStyle = gs.defaultOutputStyle || c.env.DEFAULT_OUTPUT_STYLE;
 
     if (modalityEnabled) {
@@ -657,9 +676,9 @@ app.post("/v1/chat/completions", async (c) => {
       }
     }
     body = await augmentRequestWithWebSearch(body, c.env);
-    if (compressionEnabled && body.compression !== false) {
-      const skipLite = !rawBodyMayNeedLiteCompression(rawText);
-      body = applyContextCompression(body, body.output_style || defaultStyle, skipLite);
+    const activeStyle = body.output_style || defaultStyle || "none";
+    if (activeStyle !== "none") {
+      body = applyOutputStyleDirective(body, activeStyle);
     }
 
     // Only forward the raw string when nothing above replaced the request
@@ -690,7 +709,34 @@ app.post("/v1/chat/completions", async (c) => {
 // POST /v1/messages (Anthropic native)
 app.post("/v1/messages", async (c) => {
   try {
-    const body = (await c.req.json()) as AnthropicMessagesRequest;
+    let body: AnthropicMessagesRequest;
+    try {
+      const parsed: unknown = await c.req.json();
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+        return c.json(
+          { error: { message: "Request body must be a JSON object.", type: "invalid_request_error", code: "invalid_request" } },
+          400,
+        );
+      }
+      body = parsed as AnthropicMessagesRequest;
+    } catch {
+      return c.json(
+        { error: { message: "Invalid JSON body.", type: "invalid_request_error", code: "invalid_json" } },
+        400,
+      );
+    }
+    if (typeof body.model !== "string" || !body.model.trim()) {
+      return c.json(
+        { error: { message: "Field 'model' is required and must be a non-empty string.", type: "invalid_request_error", code: "missing_model" } },
+        400,
+      );
+    }
+    if (!Array.isArray(body.messages) || body.messages.length === 0) {
+      return c.json(
+        { error: { message: "Field 'messages' is required and must be a non-empty array.", type: "invalid_request_error", code: "missing_messages" } },
+        400,
+      );
+    }
     const principal = c.get("principal") as import("./admin/auth").AuthPrincipal | null | undefined;
     const adminCfg = c.get("adminConfig") ?? (await getAdminConfigShared(c.env));
     ensureCustomProvidersRegistered(adminCfg);
@@ -830,10 +876,26 @@ app.post("/v1/responses", async (c) => {
 app.post("/v1/search", async (c) => {
   try {
     // QA-ROUND3 item 2: a virtual key may not use search outside RPM/budget.
-    const refused = await guardApiRequest(c);
+    const refused = await guardApiRequest(c, undefined, { isUtilityEndpoint: true });
     if (refused) return refused;
     const body = (await c.req.json()) as SearchRequest;
-    if (!body.query) return c.json({ error: { message: "Parameter 'query' is required" } }, 400);
+    if (!body.query) return c.json({ error: { message: "Parameter 'query' is required", type: "invalid_request_error" } }, 400);
+    const rawType = body.type ?? body.search_type;
+    if (rawType !== undefined && rawType !== null && String(rawType).trim() !== "") {
+      const normType = String(rawType).trim().toLowerCase();
+      if (normType !== "web" && normType !== "news") {
+        return c.json(
+          {
+            error: {
+              message: `Unsupported search type "${rawType}". Supported types: web, news.`,
+              type: "invalid_request_error",
+              code: "unsupported_search_type",
+            },
+          },
+          400,
+        );
+      }
+    }
     // Unknown explicit provider → 400, not a silent auto-cascade answer.
     const badProvider = invalidSearchProvider(body.provider);
     if (badProvider) return badProvider;
@@ -847,10 +909,10 @@ app.post("/v1/search", async (c) => {
 // POST /v1/web/fetch
 app.post("/v1/web/fetch", async (c) => {
   try {
-    const refused = await guardApiRequest(c);
+    const refused = await guardApiRequest(c, undefined, { isUtilityEndpoint: true });
     if (refused) return refused;
     const cfg = await getAdminConfigShared(c.env);
-    const body = (await c.req.json()) as { url: string; provider?: string };
+    const body = (await c.req.json()) as { url: string; provider?: string; max_chars?: number };
     if (!body.url) return c.json({ error: { message: "Parameter 'url' is required" } }, 400);
     // Cascade: Jina Reader first, then Firecrawl (JS-rendered fallback). An
     // explicit `provider` in the request (or the active search engine when it
@@ -890,7 +952,14 @@ app.post("/v1/web/fetch", async (c) => {
         404
       );
     }
-    const result = await dispatchFetchCascade(c.env, cfg, body.url, enabled, body.provider);
+    const result = await dispatchFetchCascade(
+      c.env,
+      cfg,
+      body.url,
+      enabled,
+      body.provider,
+      body.max_chars,
+    );
     return c.json(result.response);
   } catch (err: unknown) {
     return c.json({ error: { message: err instanceof Error ? err.message : String(err) } }, 500);
@@ -931,7 +1000,7 @@ app.post("/v1/rerank", async (c) => {
       400,
     );
   }
-  const refused = await guardApiRequest(c, model);
+  const refused = await guardApiRequest(c, model, { isUtilityEndpoint: true });
   if (refused) return refused;
 
   if ((classifyModel({ name: model }).kind & KIND.RERANK) === 0) {

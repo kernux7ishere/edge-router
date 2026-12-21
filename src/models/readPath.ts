@@ -230,7 +230,18 @@ function errorBody(status: number, message: string, code: string): Response {
  * (`/v1/decide`, media handlers) so a restricted key still hits the allowlist
  * for its body.model and the rate/budget limits.
  */
-export async function guardApiRequest(c: any, model?: string): Promise<Response | null> {
+const UTILITY_READ_PATHS = new Set([
+  "/v1/embeddings",
+  "/v1/rerank",
+  "/v1/decisions",
+  "/v1/moderations",
+]);
+
+export async function guardApiRequest(
+  c: any,
+  model?: string,
+  options: { isUtilityEndpoint?: boolean } = {},
+): Promise<Response | null> {
   const principal = c.get?.("principal") as AuthPrincipal | null | undefined;
   if (!principal) return null;
 
@@ -241,12 +252,13 @@ export async function guardApiRequest(c: any, model?: string): Promise<Response 
   } catch {
     ctx = undefined;
   }
-  return authorizeApiRequest({ model }, c.env, adminCfg, principal, ctx);
+  return authorizeApiRequest({ model }, c.env, adminCfg, principal, ctx, false, options);
 }
 
 async function guardRoutedRequest(
   c: Context<{ Bindings: EnvBindings; Variables: Variables }>,
   model: string,
+  isUtilityEndpoint = false,
 ): Promise<Response | null> {
   const principal = c.get("principal");
   if (!principal) return null;
@@ -257,7 +269,7 @@ async function guardRoutedRequest(
   } catch {
     ctx = undefined;
   }
-  return authorizeApiRequest({ model }, c.env, adminCfg, principal, ctx);
+  return authorizeApiRequest({ model }, c.env, adminCfg, principal, ctx, false, { isUtilityEndpoint });
 }
 
 /**
@@ -268,8 +280,12 @@ async function guardRoutedRequest(
 function principalAllowedTargets(
   principal: AuthPrincipal | null | undefined,
   targets: Array<[string, string]>,
+  isUtilityEndpoint = false,
 ): Array<[string, string]> {
   if (!principal || !isPrincipalRestricted(principal)) return targets;
+  if (isUtilityEndpoint && principal.kind === "virtual" && principal.allowUtilityEndpoints === true) {
+    return targets;
+  }
   return targets.filter(([provider, upstream]) =>
     isModelAllowed(principal, `${normalizeProviderId(provider)}/${upstream}`, normalizeProviderId(provider)),
   );
@@ -529,7 +545,8 @@ export async function handleRoutedRequest(c: Context<{ Bindings: EnvBindings; Va
     legacyFallbacks++;
     return null;
   }
-  const refused = await guardRoutedRequest(c, peeked.model);
+  const isUtility = UTILITY_READ_PATHS.has(path);
+  const refused = await guardRoutedRequest(c, peeked.model, isUtility);
   if (refused) return refused;
 
   // `c.executionCtx` throws outside a real Worker invocation (tests).
@@ -583,7 +600,11 @@ export function selectRoutedTargets(
     }
     return errorBody(429, "Every provider for this model is rate-limited. Retry later.", "all_targets_cooling_down");
   }
-  const allowed = principalAllowedTargets(c.get("principal") as AuthPrincipal | null | undefined, picked);
+  const allowed = principalAllowedTargets(
+    c.get("principal") as AuthPrincipal | null | undefined,
+    picked,
+    UTILITY_READ_PATHS.has(path),
+  );
   if (allowed.length === 0) return forbiddenTargets(model);
   return allowed.map(([provider, upstream]) => [provider, upstream] as [string, string]);
 }

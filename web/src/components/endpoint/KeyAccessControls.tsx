@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useId, useState } from "react";
 import type { ComboConfig, ProviderItem } from "@web/lib/api";
 import { useI18n } from "@web/i18n";
 import { splitModelValue } from "@web/lib/modelValue";
@@ -9,6 +9,7 @@ import ModelSelectModal, { type SelectableModelItem } from "./ModelSelectModal";
 export default function KeyAccessControls({
   keyName,
   restricted,
+  allowUtilityEndpoints = false,
   allowedModels,
   providers,
   combos,
@@ -17,22 +18,28 @@ export default function KeyAccessControls({
 }: {
   keyName: string;
   restricted: boolean;
+  allowUtilityEndpoints?: boolean;
   allowedModels: string[];
   providers: ProviderItem[];
   combos: ComboConfig[];
   /** Allowlist entries that match no known model (flagged, never dropped). */
   unknownModels?: string[];
-  onChange: (next: { restricted: boolean; allowedModels: string[] }) => void;
+  onChange: (next: {
+    restricted: boolean;
+    allowUtilityEndpoints: boolean;
+    allowedModels: string[];
+  }) => void;
 }) {
   const { t } = useI18n();
   const [pickerOpen, setPickerOpen] = useState(false);
+  const utilitySwitchId = useId();
 
   const allow = restricted
     ? (allowedModels || []).filter((entry) => entry && entry !== "*")
     : [];
 
   const setAllow = (nextAllow: string[]) => {
-    onChange({ restricted: true, allowedModels: nextAllow });
+    onChange({ restricted: true, allowUtilityEndpoints, allowedModels: nextAllow });
   };
 
   const addItem = (item: SelectableModelItem) => {
@@ -108,9 +115,9 @@ export default function KeyAccessControls({
           label={t("endpoint.restrictAccess")}
           onChange={(checked) => {
             if (checked) {
-              onChange({ restricted: true, allowedModels: allow });
+              onChange({ restricted: true, allowUtilityEndpoints, allowedModels: allow });
             } else {
-              onChange({ restricted: false, allowedModels: ["*"] });
+              onChange({ restricted: false, allowUtilityEndpoints: false, allowedModels: ["*"] });
             }
           }}
         />
@@ -119,6 +126,37 @@ export default function KeyAccessControls({
       {!restricted ? (
         <p className="text-xs text-text-muted">{t("endpoint.unrestrictedHint")}</p>
       ) : (
+        <>
+        <div className="flex items-start justify-between gap-3 rounded-xl border border-border-subtle bg-surface px-3.5 py-2.5">
+          <label
+            htmlFor={utilitySwitchId}
+            className="flex flex-col gap-0.5 cursor-pointer select-none min-w-0"
+          >
+            <span className="text-xs font-medium text-text-main">
+              Allow non-chat utility endpoints
+            </span>
+            <span className="text-[11px] leading-snug text-text-muted">
+              Permit /v1/search, /v1/web/fetch, /v1/embeddings, /v1/rerank, /v1/decisions, and
+              /v1/moderations. Chat remains restricted to the models below.
+            </span>
+          </label>
+          <input
+            id={utilitySwitchId}
+            type="checkbox"
+            role="switch"
+            aria-checked={allowUtilityEndpoints}
+            checked={allowUtilityEndpoints}
+            onChange={(e) =>
+              onChange({
+                restricted: true,
+                allowUtilityEndpoints: e.target.checked,
+                allowedModels: allow,
+              })
+            }
+            {...({ switch: "" } as Record<string, string>)}
+            className="mt-0.5 h-5 w-9 shrink-0 cursor-pointer rounded-full accent-[var(--color-primary)] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--color-primary)]"
+          />
+        </div>
         <div className="p-3 rounded-xl bg-surface-2/60 border border-border-subtle flex flex-wrap items-center gap-1.5">
           {unknownModels && unknownModels.length > 0 && (
             <span className="text-xs text-amber-600 dark:text-amber-400 w-full mb-1">
@@ -180,6 +218,7 @@ export default function KeyAccessControls({
             <span>{t("endpoint.addComboOrModel")}</span>
           </button>
         </div>
+        </>
       )}
 
       {pickerOpen && (

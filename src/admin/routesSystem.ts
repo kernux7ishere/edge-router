@@ -206,8 +206,6 @@ export function registerSystemRoutes(router: AdminRouter): void {
           gs.defaultRoutingStrategy || c.env.DEFAULT_ROUTING_STRATEGY || "priority",
         defaultOutputStyle: gs.defaultOutputStyle || c.env.DEFAULT_OUTPUT_STYLE || "none",
         enableModalityBridge: gs.enableModalityBridge ?? c.env.ENABLE_MODALITY_BRIDGE !== "false",
-        enableContextCompression:
-          gs.enableContextCompression ?? c.env.ENABLE_CONTEXT_COMPRESSION !== "false",
         enableJinaReader: gs.enableJinaReader ?? c.env.ENABLE_JINA_READER !== "false",
         enableMcpServer: gs.enableMcpServer ?? c.env.ENABLE_MCP_SERVER === "true",
         enableQuotaSharing: gs.enableQuotaSharing ?? c.env.ENABLE_QUOTA_SHARING === "true",
@@ -301,9 +299,6 @@ export function registerSystemRoutes(router: AdminRouter): void {
           : {}),
         ...(typeof body.enableModalityBridge === "boolean"
           ? { enableModalityBridge: body.enableModalityBridge }
-          : {}),
-        ...(typeof body.enableContextCompression === "boolean"
-          ? { enableContextCompression: body.enableContextCompression }
           : {}),
         ...(typeof body.enableJinaReader === "boolean"
           ? { enableJinaReader: body.enableJinaReader }

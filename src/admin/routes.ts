@@ -2620,6 +2620,7 @@ adminRouter.get("/virtual-keys", async (c) => {
       requestsCount: counters[vk.id]?.requestsCount ?? vk.totalRequests ?? 0,
       lastUsedAt: counters[vk.id]?.lastUsedAt ?? vk.lastUsedAt,
       restricted: isVirtualKeyRestricted(vk),
+      allowUtilityEndpoints: vk.allowUtilityEndpoints === true,
       allowedModels: vk.allowedModels || [],
       unknownAllowedModels: unknownAllowedModels(vk, cfg),
       rpmLimit: vk.rpmLimit,
@@ -2652,6 +2653,7 @@ adminRouter.post("/virtual-keys", async (c) => {
   const body = parsed.body as {
     name?: unknown;
     restricted?: boolean;
+    allowUtilityEndpoints?: unknown;
     allowedModels?: unknown;
     rpmLimit?: unknown;
     dailyBudgetUsd?: unknown;
@@ -2659,6 +2661,9 @@ adminRouter.post("/virtual-keys", async (c) => {
   };
   if (body.name !== undefined && typeof body.name !== "string") {
     return c.json({ error: { message: "name must be a string.", type: "validation" } }, 400);
+  }
+  if (body.allowUtilityEndpoints !== undefined && typeof body.allowUtilityEndpoints !== "boolean") {
+    return c.json({ error: { message: "allowUtilityEndpoints must be a boolean.", type: "validation" } }, 400);
   }
   const name = (body.name as string | undefined)?.trim() || "EdgeRouter Client";
   const limits = parseVirtualKeyLimits(body);
@@ -2678,6 +2683,7 @@ adminRouter.post("/virtual-keys", async (c) => {
     return c.json({ error: { message: normalized.message, type: "validation" } }, 400);
   }
   const allowed = normalized.allowed;
+  const allowUtilityEndpoints = body.allowUtilityEndpoints === true;
   const createdAt = new Date().toISOString();
   await mutateAdminConfig(c.env, (cfg) => {
     cfg.virtualKeys[keyId] = {
@@ -2685,6 +2691,7 @@ adminRouter.post("/virtual-keys", async (c) => {
       name,
       createdAt,
       restricted,
+      allowUtilityEndpoints,
       allowedModels: allowed,
       rpmLimit: limits.limits.rpmLimit,
       dailyBudgetUsd: limits.limits.dailyBudgetUsd,
@@ -2700,6 +2707,7 @@ adminRouter.post("/virtual-keys", async (c) => {
     name,
     createdAt,
     restricted,
+    allowUtilityEndpoints,
     allowedModels: allowed,
     rpmLimit: limits.limits.rpmLimit,
     dailyBudgetUsd: limits.limits.dailyBudgetUsd,
@@ -2717,6 +2725,7 @@ adminRouter.post("/virtual-keys", async (c) => {
       createdAt,
       requestsCount: 0,
       restricted,
+      allowUtilityEndpoints,
       allowedModels: allowed,
       rpmLimit: limits.limits.rpmLimit,
       dailyBudgetUsd: limits.limits.dailyBudgetUsd,
@@ -2734,6 +2743,7 @@ adminRouter.patch("/virtual-keys/:id", async (c) => {
     name?: unknown;
     enabled?: unknown;
     restricted?: unknown;
+    allowUtilityEndpoints?: unknown;
     allowedModels?: unknown;
     rpmLimit?: unknown;
     dailyBudgetUsd?: unknown;
@@ -2747,6 +2757,9 @@ adminRouter.patch("/virtual-keys/:id", async (c) => {
   }
   if (body.restricted !== undefined && typeof body.restricted !== "boolean") {
     return c.json({ error: { message: "restricted must be a boolean.", type: "validation" } }, 400);
+  }
+  if (body.allowUtilityEndpoints !== undefined && typeof body.allowUtilityEndpoints !== "boolean") {
+    return c.json({ error: { message: "allowUtilityEndpoints must be a boolean.", type: "validation" } }, 400);
   }
   const limits = parseVirtualKeyLimits(body);
   if (!limits.ok) {
@@ -2775,6 +2788,7 @@ adminRouter.patch("/virtual-keys/:id", async (c) => {
     if (typeof body.name === "string" && body.name.trim()) v.name = body.name.trim();
     if (typeof body.enabled === "boolean") v.enabled = body.enabled;
     if (typeof body.restricted === "boolean") v.restricted = body.restricted;
+    if (typeof body.allowUtilityEndpoints === "boolean") v.allowUtilityEndpoints = body.allowUtilityEndpoints;
     if (Array.isArray(body.allowedModels) || typeof body.restricted === "boolean") {
       v.allowedModels = normalized.allowed;
       if (typeof body.restricted !== "boolean") v.restricted = nextRestricted;
@@ -2785,6 +2799,10 @@ adminRouter.patch("/virtual-keys/:id", async (c) => {
   });
   const v = cfg.virtualKeys[id];
   if (!v) return c.json({ error: { message: "Virtual key not found", type: "not_found" } }, 404);
+  // Keep fast-resolution overlay synchronized with updated key permissions.
+  if (v.enabled !== false) {
+    await markVirtualKeyCreated(c.env, v).catch(() => {});
+  }
   return c.json({
     ok: true,
     key: {
@@ -2794,6 +2812,7 @@ adminRouter.patch("/virtual-keys/:id", async (c) => {
       keyPreview: maskSecret(v.id),
       enabled: v.enabled,
       restricted: isVirtualKeyRestricted(v),
+      allowUtilityEndpoints: v.allowUtilityEndpoints === true,
       allowedModels: v.allowedModels || [],
       rpmLimit: v.rpmLimit,
       dailyBudgetUsd: v.dailyBudgetUsd,

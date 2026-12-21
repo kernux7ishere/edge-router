@@ -347,10 +347,8 @@ async function fetchAntigravityQuota(
 
   const modelsData = (await modelsRes.json().catch(() => ({}))) as any;
   const perModel: Record<string, QuotaRow> = {};
-  const paidTierId = subscriptionInfo?.paidTier?.id;
-  const isFreeTier = !paidTierId || paidTierId === "free-tier";
 
-  if (!isFreeTier && modelsData?.models && typeof modelsData.models === "object") {
+  if (modelsData?.models && typeof modelsData.models === "object") {
     for (const [modelKey, info] of Object.entries<any>(modelsData.models)) {
       if (!info?.quotaInfo || info.isInternal) continue;
       const frac = Number(info.quotaInfo.remainingFraction ?? 0);
@@ -369,6 +367,8 @@ async function fetchAntigravityQuota(
   }
 
   let summaryMap: Record<string, QuotaRow> = {};
+  let summaryNote: string | undefined;
+  let summaryError: string | undefined;
   try {
     const summaryRes = await agyFetch(`${runtimeBase}/v1internal:retrieveUserQuotaSummary`, {
       method: "POST",
@@ -384,8 +384,15 @@ async function fetchAntigravityQuota(
     if (summaryRes.ok) {
       const summaryJson = await summaryRes.json().catch(() => null);
       summaryMap = parseAntigravityWeeklySummary(summaryJson);
+    } else if (summaryRes.status === 401 || summaryRes.status === 403) {
+      summaryError = `Antigravity quota summary returned ${summaryRes.status}. Chat may still work.`;
+    } else {
+      summaryNote = `Antigravity quota summary returned HTTP ${summaryRes.status}.`;
     }
-  } catch {}
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    summaryError = `Antigravity quota summary request failed: ${msg}`;
+  }
 
   const rows: QuotaRow[] = [];
   const entries = Object.entries(perModel);
@@ -439,7 +446,17 @@ async function fetchAntigravityQuota(
     plan,
     quotas: rows,
     quotaSupported: true,
-    ...(rows.length === 0 ? { message: "Connected — no active quota buckets returned." } : {}),
+    ...(rows.length === 0
+      ? summaryError
+        ? { error: summaryError }
+        : {
+            message:
+              summaryNote ||
+              "Connected — no active quota buckets returned.",
+          }
+      : summaryNote
+        ? { message: summaryNote }
+        : {}),
   };
 }
 
@@ -580,14 +597,12 @@ async function fetchOpenAICompatHeaderQuota(
 }
 
 /**
- * Split quota connection summaries into those that actually carry quota data
- * (main grid) and the remaining connected-but-unsupported connections.
+ * Split quota connection summaries into supported providers (main grid) and
+ * unsupported providers.
  *
- * `quotaSupported` is a static "this provider has a quota API" flag, but some
- * providers only expose numbers through the generic /models rate-limit probe
- * and often return none. A connection with no buckets, no balance and no quota
- * data is a placeholder card, so it is demoted to the unsupported list instead
- * of filling the main grid (the Bug 25 symptom).
+ * Every provider in `QUOTA_SUPPORTED_PROVIDERS` remains in the main grid even
+ * when it currently has 0 quota rows (e.g. free-tier accounts or temporary
+ * summary errors), so accounts are never silently hidden from the dashboard.
  */
 export function partitionQuotaConnections(connections: QuotaConnectionSummary[]): {
   supported: QuotaConnectionSummary[];
@@ -596,16 +611,12 @@ export function partitionQuotaConnections(connections: QuotaConnectionSummary[])
   const supported: QuotaConnectionSummary[] = [];
   const unsupported: QuotaConnectionSummary[] = [];
   for (const conn of connections) {
-    // A static "supported" provider still has no data until it answers: only a
-    // fetched result with buckets belongs in the main grid. Auth failures keep
-    // their card so the admin sees the broken connection.
-    const hasData = Array.isArray(conn.quotas) && conn.quotas.length > 0;
-    const authFailure = conn.quotaSupported && Boolean(conn.error);
-    const isSupported =
-      conn.quotaSupported && QUOTA_SUPPORTED_PROVIDERS.has(conn.provider) && (hasData || authFailure);
-    (isSupported ? supported : unsupported).push(
-      isSupported ? conn : { ...conn, quotaSupported: false }
-    );
+    const isSupported = QUOTA_SUPPORTED_PROVIDERS.has(conn.provider);
+    if (isSupported) {
+      supported.push({ ...conn, quotaSupported: true });
+    } else {
+      unsupported.push({ ...conn, quotaSupported: false });
+    }
   }
   return { supported, unsupported };
 }

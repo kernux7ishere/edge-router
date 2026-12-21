@@ -216,7 +216,7 @@ export async function handleDecisions(c: DecisionCtx): Promise<Response> {
 
   // 3. Gate: allowlist + RPM + budget (same as chat), then usage later.
   const principal = c.get("principal");
-  const refused = await guardApiRequest(c, clientModel);
+  const refused = await guardApiRequest(c, clientModel, { isUtilityEndpoint: true });
   if (refused) return refused;
   const kv = c.env.OMNI_KEYS;
 

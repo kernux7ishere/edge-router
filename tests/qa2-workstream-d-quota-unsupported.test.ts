@@ -104,7 +104,7 @@ describe("Quota tracker — Bug 25: only quota-capable connections in main list"
 });
 
 describe("partitionQuotaConnections", () => {
-  it("demotes supported providers that returned no buckets or failed", async () => {
+  it("keeps QUOTA_SUPPORTED_PROVIDERS in the main grid even with 0 rows and demotes unsupported providers", async () => {
     const { partitionQuotaConnections } = await import("@/admin/quotaTracker");
     const base = {
       connectionId: "c1",
@@ -121,11 +121,11 @@ describe("partitionQuotaConnections", () => {
     const row = { key: "b", name: "Balance", used: 1, total: 100, remainingPercentage: 99, resetAt: null };
     const { supported, unsupported } = partitionQuotaConnections([
       { ...base, connectionId: "ok", quotas: [row] },
-      { ...base, connectionId: "empty", quotas: [] },
-      { ...base, connectionId: "probe-failed", quotas: [], quotaSupported: false, message: "no headers" },
+      { ...base, connectionId: "empty-supported", provider: "antigravity", providerName: "Antigravity", quotas: [] },
       { ...base, connectionId: "auth", quotas: [], error: "Authentication failed (401)" },
+      { ...base, connectionId: "unsupported-gemini", provider: "gemini", providerName: "Gemini", quotas: [], quotaSupported: false, message: "No quota API" },
     ]);
-    expect(supported.map((c) => c.connectionId).sort()).toEqual(["auth", "ok"]);
-    expect(unsupported.map((c) => c.connectionId).sort()).toEqual(["empty", "probe-failed"]);
+    expect(supported.map((c) => c.connectionId).sort()).toEqual(["auth", "empty-supported", "ok"]);
+    expect(unsupported.map((c) => c.connectionId)).toEqual(["unsupported-gemini"]);
   });
 });

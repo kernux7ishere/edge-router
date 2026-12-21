@@ -1,6 +1,6 @@
 // Multi-engine web search dispatcher and chat RAG context injector.
 
-import { searchWithTavily } from "./tavily";
+import { searchWithTavilyDetailed } from "./tavily";
 import { searchWithSerper } from "./serper";
 import { searchWithExa, searchWithFirecrawl } from "./extras";
 import { getAdminConfigShared, type AdminConfig } from "@/admin/store";
@@ -17,15 +17,17 @@ export const SEARCH_RESULT_MAX_CHARS = 1_500;
 const MAX_KEYS_PER_PROVIDER = 3;
 const COLLAPSE_WS_RE = /\s+/g;
 
+type SearchDriverResult = SearchResultItem[] | { results: SearchResultItem[]; answer?: string };
+
 type SearchDriverFn = (
   req: SearchRequest,
   apiKey: string,
   env: EnvBindings,
   cfg: AdminConfig,
-) => Promise<SearchResultItem[]>;
+) => Promise<SearchDriverResult>;
 
 const DRIVERS: Readonly<Record<string, SearchDriverFn>> = {
-  tavily: (req, key) => searchWithTavily(req, key),
+  tavily: (req, key) => searchWithTavilyDetailed(req, key),
   exa: (req, key) => searchWithExa(req, key),
   firecrawl: (req, key) => searchWithFirecrawl(req, key),
   serper: (req, key) => searchWithSerper(req, key),
@@ -96,16 +98,22 @@ async function executeSearchEngine(
   req: SearchRequest,
   env: EnvBindings,
   cfg: AdminConfig,
-): Promise<SearchResultItem[] | null> {
+): Promise<{ results: SearchResultItem[]; answer?: string } | null> {
   if (!isProviderEnabled(cfg, providerId)) return null;
 
   const driver = DRIVERS[providerId];
   const def = getSearchProviderDefinition(providerId);
   if (!driver || !def) return null;
 
-  const boundedReq: SearchRequest = { ...req, limit: clampSearchLimit(req.limit) };
+  const limit = clampSearchLimit(req.limit);
+  const boundedReq: SearchRequest = { ...req, limit };
+  const normalizeOutcome = (raw: SearchDriverResult) =>
+    Array.isArray(raw)
+      ? { results: raw.slice(0, limit) }
+      : { results: raw.results.slice(0, limit), ...(raw.answer ? { answer: raw.answer } : {}) };
+
   if (!def.requiresKey) {
-    return driver(boundedReq, "", env, cfg);
+    return normalizeOutcome(await driver(boundedReq, "", env, cfg));
   }
 
   const keys = await getSearchProviderKeys(env, cfg, providerId);
@@ -115,7 +123,7 @@ async function executeSearchEngine(
   let lastErr: unknown = null;
   for (let i = 0; i < cap; i++) {
     try {
-      return await driver(boundedReq, keys[i], env, cfg);
+      return normalizeOutcome(await driver(boundedReq, keys[i], env, cfg));
     } catch (err) {
       lastErr = err;
     }
@@ -149,6 +157,7 @@ export async function dispatchSearch(
   const order = resolveCascadeOrder(preferred, adminCfg, Boolean(req.provider));
 
   let results: SearchResultItem[] = [];
+  let answer: string | undefined;
   let activeProvider = preferred.toLowerCase();
   const failures: Array<{ provider: string; error: string }> = [];
   let succeeded = false;
@@ -157,11 +166,12 @@ export async function dispatchSearch(
   for (let i = 0; i < order.length; i++) {
     const engineId = order[i];
     try {
-      const hits = await executeSearchEngine(engineId, req, env, adminCfg);
-      if (hits === null) continue;
+      const outcome = await executeSearchEngine(engineId, req, env, adminCfg);
+      if (outcome === null) continue;
       attempts++;
-      if (hits.length > 0) {
-        results = hits;
+      if (outcome.results.length > 0) {
+        results = outcome.results;
+        answer = outcome.answer;
         activeProvider = engineId;
         succeeded = true;
         break;
@@ -181,6 +191,7 @@ export async function dispatchSearch(
     took_ms: Date.now() - startedAt,
     results,
     total_results: results.length,
+    ...(answer ? { answer } : {}),
   };
 
   if (failures.length > 0) response.errors = failures;

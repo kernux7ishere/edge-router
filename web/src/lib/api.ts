@@ -355,6 +355,7 @@ export interface ApiKeyItem {
   requestsCount: number;
   lastUsedAt?: string;
   restricted?: boolean;
+  allowUtilityEndpoints?: boolean;
   allowedModels: string[];
   rpmLimit?: number;
   dailyBudgetUsd?: number;
@@ -554,7 +555,6 @@ export interface GatewaySettings {
   defaultRoutingStrategy: string;
   defaultOutputStyle: string;
   enableModalityBridge: boolean;
-  enableContextCompression: boolean;
   enableJinaReader: boolean;
   enableMcpServer: boolean;
   enableQuotaSharing: boolean;

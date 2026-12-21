@@ -528,33 +528,79 @@ export async function migrateAdminConfigToV2(
  * config is still stale. The entries expire on their own.
  */
 const KV_REVOKED_KEYS = "admin:revoked-keys";
+const KV_REVOKED_KEY_PREFIX = "admin:revoked:";
 const REVOKED_KEY_TTL_SECONDS = 7 * 24 * 60 * 60;
 
 /** How long a revocation read may be trusted before it is re-read (per isolate). */
-const REVOKED_KEYS_TTL_MS = 10_000;
-const revokedKeysCache = new WeakMap<object, { at: number; ids: Set<string> }>();
+const REVOKED_KEYS_TTL_MS = 5_000;
+const isTestEnvStore = typeof process !== "undefined" && Boolean(process.env?.VITEST);
+let lastRevokedKvRef: object | null = null;
+let revokedKeysListCache: { at: number; ids: Set<string> } | null = null;
+const revokedSingleCache = new Map<string, { at: number; revoked: boolean }>();
+
+function syncRevokedCacheBinding(kv: object): void {
+  if (isTestEnvStore && lastRevokedKvRef !== kv) {
+    revokedKeysListCache = null;
+    revokedSingleCache.clear();
+    lastRevokedKvRef = kv;
+  }
+}
 
 /** Records `id` as revoked (called by the delete route). */
 export async function markVirtualKeyRevoked(env: EnvBindings, id: string): Promise<void> {
   const kv = env.OMNI_KEYS;
   if (!kv) return;
-  const blobKey = kv as unknown as object;
+  syncRevokedCacheBinding(kv);
   const current = await readRevokedKeys(env, { force: true });
   current.add(id);
-  await kv.put(KV_REVOKED_KEYS, JSON.stringify(Array.from(current)), {
-    expirationTtl: REVOKED_KEY_TTL_SECONDS,
-  });
-  // Drop the fast-resolution record too: the key must not resolve again.
-  await kv.delete(KV_NEW_KEY_PREFIX + id).catch(() => {});
-  revokedKeysCache.set(blobKey, { at: Date.now(), ids: current });
+  await Promise.all([
+    kv.put(KV_REVOKED_KEYS, JSON.stringify(Array.from(current)), {
+      expirationTtl: REVOKED_KEY_TTL_SECONDS,
+    }),
+    // Per-key brand-new marker propagates across KV colos much faster than
+    // overwriting the shared `admin:revoked-keys` or `admin:config` blobs.
+    kv.put(KV_REVOKED_KEY_PREFIX + id, "1", {
+      expirationTtl: REVOKED_KEY_TTL_SECONDS,
+    }),
+    // Drop the fast-resolution record too: the key must not resolve again.
+    kv.delete(KV_NEW_KEY_PREFIX + id).catch(() => {}),
+  ]);
+  const now = Date.now();
+  revokedKeysListCache = { at: now, ids: current };
+  revokedSingleCache.set(id, { at: now, revoked: true });
   // The dashboard list must not show it either.
   invalidateCache();
 }
 
-/** True when `id` was revoked recently (fails closed when unreadable: false). */
+/** True when `id` was revoked recently (checks both shared list and fast per-key marker). */
 export async function isVirtualKeyRevoked(env: EnvBindings, id: string): Promise<boolean> {
-  if (!env.OMNI_KEYS) return false;
-  return (await readRevokedKeys(env)).has(id);
+  const kv = env.OMNI_KEYS;
+  if (!kv || !id) return false;
+  syncRevokedCacheBinding(kv);
+  const now = Date.now();
+  const singleHit = revokedSingleCache.get(id);
+  if (singleHit && now - singleHit.at < REVOKED_KEYS_TTL_MS) {
+    if (singleHit.revoked) return true;
+  }
+  const list = await readRevokedKeys(env);
+  if (list.has(id)) {
+    revokedSingleCache.set(id, { at: now, revoked: true });
+    return true;
+  }
+  if (!singleHit || now - singleHit.at >= REVOKED_KEYS_TTL_MS) {
+    try {
+      const marker = await kv.get(KV_REVOKED_KEY_PREFIX + id);
+      const isRevoked = marker !== null;
+      revokedSingleCache.set(id, { at: Date.now(), revoked: isRevoked });
+      if (isRevoked) {
+        list.add(id);
+        return true;
+      }
+    } catch {
+      // Non-fatal
+    }
+  }
+  return false;
 }
 
 async function readRevokedKeys(
@@ -563,17 +609,18 @@ async function readRevokedKeys(
 ): Promise<Set<string>> {
   const kv = env.OMNI_KEYS;
   if (!kv) return new Set();
-  const blobKey = kv as unknown as object;
-  const cached = revokedKeysCache.get(blobKey);
-  if (!options.force && cached && Date.now() - cached.at < REVOKED_KEYS_TTL_MS) return cached.ids;
+  syncRevokedCacheBinding(kv);
+  if (!options.force && revokedKeysListCache && Date.now() - revokedKeysListCache.at < REVOKED_KEYS_TTL_MS) {
+    return revokedKeysListCache.ids;
+  }
   try {
     const raw = await kv.get(KV_REVOKED_KEYS);
     const parsed = raw ? (JSON.parse(raw) as unknown) : [];
     const ids = new Set(Array.isArray(parsed) ? parsed.filter((x): x is string => typeof x === "string") : []);
-    revokedKeysCache.set(blobKey, { at: Date.now(), ids });
+    revokedKeysListCache = { at: Date.now(), ids };
     return ids;
   } catch {
-    return cached?.ids ?? new Set();
+    return revokedKeysListCache?.ids ?? new Set();
   }
 }
 
@@ -601,6 +648,7 @@ export async function markVirtualKeyCreated(
     id: key.id,
     name: key.name,
     restricted: key.restricted,
+    allowUtilityEndpoints: key.allowUtilityEndpoints === true,
     allowedModels: key.allowedModels,
     rpmLimit: key.rpmLimit,
     enabled: key.enabled !== false,
@@ -624,6 +672,7 @@ export async function lookupNewVirtualKey(
       id,
       name: typeof parsed.name === "string" ? parsed.name : id,
       restricted: parsed.restricted === true,
+      allowUtilityEndpoints: parsed.allowUtilityEndpoints === true,
       allowedModels: Array.isArray(parsed.allowedModels) ? parsed.allowedModels.filter((m): m is string => typeof m === "string") : [],
       rpmLimit: typeof parsed.rpmLimit === "number" ? parsed.rpmLimit : undefined,
       enabled: true,
@@ -883,9 +932,54 @@ export async function peekStoredAdminConfig(env: EnvBindings): Promise<AdminConf
   }
 }
 
-export async function saveAdminConfig(env: EnvBindings, cfg: AdminConfig): Promise<void> {
+function hasPopulatedConfig(cfg: Partial<AdminConfig> | null | undefined): boolean {
+  if (!cfg || typeof cfg !== "object") return false;
+  return (
+    Object.keys(cfg.virtualKeys ?? {}).length > 0 ||
+    Object.keys(cfg.customProviders ?? {}).length > 0 ||
+    Object.keys(cfg.combos ?? {}).length > 0 ||
+    Object.keys(cfg.proxyPools ?? {}).length > 0 ||
+    Boolean(cfg.authToken && cfg.authToken.trim()) ||
+    Boolean(cfg.antigravityConfig?.clientId)
+  );
+}
+
+function isNearDefaultConfig(cfg: AdminConfig): boolean {
+  return (
+    !hasPopulatedConfig(cfg) &&
+    Object.keys(cfg.providerStates ?? {}).length === 0 &&
+    Object.keys(cfg.modelStates ?? {}).length === 0 &&
+    Object.keys(cfg.customModels ?? {}).length === 0
+  );
+}
+
+export async function saveAdminConfig(
+  env: EnvBindings,
+  cfg: AdminConfig,
+  options: { allowWipe?: boolean } = {},
+): Promise<void> {
   const kv = env.OMNI_KEYS;
   cfg = takePendingMigration(env, cfg);
+  if (kv && !options.allowWipe) {
+    // Hard guard against overwriting populated production admin:config with an
+    // empty/near-default fallback (21/12 incident).
+    if (isNearDefaultConfig(cfg) || (cfg._seq ?? 0) === 0) {
+      const existing = await peekStoredAdminConfig(env);
+      if (existing) {
+        const existingSeq = existing._seq ?? 0;
+        if (hasPopulatedConfig(existing) && isNearDefaultConfig(cfg)) {
+          throw new Error(
+            "Refusing to overwrite populated admin:config with an empty/near-default config.",
+          );
+        }
+        if (existingSeq > 0 && (cfg._seq ?? 0) === 0) {
+          throw new Error(
+            `Refusing to overwrite versioned admin:config (_seq=${existingSeq}) with unversioned _seq=0.`,
+          );
+        }
+      }
+    }
+  }
   if (kv) await kv.put(KV_ADMIN_KEY, JSON.stringify(cfg));
   cache = { data: cloneConfig(cfg), ts: Date.now() };
 }

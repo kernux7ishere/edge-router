@@ -89,6 +89,8 @@ export interface VirtualApiKey {
   name: string;
   createdAt: string;
   restricted?: boolean;
+  /** When true on a restricted key, non-chat utility endpoints (/v1/search, /v1/web/fetch, /v1/embeddings, /v1/rerank, /v1/decisions, /v1/moderations) bypass allowedModels. */
+  allowUtilityEndpoints?: boolean;
   allowedModels: string[];
   rpmLimit?: number;
   dailyBudgetUsd?: number;

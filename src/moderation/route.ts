@@ -84,7 +84,7 @@ export async function handleModerations(c: ModerationCtx): Promise<Response> {
   }
 
   // Same gate as chat: allowlist, RPM, budget, revoked keys.
-  const refused = await guardApiRequest(c, model);
+  const refused = await guardApiRequest(c, model, { isUtilityEndpoint: true });
   if (refused) return refused;
 
   const result = await runWorkersAiModeration(c.env, model, inputs);

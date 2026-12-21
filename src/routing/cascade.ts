@@ -254,6 +254,7 @@ export async function authorizeApiRequest(
   principal?: AuthPrincipal | null,
   ctx?: ExecutionContext,
   skipModelCheck = false,
+  options: { isUtilityEndpoint?: boolean } = {},
 ): Promise<Response | null> {
   if (!principal) return null;
   // A deleted virtual key must stop working at once. The revocation is read
@@ -271,16 +272,20 @@ export async function authorizeApiRequest(
       { status: 401 },
     );
   }
+  const bypassForUtility =
+    options.isUtilityEndpoint === true &&
+    principal.kind === "virtual" &&
+    principal.allowUtilityEndpoints === true;
   // Surfaces with no model to resolve (`/v1/search`, `/v1/web/fetch`, MCP): a
-  // restricted key may still use them only when its allowlist covers the
-  // surface explicitly, or when the key is not model-restricted at all.
-  if (!request.model && principal.kind === "virtual" && isPrincipalRestricted(principal)) {
+  // restricted key may still use them when `allowUtilityEndpoints` is enabled
+  // on the key, or when the key is not model-restricted at all.
+  if (!request.model && principal.kind === "virtual" && isPrincipalRestricted(principal) && !bypassForUtility) {
     return Response.json(
       {
         error: {
           message:
             "This key is restricted to specific models; search and web fetch are not available to it. " +
-            "An unrestricted key can use them.",
+            "Enable 'Allow utility endpoints' on this key or use an unrestricted key.",
           type: "forbidden",
           code: "surface_not_allowed",
         },
@@ -288,7 +293,12 @@ export async function authorizeApiRequest(
       { status: 403 },
     );
   }
-  if (!skipModelCheck && request.model && !isRequestModelAllowed(request.model, adminCfg, principal)) {
+  if (
+    !skipModelCheck &&
+    !bypassForUtility &&
+    request.model &&
+    !isRequestModelAllowed(request.model, adminCfg, principal)
+  ) {
     return forbidden(request.model);
   }
   // `ctx` intentionally not forwarded: waitUntil is not needed for a counter

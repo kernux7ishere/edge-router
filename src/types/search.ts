@@ -26,6 +26,8 @@ export type SearchRequest = {
   provider?: SearchEngineId;
   limit?: number;
   search_type?: "web" | "news";
+  /** Alias for search_type accepted by clients (validated to web | news). */
+  type?: string;
   country?: string;
   language?: string;
   time_range?: SearchTimeRange;
@@ -53,6 +55,8 @@ export type SearchResponse = {
   took_ms: number;
   results: SearchResultItem[];
   total_results: number;
+  /** Optional AI-generated summary (e.g. from Tavily) kept separate from results[]. */
+  answer?: string;
   /** Surfaces per-engine failures instead of silently swallowing them. */
   errors?: SearchProviderFailure[];
   /** Set when no engine succeeded (HTTP 502); distinguishes failure from empty hits. */
@@ -68,6 +72,8 @@ export type WebFetchResponse = {
   title: string;
   content: string;
   status: number;
-  /** True when the reader trimmed content to stay within its byte budget. */
+  /** True when the reader trimmed content to stay within its char/byte budget. */
   truncated?: boolean;
+  /** Original character length prior to truncation (set when truncated is true). */
+  original_length?: number;
 };

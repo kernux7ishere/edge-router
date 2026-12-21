@@ -614,9 +614,9 @@ export default function QuotaPage() {
         </div>
       )}
 
-      {/* Connected providers without quota data (collapsed by default) */}
+      {/* Connected providers without quota data (visible with status message) */}
       {visibleUnsupported.length > 0 && (
-        <details className="group rounded-xl border border-border bg-surface">
+        <details open className="group rounded-xl border border-border bg-surface">
           <summary className="flex cursor-pointer list-none items-center justify-between gap-2 px-4 py-3 text-sm font-medium text-text-main select-none [&::-webkit-details-marker]:hidden">
             <span className="min-w-0 truncate">
               {t("quota.unsupportedTitle", { count: visibleUnsupported.length })}
@@ -631,30 +631,46 @@ export default function QuotaPage() {
           <div className="border-t border-border-subtle px-4 py-3">
             <p className="mb-2 text-xs text-text-muted">{t("quota.unsupportedDesc")}</p>
             <ul className="divide-y divide-border-subtle">
-              {visibleUnsupported.map((conn) => (
-                <li
-                  key={conn.connectionId}
-                  className={`flex items-center gap-2 py-1.5 px-1.5 rounded-lg transition-colors hover:bg-surface-2/40 ${
-                    conn.enabled ? "" : "opacity-60"
-                  }`}
-                >
-                  <ProviderIcon providerId={conn.provider} size={20} />
-                  <span className="text-xs font-medium text-text-main truncate min-w-0">
-                    {conn.providerName}
-                  </span>
-                  <span className="text-xs text-text-muted truncate min-w-0 flex-1">
-                    {conn.name}
-                    {conn.email && conn.email !== conn.name ? ` · ${conn.email}` : ""}
-                    {` · ${conn.maskedKey}`}
-                  </span>
-                  <span className="text-[10px] font-mono text-text-muted shrink-0">
-                    #{conn.priority}
-                  </span>
-                  <Badge variant={conn.enabled ? "success" : "default"} size="sm">
-                    {conn.enabled ? t("quota.activeOnly") : t("quota.disabledOnly")}
-                  </Badge>
-                </li>
-              ))}
+              {visibleUnsupported.map((conn) => {
+                const detail = conn.error || conn.message;
+                return (
+                  <li
+                    key={conn.connectionId}
+                    className={`flex flex-col gap-1 py-2 px-1.5 rounded-lg transition-colors hover:bg-surface-2/40 ${
+                      conn.enabled ? "" : "opacity-60"
+                    }`}
+                  >
+                    <div className="flex items-center gap-2">
+                      <ProviderIcon providerId={conn.provider} size={20} />
+                      <span className="text-xs font-medium text-text-main truncate min-w-0">
+                        {conn.providerName}
+                      </span>
+                      <span className="text-xs text-text-muted truncate min-w-0 flex-1">
+                        {conn.name}
+                        {conn.email && conn.email !== conn.name ? ` · ${conn.email}` : ""}
+                        {` · ${conn.maskedKey}`}
+                      </span>
+                      <span className="text-[10px] font-mono text-text-muted shrink-0">
+                        #{conn.priority}
+                      </span>
+                      <Badge variant={conn.enabled ? "success" : "default"} size="sm">
+                        {conn.enabled ? t("quota.activeOnly") : t("quota.disabledOnly")}
+                      </Badge>
+                    </div>
+                    {detail && (
+                      <p
+                        className={`pl-7 text-[11px] break-words ${
+                          conn.error
+                            ? "text-red-600 dark:text-red-400"
+                            : "text-text-muted"
+                        }`}
+                      >
+                        {detail}
+                      </p>
+                    )}
+                  </li>
+                );
+              })}
             </ul>
           </div>
         </details>

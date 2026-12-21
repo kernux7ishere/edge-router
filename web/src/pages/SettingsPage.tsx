@@ -391,11 +391,6 @@ export default function SettingsPage() {
                 onChange={(v) => updateGatewaySettings({ enableModalityBridge: v })}
                 label={t("settings.modalityBridge")}
               />
-              <Toggle
-                checked={settings.enableContextCompression}
-                onChange={(v) => updateGatewaySettings({ enableContextCompression: v })}
-                label={t("settings.contextCompression")}
-              />
             </div>
             <p className="text-xs text-text-muted">
               Provider circuit breakers are managed in Usage &amp; Circuits; image/audio endpoints are

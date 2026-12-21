@@ -5,6 +5,7 @@ import { normalizeProviderId } from "@/config/providerAliases";
 import type { EnvBindings } from "@/types/provider";
 import {
   getAdminConfigShared,
+  isVirtualKeyRevoked,
   lookupNewVirtualKey,
   reloadAdminConfigKeys,
   type AdminConfig,
@@ -17,6 +18,7 @@ export type AuthPrincipal =
       id: string;
       name: string;
       restricted?: boolean;
+      allowUtilityEndpoints?: boolean;
       allowedModels: string[];
       rpmLimit?: number;
     };
@@ -178,6 +180,7 @@ function toVirtualPrincipal(cfg: AdminConfig, token: string): AuthPrincipal | nu
     id: entry.id,
     name: entry.name,
     restricted: entry.restricted,
+    allowUtilityEndpoints: entry.allowUtilityEndpoints === true,
     allowedModels: entry.allowedModels ?? [],
     rpmLimit: entry.rpmLimit,
   };
@@ -197,6 +200,11 @@ export async function resolvePrincipal(
   }
 
   if (!token.startsWith("sk-")) return null;
+
+  // Enforce fast revocation before accepting any cached or overlay virtual key.
+  if (await isVirtualKeyRevoked(c.env, token)) {
+    return null;
+  }
 
   const negCache = syncNegCache(c.env);
   const hit = toVirtualPrincipal(cfg, token);

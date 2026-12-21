@@ -188,6 +188,7 @@ export default function EndpointPage() {
   const [formDailyBudget, setFormDailyBudget] = useState("");
   const [formMonthlyBudget, setFormMonthlyBudget] = useState("");
   const [formRestricted, setFormRestricted] = useState(false);
+  const [formAllowUtilityEndpoints, setFormAllowUtilityEndpoints] = useState(false);
   const [formAllowedModels, setFormAllowedModels] = useState<string[]>(["*"]);
   const [saving, setSaving] = useState(false);
 
@@ -306,6 +307,7 @@ export default function EndpointPage() {
     setFormDailyBudget("");
     setFormMonthlyBudget("");
     setFormRestricted(false);
+    setFormAllowUtilityEndpoints(false);
     setFormAllowedModels(["*"]);
     setConfirmEmptyAllowlist(false);
     setModalOpen(true);
@@ -319,6 +321,7 @@ export default function EndpointPage() {
     setFormDailyBudget(vk.dailyBudgetUsd ? String(vk.dailyBudgetUsd) : "");
     setFormMonthlyBudget(vk.monthlyBudgetUsd ? String(vk.monthlyBudgetUsd) : "");
     setFormRestricted(restricted);
+    setFormAllowUtilityEndpoints(Boolean(vk.allowUtilityEndpoints));
     setFormAllowedModels(
       restricted
         ? (vk.allowedModels || []).filter((m) => m && m !== "*")
@@ -396,6 +399,7 @@ export default function EndpointPage() {
               dailyBudgetUsd: dailyBudgetUsd ?? null,
               monthlyBudgetUsd: monthlyBudgetUsd ?? null,
               restricted: formRestricted,
+              allowUtilityEndpoints: formRestricted ? formAllowUtilityEndpoints : false,
               allowedModels,
             }),
           },
@@ -413,6 +417,7 @@ export default function EndpointPage() {
             found &&
               found.name === nextName &&
               Boolean(found.restricted) === formRestricted &&
+              Boolean(found.allowUtilityEndpoints) === (formRestricted ? formAllowUtilityEndpoints : false) &&
               (found.allowedModels || []).join(",") === allowedModels.join(","),
           );
         });
@@ -422,6 +427,7 @@ export default function EndpointPage() {
           body: JSON.stringify({
             name: formName.trim() || "EdgeRouter Client",
             restricted: formRestricted,
+            allowUtilityEndpoints: formRestricted ? formAllowUtilityEndpoints : false,
             allowedModels,
             rpmLimit,
             dailyBudgetUsd,
@@ -981,6 +987,7 @@ export default function EndpointPage() {
           <KeyAccessControls
             keyName={formName || editingKey?.name || "API Key"}
             restricted={formRestricted}
+            allowUtilityEndpoints={formAllowUtilityEndpoints}
             allowedModels={formAllowedModels}
             unknownModels={
               formRestricted
@@ -991,6 +998,7 @@ export default function EndpointPage() {
             combos={combos}
             onChange={(next) => {
               setFormRestricted(next.restricted);
+              setFormAllowUtilityEndpoints(next.allowUtilityEndpoints);
               setFormAllowedModels(next.allowedModels);
               // Editing the allowlist invalidates the "save it anyway" confirm.
               setConfirmEmptyAllowlist(false);
@@ -1005,7 +1013,7 @@ export default function EndpointPage() {
         onClose={() => setDeleteTarget(null)}
         onConfirm={handleDeleteKey}
         title={t("endpoint.deleteKeyTitle")}
-        message={t("endpoint.deleteKeyMsg")}
+        message={`${t("endpoint.deleteKeyMsg")} Revocation takes effect immediately on this edge node (and within a few seconds across all regions).`}
         confirmText={t("common.delete")}
         cancelText={t("common.cancel")}
         loading={deleting}
